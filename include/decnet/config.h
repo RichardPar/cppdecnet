@@ -229,6 +229,14 @@ public:
     // True once web configuration is possible: HTTPS is configured.
     bool web_config () const noexcept { return https_port_ != 0; }
 
+    // http --write-config: the web configuration writes its changes into
+    // the main configuration file itself (keeping its comments) rather
+    // than an overlay, when decnetd may write that file.
+    bool write_config () const noexcept { return write_config_; }
+
+    // The file this configuration was read from, if it was (from_file).
+    const std::string &main_path () const noexcept { return main_path_; }
+
     // Apply an overlay file over what is already loaded: the web
     // configuration's changes.  A node line replaces any entry for the
     // same address or name, a circuit line any circuit of the same name,
@@ -293,6 +301,8 @@ private:
     std::string                  state_dir_ = "/var/lib/decnet";
     std::vector<std::string>     setup_from_;
     bool                         in_overlay_ = false;
+    bool                         write_config_ = false;
+    std::string                  main_path_;
     std::string                  api_socket_;
     unsigned                     api_mode_ = 0666;
     bool                         api_on_demand_ = false;

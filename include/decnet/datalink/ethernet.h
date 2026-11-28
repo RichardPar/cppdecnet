@@ -42,6 +42,8 @@ public:
 
     void open () override;
     void close () override;
+    // Did open () get the transport going?
+    bool is_open () const noexcept { return thread_.joinable (); }
 
     // Must be called from each concrete class's destructor.  The receive
     // thread runs derived class code, so it has to be stopped before the

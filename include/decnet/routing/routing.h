@@ -21,7 +21,7 @@
 
 namespace decnet {
 class Config;
-namespace datalink { class DatalinkLayer; }
+namespace datalink { class DatalinkLayer; class BcDatalink; }
 namespace nsp { class NSP; }
 }
 
@@ -29,6 +29,7 @@ namespace decnet::routing {
 
 class PtpCircuit;
 class LanCircuit;
+class Circuit;
 
 class BaseRouter : public Element, public datalink::DynamicCircuitOwner {
 public:
@@ -69,11 +70,22 @@ public:
     const char *claim_conflict (Nodeid id, const Circuit *asking,
                                 std::string &where) const;
 
-    // Circuits made and removed while running, for a Multinet server.
+    // Circuits made and removed while running, for a Multinet server and
+    // the web configuration.
     bool add_dynamic_circuit (const CircuitConfig &c,
                               datalink::Datalink *dl) override;
     void retire_dynamic_circuit (const std::string &name,
                                  std::unique_ptr<datalink::Datalink> dl) override;
+
+    // The same for a LAN circuit, over an Ethernet datalink that is already
+    // open.  retire_lan_circuit takes every adjacency on it down first.
+    bool add_lan_circuit (const CircuitConfig &c, datalink::BcDatalink *dl);
+    void retire_lan_circuit (const std::string &name,
+                             std::unique_ptr<datalink::Datalink> dl);
+
+    // Keep something that queued work or timers may still name until they
+    // cannot (a few seconds), then free it.
+    void bury (std::unique_ptr<Element> e);
 
     virtual void adj_up (const AdjacencyPtr &adj);
     virtual void adj_down (const AdjacencyPtr &adj);
@@ -137,8 +149,8 @@ protected:
     // routers that keep per-circuit state (the update processes) add or
     // remove it here; whatever they remove goes in bury, to be freed once
     // nothing can still refer to it.
-    virtual void circuit_added (PtpCircuit *) {}
-    virtual void circuit_removed (PtpCircuit *,
+    virtual void circuit_added (Circuit *, bool /*lan*/) {}
+    virtual void circuit_removed (Circuit *,
                                   std::vector<std::unique_ptr<Element>> &) {}
 
 public:

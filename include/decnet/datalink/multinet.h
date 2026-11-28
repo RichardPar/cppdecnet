@@ -232,7 +232,10 @@ public:
     void stop ();
 
     const std::string &name () const noexcept { return config_.name; }
+    const std::string &device () const noexcept { return config_.device; }
     std::size_t live () const noexcept { return live_.size (); }
+    // The circuits it has made that are still there.
+    const std::set<std::string> &live_circuits () const noexcept { return live_; }
 
     void dispatch (Work &) override {}
 

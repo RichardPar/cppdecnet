@@ -9,6 +9,8 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/server.h"
 #include "decnet/liveconfig.h"
+#include "decnet/mop/mop.h"
+#include "decnet/routing/lan.h"
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
 
@@ -486,14 +488,161 @@ DN_TEST (web, a_multinet_circuit_is_added_and_removed_live)
     std::this_thread::sleep_for (std::chrono::seconds (6));
     DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 1u);
 
-    // An Ethernet circuit waits for a restart.
-    why = on_node (r, [&] { return (*live)->add_circuit ("eth-9 Ethernet udp:1:127.0.0.1:2"); });
+    e.stop ();
+    on_node (r, [&] { live->reset (); return 0; });
+    r.stop ();
+}
+
+DN_TEST (web, an_ethernet_circuit_is_added_and_removed_live)
+{
+    TempDir d;
+    std::uint16_t pa = free_port (), pb = free_port ();
+    Config rc = Config::from_string (router_conf (d.str ()));
+    Node r (rc);
+    r.start ();
+    auto live = std::make_shared<std::unique_ptr<LiveConfig>> ();
+    on_node (r, [&] { *live = std::make_unique<LiveConfig> (&r); return 0; });
+
+    // A LAN over UDP, with MOP on it.
+    std::string why = on_node (r, [&] {
+        return (*live)->add_circuit ("eth-9 Ethernet udp:" + std::to_string (pa)
+                                     + ":127.0.0.1:" + std::to_string (pb)
+                                     + " --t3 2 --mop");
+    });
     DN_ASSERT_EQ (why, std::string ());
-    DN_ASSERT_EQ (on_node (r, [&] { return (*live)->pending ().size (); }), 1u);
+    DN_ASSERT (on_node (r, [&] { return r.routing ()->lan_circuit ("ETH-9") != nullptr; }));
+    DN_ASSERT (on_node (r, [&] { return r.mop ()->circuit ("ETH-9") != nullptr; }));
+    DN_ASSERT (on_node (r, [&] { return (*live)->pending ().empty (); }));
+
+    Config ec = Config::from_string (
+        "routing 1.5 --type endnode\nnode 1.5 END\nnode 1.1 RTR\n"
+        "circuit eth-0 Ethernet udp:" + std::to_string (pb) + ":127.0.0.1:"
+        + std::to_string (pa) + " --t3 2\n");
+    Node e (ec);
+    e.start ();
+    DN_ASSERT (wait_until ([&] {
+        return on_node (r, [&] { return r.routing ()->adjacency_count (); }) == 1; }));
+
+    why = on_node (r, [&] { return (*live)->remove_circuit ("eth-9"); });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT (on_node (r, [&] { return r.routing ()->lan_circuit ("ETH-9") == nullptr; }));
+    DN_ASSERT (on_node (r, [&] { return r.mop ()->circuit ("ETH-9") == nullptr; }));
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 0u);
+    // The endnode keeps sending hellos into the void; past the time the
+    // removed circuit is freed, nothing may still use it.
+    std::this_thread::sleep_for (std::chrono::seconds (6));
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 0u);
+
+    // And it comes straight back on the same ports.
+    why = on_node (r, [&] {
+        return (*live)->add_circuit ("eth-9 Ethernet udp:" + std::to_string (pa)
+                                     + ":127.0.0.1:" + std::to_string (pb) + " --t3 2");
+    });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT (wait_until ([&] {
+        return on_node (r, [&] { return r.routing ()->adjacency_count (); }) == 1; }));
 
     e.stop ();
     on_node (r, [&] { live->reset (); return 0; });
     r.stop ();
+}
+
+DN_TEST (web, a_multinet_server_line_is_added_and_removed_live)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    Config rc = Config::from_string (router_conf (d.str ()));
+    Node r (rc);
+    r.start ();
+    auto live = std::make_shared<std::unique_ptr<LiveConfig>> ();
+    on_node (r, [&] { *live = std::make_unique<LiveConfig> (&r); return 0; });
+
+    std::string why = on_node (r, [&] {
+        return (*live)->add_circuit ("mul Multinet 127.0.0.1:" + std::to_string (port)
+                                     + ":server --t3 2");
+    });
+    DN_ASSERT_EQ (why, std::string ());
+
+    Config ec = Config::from_string (
+        "routing 1.5 --type endnode\nnode 1.5 END\nnode 1.1 RTR\n"
+        "circuit mul-0 Multinet 127.0.0.1:" + std::to_string (port) + ":connect --t3 2\n");
+    Node e (ec);
+    e.start ();
+    DN_ASSERT (wait_until ([&] {
+        return on_node (r, [&] { return r.routing ()->adjacency_count (); }) == 1; }));
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->circuits ().size (); }), 1u);
+
+    // Removing the line takes its connections with it.
+    why = on_node (r, [&] { return (*live)->remove_circuit ("mul"); });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->circuits ().size (); }), 0u);
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 0u);
+    std::this_thread::sleep_for (std::chrono::seconds (6));
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->circuits ().size (); }), 0u);
+
+    e.stop ();
+    on_node (r, [&] { live->reset (); return 0; });
+    r.stop ();
+}
+
+DN_TEST (web, changes_can_go_into_the_main_file)
+{
+    TempDir d;
+    fs::path main = d.path / "main.conf";
+    std::ofstream (main)
+        << "# my node\nrouting 1.1 --type l1router\nnode 1.1 RTR\n"
+           "node 1.5 OLDNAM   # the one by the door\n"
+           "node 1.6 KEEP --inbound-verification secret\n"
+           "circuit mul-1 Multinet 127.0.0.1:1:connect   # to nowhere\n"
+           "http --https-port 1 --write-config --state " + d.str () + "\n";
+    // An overlay from before --write-config: it moves into the main file.
+    std::ofstream (d.path / "web.conf") << "node 1.7 FROMOV\n";
+    Config c = Config::from_file (main.string ());
+    Node n (c);
+    LiveConfig live (&n);
+    DN_ASSERT (live.writes_main ());
+    DN_ASSERT (!fs::exists (d.path / "web.conf"));
+    DN_ASSERT (contains (slurp (main), "node 1.7 FROMOV"));
+
+    DN_ASSERT_EQ (live.set_node_name ("1.5", "NEWNAM"), std::string ());
+    DN_ASSERT_EQ (live.remove_node_name ("1.6"), std::string ());
+    DN_ASSERT_EQ (live.add_circuit ("mul-2 Multinet 127.0.0.1:2:connect --cost 3"),
+                  std::string ());
+    DN_ASSERT_EQ (live.remove_circuit ("MUL-1"), std::string ());
+
+    std::string text = slurp (main);
+    // Edited where it was, the comment kept.
+    DN_ASSERT (contains (text, "node 1.5 NEWNAM   # the one by the door"));
+    // Only the name taken out: the verification string stays.
+    DN_ASSERT (contains (text, "node 1.6 --inbound-verification secret"));
+    DN_ASSERT (contains (text, "# Added on the web configuration pages."));
+    DN_ASSERT (contains (text, "circuit MUL-2 Multinet 127.0.0.1:2:connect --cost 3"));
+    DN_ASSERT (contains (text, ": circuit mul-1 Multinet 127.0.0.1:1:connect"));
+    DN_ASSERT (contains (text, "# my node"));
+    // The version before the last change is kept.
+    DN_ASSERT (fs::exists (d.path / "main.conf.prev"));
+
+    // And it reads back as the node now is.
+    Config again = Config::from_file (main.string ());
+    DN_ASSERT_EQ (again.circuits ().size (), 1u);
+    DN_ASSERT_EQ (again.circuits ().front ().name, std::string ("MUL-2"));
+}
+
+DN_TEST (web, an_unwritable_main_file_falls_back_to_the_overlay)
+{
+    TempDir d;
+    fs::path main = d.path / "main.conf";
+    std::ofstream (main) << "routing 1.1 --type l1router\nnode 1.1 RTR\n"
+                            "http --https-port 1 --write-config --state " + d.str () + "\n";
+    fs::permissions (main, fs::perms::owner_read | fs::perms::group_read);
+    Config c = Config::from_file (main.string ());
+    Node n (c);
+    LiveConfig live (&n);
+    if (::geteuid () == 0) return;      // root may write anything
+    DN_ASSERT (!live.writes_main ());
+    DN_ASSERT (contains (live.why_not_main (), "may not write"));
+    DN_ASSERT_EQ (live.set_node_name ("1.5", "FRED"), std::string ());
+    DN_ASSERT (contains (slurp (d.path / "web.conf"), "node 1.5 FRED"));
 }
 
 // ----------------------------------------------------------------- https

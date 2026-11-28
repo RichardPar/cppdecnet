@@ -201,6 +201,7 @@ Config Config::from_file (const std::string &path)
     std::ostringstream buf;
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
+    cfg.main_path_ = path;
     // What the web configuration has changed goes over the top.
     if (cfg.web_config ()) {
         cfg.load_overlay (cfg.overlay_path ());
@@ -364,6 +365,7 @@ void Config::apply (ConfigLine line)
             while (state_dir_.size () > 1 && state_dir_.back () == '/')
                 state_dir_.pop_back ();
         }
+        if (has (line, "write-config")) write_config_ = true;
         if (auto it = line.options.find ("setup-from"); it != line.options.end ())
             for (const std::string &v : it->second)
                 if (!v.empty ()) setup_from_.push_back (v);

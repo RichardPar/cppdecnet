@@ -30,6 +30,7 @@
 namespace decnet {
 
 class Node;
+struct CircuitConfig;
 
 class LiveConfig {
 public:
@@ -102,7 +103,18 @@ public:
     const std::string &overlay_path () const noexcept { return overlay_; }
     const std::string &users_path () const noexcept { return users_; }
 
+    // Where changes are saved: the main file (http --write-config, when
+    // decnetd may write it) or the overlay.  why_not_main says why the
+    // main file was asked for but is not used.
+    bool writes_main () const noexcept { return main_mode_; }
+    std::string saved_in () const;
+    const std::string &why_not_main () const noexcept { return main_why_; }
+
 private:
+    std::string backup_path () const;
+    // Bring a circuit up, or take one down, in the running node.
+    std::string start_circuit (const CircuitConfig &c);
+    std::string stop_circuit (const std::string &name);
     void load ();
     std::string save_overlay ();
     std::string save_users ();
@@ -117,6 +129,8 @@ private:
     std::set<std::string>                main_circuits_;    // from the main file
     std::vector<ShareUser>               share_users_;
     std::vector<std::string>             pending_;
+    bool                                 main_mode_ = false;
+    std::string                          main_path_, main_why_;
 };
 
 // Set once a restart has been asked for: decnetd's main then exits with

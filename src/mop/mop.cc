@@ -216,6 +216,7 @@ void LoopHandler::loop (Macaddr first, const std::vector<Macaddr> &then,
 
 void LoopHandler::dispatch (Work &w)
 {
+    if (parent_ && parent_->retired ()) return;
     auto *r = dynamic_cast<Received *> (&w);
     if (!r) return;
     const Bytes &buf = r->packet ();
@@ -292,7 +293,18 @@ MopCircuit::~MopCircuit ()
     if (node ()) node ()->timers ().stop (this);
 }
 
-void MopCircuit::dispatch (Work &w) { sysid_->dispatch (w); }
+void MopCircuit::dispatch (Work &w)
+{
+    if (retired_) return;               // removed: stale work
+    sysid_->dispatch (w);
+}
+
+void MopCircuit::retire ()
+{
+    if (retired_) return;
+    stop ();
+    retired_ = true;
+}
 
 void MopCircuit::start () { sysid_->start (); }
 
@@ -355,6 +367,7 @@ void MopCircuit::rearm ()
 
 void MopCircuit::timeout ()
 {
+    if (retired_) return;
     auto now = std::chrono::steady_clock::now ();
     std::vector<Callback> expired;
     for (auto it = pending_.begin (); it != pending_.end ();) {
@@ -458,6 +471,27 @@ Mop::Mop (Element *parent, const Config &config)
 }
 
 Mop::~Mop () = default;
+
+void Mop::add_circuit (const std::string &name, datalink::BcDatalink *dl)
+{
+    if (!dl || circuits_.count (name)) return;
+    auto mc = std::make_unique<MopCircuit> (this, name, dl);
+    MopCircuit *raw = mc.get ();
+    circuits_[name] = std::move (mc);
+    order_.push_back (raw);
+    raw->start ();
+}
+
+std::unique_ptr<MopCircuit> Mop::remove_circuit (const std::string &name)
+{
+    auto it = circuits_.find (name);
+    if (it == circuits_.end ()) return nullptr;
+    std::unique_ptr<MopCircuit> c = std::move (it->second);
+    circuits_.erase (it);
+    std::erase (order_, c.get ());
+    c->retire ();
+    return c;
+}
 
 void Mop::start ()
 {

@@ -66,6 +66,7 @@ std::size_t LanCircuit::adjacency_count () const
 
 void LanCircuit::timeout ()
 {
+    if (retired_) return;
     send_hello ();
     if (node ()) node ()->timers ().start (this, t3_);
 }
@@ -96,8 +97,26 @@ LanCircuit::decode (const Bytes &frame) const
     return RoutingPacketBase::parse_frame (buf);
 }
 
+std::vector<AdjacencyPtr> LanCircuit::retire ()
+{
+    std::vector<AdjacencyPtr> held;
+    if (retired_) return held;
+    retired_ = true;
+    std::vector<std::uint16_t> keys;
+    for (const auto &[k, a] : adjacencies_) {
+        keys.push_back (k);
+        if (a.adj) held.push_back (a.adj);
+    }
+    // The plain version: no designated router election for each one.
+    for (std::uint16_t k : keys) LanCircuit::adjacency_down (k);
+    stop ();
+    if (node ()) node ()->timers ().stop (this);
+    return held;
+}
+
 void LanCircuit::dispatch (Work &w)
 {
+    if (retired_) return;               // removed: stale work
     auto *r = dynamic_cast<Received *> (&w);
     if (!r) return;
 

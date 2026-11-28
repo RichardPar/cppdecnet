@@ -132,7 +132,7 @@ bool BaseRouter::add_dynamic_circuit (const CircuitConfig &c,
         PtpCircuit *raw = pc.get ();
         circuits_[c.name] = std::move (pc);
         circuit_order_.push_back (raw);
-        circuit_added (raw);
+        circuit_added (raw, false);
         raw->start ();
         DN_DEBUG ("added routing circuit {}", c.name);
         return true;
@@ -163,6 +163,69 @@ void BaseRouter::retire_dynamic_circuit (const std::string &name,
         DN_DEBUG ("removed routing circuit {}", name);
     }
     if (dl) g.remains.push_back (std::move (dl));
+    graves_.push_back (std::move (g));
+    if (node () && !reaper_.linked ())
+        node ()->timers ().start (&reaper_, 5.0);
+}
+
+bool BaseRouter::add_lan_circuit (const CircuitConfig &c, datalink::BcDatalink *dl)
+{
+    if (!dl) return false;
+    if (circuits_.count (c.name) || lan_circuits_.count (c.name)) {
+        DN_ERROR ("routing circuit {} already exists", c.name);
+        return false;
+    }
+    try {
+        std::unique_ptr<LanCircuit> lc;
+        if (ntype () == ENDNODE)
+            lc = std::make_unique<EndnodeLanCircuit> (this, c.name, dl, c);
+        else
+            lc = std::make_unique<RoutingLanCircuit> (this, c.name, dl, c);
+        LanCircuit *raw = lc.get ();
+        lan_circuits_[c.name] = std::move (lc);
+        lan_order_.push_back (raw);
+        circuit_added (raw, true);
+        raw->start ();
+        DN_DEBUG ("added LAN routing circuit {}", c.name);
+        return true;
+    } catch (const std::exception &e) {
+        DN_ERROR ("error adding LAN routing circuit {}: {}", c.name, e.what ());
+        if (auto it = lan_circuits_.find (c.name); it != lan_circuits_.end ()) {
+            std::erase (lan_order_, it->second.get ());
+            lan_circuits_.erase (it);
+        }
+        return false;
+    }
+}
+
+void BaseRouter::retire_lan_circuit (const std::string &name,
+                                     std::unique_ptr<datalink::Datalink> dl)
+{
+    Grave g;
+    g.when = std::chrono::steady_clock::now ();
+    if (auto it = lan_circuits_.find (name); it != lan_circuits_.end ()) {
+        LanCircuit *c = it->second.get ();
+        // Every neighbour on it goes down, so routes through them are
+        // recomputed now; then it ignores whatever is still queued for it.
+        for (AdjacencyPtr &a : c->retire ()) g.held.push_back (std::move (a));
+        circuit_removed (c, g.remains);
+        std::erase (lan_order_, c);
+        g.remains.push_back (std::move (it->second));
+        lan_circuits_.erase (it);
+        DN_DEBUG ("removed LAN routing circuit {}", name);
+    }
+    if (dl) g.remains.push_back (std::move (dl));
+    graves_.push_back (std::move (g));
+    if (node () && !reaper_.linked ())
+        node ()->timers ().start (&reaper_, 5.0);
+}
+
+void BaseRouter::bury (std::unique_ptr<Element> e)
+{
+    if (!e) return;
+    Grave g;
+    g.when = std::chrono::steady_clock::now ();
+    g.remains.push_back (std::move (e));
     graves_.push_back (std::move (g));
     if (node () && !reaper_.linked ())
         node ()->timers ().start (&reaper_, 5.0);

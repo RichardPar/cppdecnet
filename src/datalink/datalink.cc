@@ -109,6 +109,41 @@ bool is_multinet_server (const std::string &device)
                            tail) == 0;
 }
 
+std::string DatalinkLayer::add_server (const CircuitConfig &c)
+{
+    std::set<std::string> used;
+    for (const auto &[n, dl] : circuits_) used.insert (n);
+    try {
+        auto srv = std::make_unique<MultinetServer> (
+            this, c, MultinetDevice::parse (c.device), std::move (used));
+        srv->start ();
+        servers_.push_back (std::move (srv));
+    } catch (const std::exception &e) {
+        return e.what ();
+    }
+    return {};
+}
+
+std::vector<MultinetServer *> DatalinkLayer::servers (const std::string &name) const
+{
+    std::vector<MultinetServer *> out;
+    for (const auto &s : servers_)
+        if (s->name () == name) out.push_back (s.get ());
+    return out;
+}
+
+std::unique_ptr<MultinetServer> DatalinkLayer::remove_server (MultinetServer *s)
+{
+    for (auto it = servers_.begin (); it != servers_.end (); ++it) {
+        if (it->get () != s) continue;
+        std::unique_ptr<MultinetServer> out = std::move (*it);
+        servers_.erase (it);
+        out->stop ();
+        return out;
+    }
+    return nullptr;
+}
+
 void DatalinkLayer::add_circuit (std::unique_ptr<Datalink> dl)
 {
     Datalink *raw = dl.get ();

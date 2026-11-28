@@ -799,6 +799,12 @@ std::string MultinetServer::next_name () const
 void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
                                const std::string &peer)
 {
+    // Accepted just before the server was stopped (its line removed, or
+    // the node stopping): there is no server to make a circuit for now.
+    if (stopping_.load ()) {
+        claimed_.fetch_sub (1);
+        return;
+    }
     auto *dll = static_cast<DatalinkLayer *> (parent ());
     DynamicCircuitOwner *owner = dll ? dll->dynamic_owner () : nullptr;
     if (!owner) {

@@ -196,8 +196,8 @@ protected:
     // Does the configuration give this address a name?  See reach().
     bool named_node (Nodeid id) const;
 
-    void circuit_added (PtpCircuit *c) override;
-    void circuit_removed (PtpCircuit *c,
+    void circuit_added (Circuit *c, bool lan) override;
+    void circuit_removed (Circuit *c,
                           std::vector<std::unique_ptr<Element>> &bury) override;
 
     // Recompute best routes for destinations first..last.  Port of
@@ -277,8 +277,8 @@ protected:
                     nice::ReplyDict &resp) override;
     void node_char (nice::NiceReply &r) override;
 
-    void circuit_added (PtpCircuit *c) override;
-    void circuit_removed (PtpCircuit *c,
+    void circuit_added (Circuit *c, bool lan) override;
+    void circuit_removed (Circuit *c,
                           std::vector<std::unique_ptr<Element>> &bury) override;
 
 private:

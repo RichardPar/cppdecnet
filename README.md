@@ -404,7 +404,7 @@ running node and keeps the changes:
 
 ```
 http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
-     [--cert FILE --key FILE] [--setup-from 192.168.10.0/24]
+     [--write-config] [--cert FILE --key FILE] [--setup-from 192.168.10.0/24]
 ```
 
 ![The configuration overview](doc/images/web-config.png)
@@ -414,22 +414,50 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Page | Changes | Takes effect |
 |---|---|---|
 | Nodes | set or remove a node's name | at once |
-| Circuits | add or remove a circuit | at once for Multinet connect, listen and UDP; on restart for Ethernet, DDCMP and Multinet `:server` lines |
+| Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | Accounts | web accounts and their roles (admin only) | at once |
 | Password | your own password | at once |
 
-Anything that waits for a restart is listed on the overview, with a
-**Restart decnetd** button. decnetd then exits with status 75, so a
-service manager that restarts it on failure (as the installer's unit
-does) starts it again with the changes applied. Every circuit drops for a
-few seconds while it does.
+Changes apply to the running node as they are made, and only the circuit
+being added or removed is touched: the others, HECnet included, carry on.
+Removing a Multinet server line closes the connections it accepted.
+
+The one change that still needs a restart is this node's own name. It is
+listed on the overview, with a **Restart decnetd** button. decnetd then
+exits with status 75, so a service manager that restarts it on failure
+(as the installer's unit does) starts it again.
 
 ![Adding and removing circuits](doc/images/web-config-circuits.png)
 
-**Where changes are kept.** The main configuration file is never
-written. Changes go in the state directory, `/var/lib/decnet` unless
-`--state` says otherwise:
+**Where changes are kept.** With `--write-config`, changes are written
+into the main configuration file itself:
+
+- a name is changed on its node's own line, with any comment on the line
+  kept;
+- new lines are added at the end, under `# Added on the web configuration
+  pages.`;
+- a removed circuit's line is commented out with the date, not deleted;
+- everything else, comments included, is left as it was;
+- before each change, the file as it was is copied to
+  `<state>/<name>.prev`.
+
+decnetd must be allowed to write the file. It is written in place, so
+its directory need not be writable:
+
+```sh
+sudo chown richard /etc/decnet/myhecnet.conf    # the user decnetd runs as
+```
+
+The installer's service unit makes `/etc` read-only for decnetd
+(`ProtectSystem=full`). Keep the file elsewhere, or drop that line, to
+use `--write-config` there.
+
+Without `--write-config`, or when decnetd may not write the file (the
+overview says why), changes go in an overlay in the state directory
+instead. If the overlay already has changes when `--write-config` starts
+working, they are moved into the main file once. The state directory is
+`/var/lib/decnet` unless `--state` says otherwise:
 
 | File | Holds |
 |---|---|

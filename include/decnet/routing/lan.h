@@ -66,6 +66,14 @@ public:
     virtual void start ();
     virtual void stop ();
 
+    // The circuit is being removed while the node runs: take every
+    // adjacency down, stop, and ignore whatever is still queued for it.
+    // Returns the adjacencies it held, for the caller to keep alive while
+    // timer expiries may still name them.  Call while the datalink is
+    // still open, so a router can say goodbye.
+    std::vector<AdjacencyPtr> retire ();
+    bool retired () const noexcept { return retired_; }
+
     // Send a data packet to a specific next hop.  A LAN has no notion of
     // "unreachable", so this always succeeds.
     void send_to_mac (ShortData &pkt, Macaddr nexthop);
@@ -133,6 +141,7 @@ protected:
     double                t3_;
     unsigned              cost_ = 4;
     std::map<std::uint16_t, LanAdjacency> adjacencies_;
+    bool                  retired_ = false;
 };
 
 // A LAN circuit on an endnode.  Port of route_eth.EndnodeLanCircuit.

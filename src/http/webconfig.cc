@@ -367,8 +367,11 @@ Response Server::config_page (const Request &req, Session *s,
     if (section.empty ()) {
         // ------------------------------------------------------ overview
         b += "<div class=\"grid\">\n<section class=\"card\"><div class=\"card-head\">"
-             "<h2 class=\"entity\"><span class=\"kind\">Saved in</span>Overlay</h2></div>"
-             "<table><tr><th>Changes</th><td>" + escape (live_->overlay_path ())
+             "<h2 class=\"entity\"><span class=\"kind\">Saved in</span>"
+           + std::string (live_->writes_main () ? "Main configuration" : "Overlay")
+           + "</h2></div><table><tr><th>Changes</th><td>" + escape (live_->saved_in ())
+           + (live_->why_not_main ().empty () ? std::string ()
+              : "<br><span class=\"none\">" + escape (live_->why_not_main ()) + "</span>")
            + "</td></tr><tr><th>Share users</th><td>" + escape (live_->users_path ())
            + "</td></tr><tr><th>Node names</th><td>"
            + std::to_string (live_->node_names ().size ()) + " set, "
@@ -383,7 +386,8 @@ Response Server::config_page (const Request &req, Session *s,
         b += live_->pending ().empty () ? badge ("Up to date") : badge ("Pending");
         b += "</div>";
         if (live_->pending ().empty ()) {
-            b += "<p class=\"none pad\">Everything saved is already in effect.</p>";
+            b += "<p class=\"none pad\">Everything saved is already in effect: changes "
+                 "apply to the running node as they are made.</p>";
         } else {
             b += "<ul class=\"pending\">";
             for (const std::string &p : live_->pending ())
@@ -485,10 +489,12 @@ Response Server::config_page (const Request &req, Session *s,
                + input ("t3", "Hello timer", "number", {}, "min=\"1\" placeholder=\"60\"")
                + input ("options", "Other options", "text", {}, "placeholder=\"--mop\"")
                + "<button class=\"btn\">Add</button></form>"
-                 "<p class=\"none small\">Multinet <code>host:port:connect</code>, "
-                 "<code>host:port:listen</code> and UDP circuits start at once.  "
-                 "Ethernet, DDCMP and Multinet <code>:server</code> lines are saved "
-                 "and start when decnetd restarts.</p></section>\n";
+                 "<p class=\"none small\">Circuits start at once, and removing one "
+                 "stops it at once: Multinet (<code>host:port:connect</code>, "
+                 "<code>:listen</code>, <code>:server</code>, UDP), Ethernet "
+                 "(<code>udp:</code>, <code>tap:</code>, <code>pcap:</code>, with "
+                 "<code>--mop</code> if wanted) and DDCMP.  Removing a server line "
+                 "closes its connections too.</p></section>\n";
     } else if (section == "shares") {
         // -------------------------------------------------------- shares
         bool any = false;

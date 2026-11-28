@@ -248,6 +248,14 @@ public:
     // routing layer, which registers itself.  Null until then, and a
     // server refuses connections while it is.
     void set_dynamic_owner (DynamicCircuitOwner *o) noexcept { dyn_owner_ = o; }
+
+    // Multinet server lines added or removed while the node runs.  Node
+    // thread only.  remove_server stops the listener and hands it back, to
+    // be kept until queued work cannot name it; the circuits it made are
+    // the caller's to remove first.
+    std::string add_server (const CircuitConfig &c);
+    std::vector<MultinetServer *> servers (const std::string &name) const;
+    std::unique_ptr<MultinetServer> remove_server (MultinetServer *s);
     DynamicCircuitOwner *dynamic_owner () const noexcept { return dyn_owner_; }
 
 private:

@@ -4,13 +4,17 @@
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/datalink/datalink.h"
+#include "decnet/datalink/bc.h"
+#include "decnet/datalink/ethernet.h"
 #include "decnet/datalink/multinet.h"
+#include "decnet/mop/mop.h"
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
 #include "decnet/routing/ptp.h"
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <cctype>
 #include <cerrno>
 #include <csignal>
@@ -86,6 +90,152 @@ std::string write_file_atomic (const std::string &path, const std::string &text,
     return {};
 }
 
+// ------------------------------------------------------------- MainFile
+
+namespace {
+
+// The main configuration file, edited in place: lines are changed,
+// commented out or added at the end, and everything else -- comments,
+// order, spacing -- is left as it was.
+class MainFile {
+public:
+    explicit MainFile (std::string path) : path_ (std::move (path)) {}
+
+    std::string load ()
+    {
+        lines_.clear ();
+        std::ifstream f (path_);
+        if (!f) return "cannot read " + path_;
+        for (std::string l; std::getline (f, l);) lines_.push_back (l);
+        return {};
+    }
+
+    // Write it back.  The old version goes to backup first.  Written in
+    // place, not renamed, so the file keeps its owner and mode and its
+    // directory need not be writable.
+    std::string save (const std::string &backup)
+    {
+        {
+            std::ifstream in (path_, std::ios::binary);
+            std::ofstream out (backup, std::ios::binary | std::ios::trunc);
+            if (in && out) out << in.rdbuf ();
+        }
+        std::ofstream f (path_, std::ios::trunc);
+        if (!f) return "cannot write " + path_ + ": " + std::strerror (errno);
+        for (const std::string &l : lines_) f << l << "\n";
+        f.flush ();
+        if (!f) return "cannot write " + path_;
+        return {};
+    }
+
+    void set_node_name (Nodeid id, const std::string &name)
+    {
+        for (std::size_t i = 0; i < lines_.size (); ++i) {
+            if (!is_node (i, id)) continue;
+            auto t = spans (lines_[i]);
+            if (t.size () >= 3 && !opt_or_comment (lines_[i], t[2]))
+                lines_[i].replace (t[2].first, t[2].second - t[2].first, name);
+            else
+                lines_[i].insert (t[1].second, " " + name);
+            return;
+        }
+        append ("node " + id.str () + " " + name);
+    }
+
+    void remove_node_name (Nodeid id)
+    {
+        for (std::size_t i = 0; i < lines_.size (); ++i) {
+            if (!is_node (i, id)) continue;
+            auto t = spans (lines_[i]);
+            if (t.size () < 3 || opt_or_comment (lines_[i], t[2])) continue;
+            // Only an address and a name: the line goes.  With more on it
+            // (verification strings), only the name.
+            if (t.size () == 3) comment_out (i);
+            else lines_[i].erase (t[1].second, t[2].second - t[1].second);
+        }
+    }
+
+    void add_circuit (const std::string &line) { append ("circuit " + line); }
+
+    void remove_circuit (const std::string &name)
+    {
+        for (std::size_t i = 0; i < lines_.size (); ++i) {
+            std::vector<std::string> w;
+            try { w = split_config_line (lines_[i]); } catch (...) { continue; }
+            if (w.size () >= 2 && w[0] == "circuit") {
+                try { if (circname (w[1]) == name) comment_out (i); } catch (...) {}
+            }
+        }
+    }
+
+private:
+    using Span = std::pair<std::size_t, std::size_t>;
+
+    // Where the words of a line are.  Good enough for what is changed
+    // here: commands, addresses and names, which are never quoted.
+    static std::vector<Span> spans (const std::string &l)
+    {
+        std::vector<Span> out;
+        std::size_t i = 0;
+        while (i < l.size ()) {
+            while (i < l.size () && std::isspace (static_cast<unsigned char> (l[i]))) ++i;
+            if (i >= l.size ()) break;
+            std::size_t b = i;
+            while (i < l.size () && !std::isspace (static_cast<unsigned char> (l[i]))) ++i;
+            out.push_back ({ b, i });
+        }
+        return out;
+    }
+
+    static bool opt_or_comment (const std::string &l, Span s)
+    {
+        return l.compare (s.first, 2, "--") == 0 || l[s.first] == '#';
+    }
+
+    bool is_node (std::size_t i, Nodeid id) const
+    {
+        std::vector<std::string> w;
+        try { w = split_config_line (lines_[i]); } catch (...) { return false; }
+        if (w.size () < 2 || w[0] != "node" || w[1][0] == '@') return false;
+        try { return Nodeid::parse (w[1]) == id; } catch (...) { return false; }
+    }
+
+    void comment_out (std::size_t i)
+    {
+        lines_[i] = "# removed on the web " + today () + ": " + lines_[i];
+    }
+
+    void append (const std::string &line)
+    {
+        static const std::string marker =
+            "# Added on the web configuration pages.";
+        if (std::find (lines_.begin (), lines_.end (), marker) == lines_.end ()) {
+            if (!lines_.empty () && !lines_.back ().empty ()) lines_.push_back ("");
+            lines_.push_back (marker);
+        }
+        lines_.push_back (line);
+    }
+
+    static std::string today ()
+    {
+        std::time_t t = std::time (nullptr);
+        std::tm tm {};
+#ifdef _WIN32
+        localtime_s (&tm, &t);
+#else
+        localtime_r (&t, &tm);
+#endif
+        char buf[16];
+        std::strftime (buf, sizeof buf, "%Y-%m-%d", &tm);
+        return buf;
+    }
+
+    std::string              path_;
+    std::vector<std::string> lines_;
+};
+
+}   // namespace
+
 // ------------------------------------------------------------ LiveConfig
 
 LiveConfig::LiveConfig (Node *node)
@@ -93,14 +243,63 @@ LiveConfig::LiveConfig (Node *node)
       overlay_ (node->config ().overlay_path ()),
       users_ (node->config ().fal_web_users_path ())
 {
+    const Config &cfg = node->config ();
     std::error_code ec;
-    std::filesystem::create_directories (node->config ().state_dir (), ec);
+    std::filesystem::create_directories (cfg.state_dir (), ec);
     load ();
     // Which running circuits the main file gave: everything the overlay
     // did not add, and whatever it removes.
-    for (const CircuitConfig &c : node->config ().circuits ())
+    for (const CircuitConfig &c : cfg.circuits ())
         if (!circuits_.count (c.name)) main_circuits_.insert (c.name);
     for (const std::string &n : removed_circuits_) main_circuits_.insert (n);
+
+    // Write into the main file, if asked and allowed.
+    if (cfg.write_config ()) {
+        main_path_ = cfg.main_path ();
+        if (main_path_.empty ()) {
+            main_why_ = "the configuration was not read from a file";
+#ifndef _WIN32
+        } else if (::access (main_path_.c_str (), W_OK) != 0) {
+            main_why_ = "decnetd may not write " + main_path_ + " ("
+                      + std::strerror (errno) + "); give it to the user decnetd "
+                        "runs as, or changes go in the overlay";
+#endif
+        } else {
+            main_mode_ = true;
+        }
+        if (!main_why_.empty ()) DN_WARN ("web configuration: {}", main_why_);
+    }
+    if (main_mode_ && (!node_names_.empty () || !removed_names_.empty ()
+                       || !circuits_.empty () || !removed_circuits_.empty ())) {
+        // What the overlay held moves into the main file, once.
+        MainFile f (main_path_);
+        if (f.load ().empty ()) {
+            for (const auto &[id, n] : node_names_) f.set_node_name (Nodeid (id), n);
+            for (std::uint16_t id : removed_names_) f.remove_node_name (Nodeid (id));
+            for (const auto &[n, line] : circuits_) f.add_circuit (line);
+            for (const std::string &n : removed_circuits_) f.remove_circuit (n);
+            if (f.save (backup_path ()).empty ()) {
+                std::filesystem::rename (overlay_, overlay_ + ".merged", ec);
+                DN_INFO ("web configuration: moved the overlay's changes into {}",
+                         main_path_);
+                for (const auto &[n, line] : circuits_) main_circuits_.insert (n);
+                for (const std::string &n : removed_circuits_) main_circuits_.erase (n);
+                circuits_.clear ();
+                removed_circuits_.clear ();
+            }
+        }
+    }
+}
+
+std::string LiveConfig::backup_path () const
+{
+    std::string base = std::filesystem::path (main_path_).filename ().string ();
+    return node_->config ().state_dir () + "/" + base + ".prev";
+}
+
+std::string LiveConfig::saved_in () const
+{
+    return main_mode_ ? main_path_ : overlay_;
 }
 
 void LiveConfig::load ()
@@ -201,13 +400,23 @@ std::string LiveConfig::set_node_name (const std::string &address,
         if (id != node_->nicenode ().id) return why;
         pend = "this node's name becomes " + n + " when decnetd restarts";
     }
-    // Names are unique: the overlay gives this one to this address only.
+    // Names are unique: the record gives this one to this address only.
     for (auto it = node_names_.begin (); it != node_names_.end ();)
         it = (it->second == n && it->first != id.value ())
            ? node_names_.erase (it) : std::next (it);
     node_names_[id.value ()] = n;
     removed_names_.erase (id.value ());
-    if (std::string err = save_overlay (); !err.empty ()) return err;
+    std::string err;
+    if (main_mode_) {
+        MainFile f (main_path_);
+        if ((err = f.load ()).empty ()) {
+            f.set_node_name (id, n);
+            err = f.save (backup_path ());
+        }
+    } else {
+        err = save_overlay ();
+    }
+    if (!err.empty ()) return err;
     if (!pend.empty ()) pending_.push_back (pend);
     DN_INFO ("web configuration: node {} is now {}", id.str (), n);
     return {};
@@ -221,8 +430,18 @@ std::string LiveConfig::remove_node_name (const std::string &address)
     if (std::string why = node_->clear_operator_name (id); !why.empty ())
         return why;
     node_names_.erase (id.value ());
-    removed_names_.insert (id.value ());
-    if (std::string err = save_overlay (); !err.empty ()) return err;
+    std::string err;
+    if (main_mode_) {
+        MainFile f (main_path_);
+        if ((err = f.load ()).empty ()) {
+            f.remove_node_name (id);
+            err = f.save (backup_path ());
+        }
+    } else {
+        removed_names_.insert (id.value ());
+        err = save_overlay ();
+    }
+    if (!err.empty ()) return err;
     DN_INFO ("web configuration: node {} no longer has a name", id.str ());
     return {};
 }
@@ -232,11 +451,11 @@ std::string LiveConfig::remove_node_name (const std::string &address)
 bool LiveConfig::live_capable (const std::string &type,
                                const std::string &device) const
 {
+    (void) device;
+    // Everything a router can have; an endnode has its one circuit, fixed.
     datalink::DatalinkLayer *dll = node_->datalink ();
-    if (!dll || !dll->dynamic_owner ()) return false;   // routers only
-    // Point to point Multinet links, connect, listen or UDP.  Servers,
-    // Ethernet and DDCMP wait for a restart.
-    return type == "Multinet" && !datalink::is_multinet_server (device);
+    if (!dll || !dll->dynamic_owner ()) return false;
+    return type == "Multinet" || type == "Ethernet" || type == "DDCMP";
 }
 
 std::string LiveConfig::circuit_origin (const std::string &name) const
@@ -244,6 +463,85 @@ std::string LiveConfig::circuit_origin (const std::string &name) const
     if (circuits_.count (name)) return "web";
     if (main_circuits_.count (name)) return "config";
     return {};
+}
+
+std::string LiveConfig::start_circuit (const CircuitConfig &c)
+{
+    datalink::DatalinkLayer *dll = node_->datalink ();
+    routing::BaseRouter *router = node_->routing ();
+    if (c.type == "Multinet" && datalink::is_multinet_server (c.device)) {
+        if (std::string why = dll->add_server (c); !why.empty ()) return why;
+        return {};
+    }
+    std::unique_ptr<datalink::Datalink> dl = datalink::DatalinkLayer::create (dll, c);
+    if (!dl) return "could not make that circuit; see the log";
+    datalink::Datalink *raw = dl.get ();
+    if (auto *bc = dynamic_cast<datalink::BcDatalink *> (raw)) {
+        // Every port first, then open: the receive thread reads the port
+        // list without a lock, and pcap's filter is made from it.
+        dll->add_circuit (std::move (dl));
+        if (!router->add_lan_circuit (c, bc)) {
+            dll->remove_circuit (c.name);       // never opened
+            return "could not start that circuit; see the log";
+        }
+        if (c.mop && node_->mop ()) node_->mop ()->add_circuit (c.name, bc);
+        bc->open ();
+        auto *eth = dynamic_cast<datalink::Ethernet *> (bc);
+        if (eth && !eth->is_open ()) {
+            stop_circuit (c.name);
+            return "could not open " + c.device + "; see the log";
+        }
+        return {};
+    }
+    dll->add_circuit (std::move (dl));
+    if (!dll->dynamic_owner ()->add_dynamic_circuit (c, raw)) {
+        dll->remove_circuit (c.name);           // nothing started yet
+        return "could not start that circuit; see the log";
+    }
+    return {};
+}
+
+std::string LiveConfig::stop_circuit (const std::string &name)
+{
+    datalink::DatalinkLayer *dll = node_->datalink ();
+    routing::BaseRouter *router = node_->routing ();
+    if (!dll || !router || !dll->dynamic_owner ()) return "not on an end node";
+
+    // A Multinet server line: its listener, and every circuit it made.
+    if (auto servers = dll->servers (name); !servers.empty ()) {
+        for (datalink::MultinetServer *srv : servers) {
+            for (const std::string &c : std::set<std::string> (srv->live_circuits ())) {
+                if (auto *p = dynamic_cast<datalink::PtpDatalink *> (dll->circuit (c)))
+                    p->retire_link ();
+                dll->dynamic_owner ()->retire_dynamic_circuit (c, dll->remove_circuit (c));
+            }
+            router->bury (dll->remove_server (srv));
+        }
+        return {};
+    }
+    datalink::Datalink *dl = dll->circuit (name);
+    if (!dl) return {};                         // not running: nothing to stop
+    if (auto *bc = dynamic_cast<datalink::BcDatalink *> (dl)) {
+        // MOP first, then the routing circuit, which says goodbye while the
+        // link is still open; then close the link.  All kept a while.
+        if (node_->mop ())
+            if (auto mc = node_->mop ()->remove_circuit (name)) router->bury (std::move (mc));
+        std::unique_ptr<datalink::Datalink> owned = dll->remove_circuit (name);
+        router->retire_lan_circuit (name, std::move (owned));
+        bc->close ();
+        return {};
+    }
+    if (dynamic_cast<datalink::AcceptedMultinet *> (dl))
+        return name + " is a connection to a Multinet server; it goes when the "
+               "caller disconnects";
+    if (auto *ptp = dynamic_cast<datalink::PtpDatalink *> (dl)) {
+        // Stop the link first, so nothing more arrives from it, then take
+        // the routing circuit and its neighbour down and bury both.
+        ptp->retire_link ();
+        dll->dynamic_owner ()->retire_dynamic_circuit (name, dll->remove_circuit (name));
+        return {};
+    }
+    return "cannot remove that kind of circuit while running";
 }
 
 std::string LiveConfig::add_circuit (const std::string &text)
@@ -254,8 +552,7 @@ std::string LiveConfig::add_circuit (const std::string &text)
         Config probe = Config::from_string ("circuit " + line, "web");
         if (probe.circuits ().size () != 1) return "not a circuit";
         c = probe.circuits ().front ();
-        if (c.type == "Multinet" && !datalink::is_multinet_server (c.device))
-            datalink::MultinetDevice::parse (c.device);   // says what is wrong
+        if (c.type == "Multinet") datalink::MultinetDevice::parse (c.device);
     } catch (const std::exception &e) {
         std::string why = e.what ();
         if (why.rfind ("web:1: ", 0) == 0) why.erase (0, 7);
@@ -266,32 +563,40 @@ std::string LiveConfig::add_circuit (const std::string &text)
 
     datalink::DatalinkLayer *dll = node_->datalink ();
     routing::BaseRouter *router = node_->routing ();
+    const bool server = c.type == "Multinet" && datalink::is_multinet_server (c.device);
     bool running = (dll && dll->circuit (c.name))
                 || (router && (router->circuit (c.name) || router->lan_circuit (c.name)));
     bool configured = main_circuits_.count (c.name) && !removed_circuits_.count (c.name);
-    if (running || configured || circuits_.count (c.name))
+    // Server lines may share a name; anything else may not.
+    if (!server && (running || configured || circuits_.count (c.name)))
+        return "there is already a circuit " + c.name;
+    if (server && (running || (configured && (!dll || dll->servers (c.name).empty ()))))
         return "there is already a circuit " + c.name;
 
     std::string pend;
     if (live_capable (c.type, c.device)) {
-        std::unique_ptr<datalink::Datalink> dl =
-            datalink::DatalinkLayer::create (dll, c);
-        if (!dl) return "could not make that circuit; see the log";
-        datalink::Datalink *raw = dl.get ();
-        dll->add_circuit (std::move (dl));
-        if (!dll->dynamic_owner ()->add_dynamic_circuit (c, raw)) {
-            dll->remove_circuit (c.name);       // nothing started yet
-            return "could not start that circuit; see the log";
-        }
+        if (std::string why = start_circuit (c); !why.empty ()) return why;
     } else {
         pend = "circuit " + c.name + " is added when decnetd restarts";
     }
 
     // Normalise the name in the saved line.
     std::size_t sp = line.find_first_of (" \t");
-    circuits_[c.name] = c.name + (sp == std::string::npos ? "" : line.substr (sp));
-    removed_circuits_.erase (c.name);
-    if (std::string err = save_overlay (); !err.empty ()) return err;
+    std::string saved = c.name + (sp == std::string::npos ? "" : line.substr (sp));
+    std::string err;
+    if (main_mode_) {
+        MainFile f (main_path_);
+        if ((err = f.load ()).empty ()) {
+            f.add_circuit (saved);
+            err = f.save (backup_path ());
+        }
+        if (err.empty ()) main_circuits_.insert (c.name);
+    } else {
+        circuits_[c.name] = saved;
+        removed_circuits_.erase (c.name);
+        err = save_overlay ();
+    }
+    if (!err.empty ()) return err;
     if (!pend.empty ()) pending_.push_back (pend);
     DN_INFO ("web configuration: circuit {} added{}", c.name,
              pend.empty () ? "" : " (on restart)");
@@ -306,34 +611,36 @@ std::string LiveConfig::remove_circuit (const std::string &raw_name)
 
     const std::string origin = circuit_origin (name);
     datalink::DatalinkLayer *dll = node_->datalink ();
-    routing::BaseRouter *router = node_->routing ();
-    datalink::Datalink *dl = dll ? dll->circuit (name) : nullptr;
     if (origin.empty ()) {
-        if (dl) return name + " is a connection to a Multinet server; it goes "
-                       "when the caller disconnects";
+        if (dll && dll->circuit (name))
+            return name + " is a connection to a Multinet server; it goes when "
+                   "the caller disconnects";
         return "there is no circuit " + name;
     }
     if (origin == "config" && removed_circuits_.count (name))
         return name + " is already removed; it goes when decnetd restarts";
 
     std::string pend;
-    auto *ptp = dynamic_cast<datalink::PtpDatalink *> (dl);
-    bool multinet = dynamic_cast<datalink::Multinet *> (dl)
-                 && !dynamic_cast<datalink::AcceptedMultinet *> (dl);
-    if (ptp && multinet && router && router->circuit (name)
-        && dll->dynamic_owner ()) {
-        // Stop the link first, so nothing more arrives from it, then take
-        // the routing circuit and its neighbour down and bury both.
-        ptp->retire_link ();
-        dll->dynamic_owner ()->retire_dynamic_circuit (name,
-                                                       dll->remove_circuit (name));
-    } else if (dl || (router && router->lan_circuit (name))) {
+    if (dll && dll->dynamic_owner ()) {
+        if (std::string why = stop_circuit (name); !why.empty ()) return why;
+    } else {
         pend = "circuit " + name + " is removed when decnetd restarts";
     }
 
-    if (origin == "web") circuits_.erase (name);
-    if (main_circuits_.count (name)) removed_circuits_.insert (name);
-    if (std::string err = save_overlay (); !err.empty ()) return err;
+    std::string err;
+    if (main_mode_) {
+        MainFile f (main_path_);
+        if ((err = f.load ()).empty ()) {
+            f.remove_circuit (name);
+            err = f.save (backup_path ());
+        }
+        if (err.empty ()) main_circuits_.erase (name);
+    } else {
+        if (origin == "web") circuits_.erase (name);
+        if (main_circuits_.count (name)) removed_circuits_.insert (name);
+        err = save_overlay ();
+    }
+    if (!err.empty ()) return err;
     if (!pend.empty ()) pending_.push_back (pend);
     DN_INFO ("web configuration: circuit {} removed{}", name,
              pend.empty () ? "" : " (on restart)");

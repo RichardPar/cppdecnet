@@ -46,14 +46,14 @@ L1Router::L1Router (Element *parent, const Config &config)
         dll->set_dynamic_owner (this);
 }
 
-void L1Router::circuit_added (PtpCircuit *c)
+void L1Router::circuit_added (Circuit *c, bool lan)
 {
-    auto u = std::make_unique<Update> (c, this, ptp_t1_, 1);
+    auto u = std::make_unique<Update> (c, this, lan ? bc_t1_ : ptp_t1_, 1);
     u->start ();
     updates_[c] = std::move (u);
 }
 
-void L1Router::circuit_removed (PtpCircuit *c,
+void L1Router::circuit_removed (Circuit *c,
                                 std::vector<std::unique_ptr<Element>> &bury)
 {
     if (auto it = updates_.find (c); it != updates_.end ()) {
@@ -424,15 +424,15 @@ L2Router::L2Router (Element *parent, const Config &config)
         area_updates_[c] = std::make_unique<Update> (c, this, bc_t1_, 2);
 }
 
-void L2Router::circuit_added (PtpCircuit *c)
+void L2Router::circuit_added (Circuit *c, bool lan)
 {
-    L1Router::circuit_added (c);
-    auto u = std::make_unique<Update> (c, this, ptp_t1_, 2);
+    L1Router::circuit_added (c, lan);
+    auto u = std::make_unique<Update> (c, this, lan ? bc_t1_ : ptp_t1_, 2);
     u->start ();
     area_updates_[c] = std::move (u);
 }
 
-void L2Router::circuit_removed (PtpCircuit *c,
+void L2Router::circuit_removed (Circuit *c,
                                 std::vector<std::unique_ptr<Element>> &bury)
 {
     if (auto it = area_updates_.find (c); it != area_updates_.end ()) {

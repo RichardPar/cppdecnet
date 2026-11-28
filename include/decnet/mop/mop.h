@@ -134,6 +134,10 @@ public:
     void start ();
     void stop ();
 
+    // Removed: stop, and ignore whatever is still queued.
+    void retire ();
+    bool retired () const noexcept { return retired_; }
+
     SysIdHandler *sysid () const noexcept { return sysid_.get (); }
     LoopHandler *loop () const noexcept { return loop_.get (); }
 
@@ -166,6 +170,7 @@ public:
     Element *timer_owner () noexcept override { return this; }
 
 private:
+    bool retired_ = false;
     using Later    = std::function<void ()>;
     using Callback = std::variant<SysIdDone, CountersDone, LoopDone, Later>;
     struct Pending {
@@ -211,6 +216,12 @@ public:
     { return order_; }
 
     void dispatch (Work &) override {}
+
+    // MOP on an Ethernet circuit added or removed while the node runs.
+    // remove_circuit stops it and hands it back, to be kept until queued
+    // work cannot name it.
+    void add_circuit (const std::string &name, datalink::BcDatalink *dl);
+    std::unique_ptr<MopCircuit> remove_circuit (const std::string &name);
 
 private:
     std::map<std::string, std::unique_ptr<MopCircuit>> circuits_;
