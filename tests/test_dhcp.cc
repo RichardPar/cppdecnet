@@ -195,28 +195,43 @@ DN_TEST (dhcp, each_token_gives_from_its_own_pool)
     std::string bob = tokens.create ("Bob", A ("1.156"), A ("1.157"), srv.allowed (), why);
     DN_ASSERT (why.empty ());
     Nodeid boot = A ("63.77");
+    // Systems, by their hardware addresses.
+    const std::string vax1 = "08-00-2B-11-11-11", vax2 = "08:00:2b:22:22:22",
+                      vax3 = "08002B333333", pdp1 = "08-00-2B-44-44-44",
+                      pdp2 = "08-00-2B-55-55-55";
+    auto ask = [&] (const std::string &name, const std::string &tok, const std::string &hw) {
+        return srv.request (boot, "REQUEST " + name + " " + tok + " " + hw);
+    };
 
-    // Not from a bootstrap address: no.
-    DN_ASSERT (contains (srv.request (A ("1.5"), "REQUEST NEWBIE " + alice), "ERR"));
-    DN_ASSERT (contains (srv.request (boot, "REQUEST NEWBIE 1-WRONG"), "not valid"));
+    // Not from a bootstrap address, no token, no hardware address: no.
+    DN_ASSERT (contains (srv.request (A ("1.5"), "REQUEST NEWBIE " + alice + " " + vax1), "ERR"));
+    DN_ASSERT (contains (ask ("NEWBIE", "1-WRONG", vax1), "not valid"));
+    DN_ASSERT (contains (srv.request (boot, "REQUEST NEWBIE " + alice), "hardware address"));
+    DN_ASSERT (contains (ask ("NEWBIE", alice, "08-00-2B"), "not a hardware address"));
     DN_ASSERT (contains (srv.request (boot, "hello"), "ERR"));
 
-    // Each from its own pool, one address per name.
-    DN_ASSERT_EQ (srv.request (boot, "REQUEST NEWBIE " + alice), std::string ("OK 1.152 NEWBIE"));
-    DN_ASSERT_EQ (srv.request (boot, "REQUEST BOBNOD " + bob), std::string ("OK 1.156 BOBNOD"));
-    DN_ASSERT_EQ (srv.request (boot, "REQUEST SECOND " + alice), std::string ("OK 1.153 SECOND"));
+    // Each from its own pool, one address per system.
+    DN_ASSERT_EQ (ask ("NEWBIE", alice, vax1), std::string ("OK 1.152 NEWBIE"));
+    DN_ASSERT_EQ (ask ("BOBNOD", bob, pdp1), std::string ("OK 1.156 BOBNOD"));
+    DN_ASSERT_EQ (ask ("SECOND", alice, vax2), std::string ("OK 1.153 SECOND"));
     DN_ASSERT_EQ (n.nicenode (A ("1.152")).name, std::string ("NEWBIE"));
     DN_ASSERT (contains (slurp (d.path / "web.conf"), "node 1.153 SECOND"));
-    // Asking again with a name it gave: the same answer.
-    DN_ASSERT_EQ (srv.request (A ("63.900"), "REQUEST newbie " + alice),
-                  std::string ("OK 1.152 NEWBIE"));
+    DN_ASSERT (contains (slurp (d.path / "dhcp-tokens"), "1.152=NEWBIE=08-00-2B-11-11-11"));
+
+    // The same system asking again, under whatever name: the same address.
+    DN_ASSERT_EQ (ask ("NEWBIE", alice, vax1), std::string ("OK 1.152 NEWBIE"));
+    DN_ASSERT_EQ (ask ("RENAMD", alice, "08-00-2b-11-11-11"), std::string ("OK 1.152 NEWBIE"));
+    // With another token: no, it has one.
+    DN_ASSERT (contains (ask ("NEWBIE", bob, vax1), "already has 1.152"));
+    // A name given to another system: not this one's.
+    DN_ASSERT (contains (ask ("NEWBIE", alice, vax3), "another system's"));
     // Alice's pool is used up; Bob's is not, and is not Alice's to use.
-    DN_ASSERT (contains (srv.request (boot, "REQUEST THIRD " + alice), "no address is free"));
-    DN_ASSERT_EQ (srv.request (boot, "REQUEST BOBTWO " + bob), std::string ("OK 1.157 BOBTWO"));
-    DN_ASSERT (contains (srv.request (boot, "REQUEST BOBTRI " + bob), "no address is free"));
+    DN_ASSERT (contains (ask ("THIRD", alice, vax3), "no address is free"));
+    DN_ASSERT_EQ (ask ("BOBTWO", bob, pdp2), std::string ("OK 1.157 BOBTWO"));
+    DN_ASSERT (contains (ask ("BOBTRI", bob, vax3), "no address is free"));
     // A name that is another node's: no.
     std::string carol = tokens.create ("Carol", A ("1.158"), A ("1.159"), srv.allowed (), why);
-    DN_ASSERT (contains (srv.request (boot, "REQUEST TAKEN " + carol), "ERR"));
+    DN_ASSERT (contains (ask ("TAKEN", carol, vax3), "ERR"));
     // What the range has left outside the pools: 1.154 and 1.155.
     DN_ASSERT_EQ (srv.free_addresses ().size (), 4u);   // 1.154, 1.155, 1.158, 1.159
 }
@@ -450,4 +465,59 @@ DN_TEST (dhcp, a_new_node_on_ethernet_gets_its_address)
     DN_ASSERT_EQ (slurp (cd.path / "dhcp-address"), std::string ("1.155 LANNOD\n"));
     client.stop ();
     server.stop ();
+}
+
+DN_TEST (dhcp, a_system_with_no_hardware_address_makes_one_and_keeps_it)
+{
+    // Made up: unicast, locally administered, in the server's form.
+    std::string a = random_hwaddr (), b = random_hwaddr ();
+    DN_ASSERT_EQ (a.size (), 17u);
+    unsigned first = static_cast<unsigned> (std::stoul (a.substr (0, 2), nullptr, 16));
+    DN_ASSERT_EQ (first & 0x03u, 0x02u);
+    DN_ASSERT (a != b);
+
+    // Kept: one made before is what the node says from then on, ahead of
+    // the host's own card.
+    TempDir d;
+    std::ofstream (d.path / "dhcp-hwaddr") << "02-11-22-33-44-55\n";
+    Config cc = Config::from_string (
+        "routing dhcp --type endnode\nnode 1.1 RTR\n"
+        "http --state " + d.str () + "\n"
+        "dhcp --server 1.1 --name KEEPER --token 1-X\n"
+        "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
+    cc.finish_dhcp_client ();
+    Node n (cc);
+    DhcpClient c (&n);
+    DN_ASSERT_EQ (c.system_hwaddr (), std::string ("02-11-22-33-44-55"));
+}
+
+DN_TEST (dhcp, a_named_system_comes_back_for_its_address)
+{
+    // A system that already has an address and a name (configured, or
+    // learned) moves to a bootstrap address and asks with its own name:
+    // it gets the address it had, if that is in the token's pool and free.
+    TempDir d;
+    Config c = Config::from_string (server_conf (d.str (), "node 1.155 OLDVAX\n"));
+    Node n (c);
+    LiveConfig live (&n);
+    DhcpTokens tokens ((d.path / "dhcp-tokens").string ());
+    DhcpServer srv (&n, &live, &tokens);
+    std::string why;
+    std::string tok = tokens.create ("Richard", A ("1.155"), A ("1.155"), srv.allowed (), why);
+    std::string other = tokens.create ("Bob", A ("1.156"), A ("1.157"), srv.allowed (), why);
+    Nodeid boot = A ("63.417");
+
+    // Not with a token whose pool does not hold it.
+    DN_ASSERT (contains (srv.request (boot, "REQUEST OLDVAX " + other + " 08-00-2B-46-00-62"),
+                         "is 1.155's"));
+    // With one that does: its own address back.
+    DN_ASSERT_EQ (srv.request (boot, "REQUEST OLDVAX " + tok + " 08-00-2B-46-00-62"),
+                  std::string ("OK 1.155 OLDVAX"));
+    DN_ASSERT (contains (slurp (d.path / "dhcp-tokens"), "1.155=OLDVAX=08-00-2B-46-00-62"));
+    // And from then on it is that system's.
+    DN_ASSERT (contains (srv.request (boot, "REQUEST OLDVAX " + tok + " 08-00-2B-99-99-99"),
+                         "another system's"));
+    // The executor's own name is never handed over.
+    std::string mine = tokens.create ("Eve", A ("1.158"), A ("1.159"), srv.allowed (), why);
+    DN_ASSERT (contains (srv.request (boot, "REQUEST RTR " + mine + " 08-00-2B-12-12-12"), "ERR"));
 }

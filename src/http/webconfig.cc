@@ -631,7 +631,9 @@ Response Server::config_page (const Request &req, Session *s,
                     std::string gave;
                     for (const auto &g : t.given)
                         gave += (gave.empty () ? "" : "<br>")
-                              + escape (g.address.str () + " " + g.node);
+                              + escape (g.address.str () + " " + g.node)
+                              + (g.hwaddr.empty () ? std::string ()
+                                 : " <span class=\"none\">" + escape (g.hwaddr) + "</span>");
                     std::size_t left = dhcp_->free_addresses (t).size ();
                     b += "<tr><td>" + std::to_string (t.id) + "</td><td>" + escape (t.owner)
                        + "</td><td>" + escape (t.first.str () + " to " + t.last.str ())

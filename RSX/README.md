@@ -49,9 +49,15 @@ system, with a token from that node's web configuration pages, and
 prints the answer:
 
 ```
->DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
 OK 29.152 NEWBIE
 ```
+
+The last argument is the system's hardware address, the Ethernet
+controller's own, as `NCP SHOW KNOWN LINES CHARACTERISTICS` shows it
+("Hardware address"). It must be given: it is how the server tells
+systems apart. It gives each one address, and the same one if it asks
+again.
 
 DECDHCP only answers a node on a bootstrap address, so first give the
 system a temporary address in area 63 (any number from 1 to 1023) and
@@ -65,7 +71,25 @@ not valid or a pool with nothing left. A failure on the way gives a step
 number (1 open, 2 connect, 3 send, 4 receive) and the status, as TSTIME
 does.
 
-Not tried on a real system yet: it is written from TSTIME, which is.
+Built and run on RAXDA (RSX-11M-PLUS V4.6 BL87, under SIMH). From 29.158
+it connects to DECDHCP, which refuses it as not on a bootstrap address,
+and reports `STEP 000002 FAILED, STATUS 177666`, as it should. Asking
+from a 63.x address and getting an address has not been tried yet.
+
+To fetch the source from a cppdecnet node's file share, use NFT's `/AS`
+switch, or the lines arrive joined together and MAC sees a few enormous
+ones:
+
+```
+>NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC
+```
+
+Under SIMH the "Hardware address" NCP shows is the one set in the
+emulator's configuration (`set xu mac=...`), often the DECnet address
+itself, such as `AA-00-04-00-9E-74` for 29.158. It stays the same
+whatever DECnet address RSX later uses, so it still identifies the
+system, as long as no two machines are configured with the same one.
+
 Build it the same way:
 
 ```

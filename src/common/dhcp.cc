@@ -2,6 +2,7 @@
 
 #include "decnet/common/logging.h"
 #include "decnet/config.h"
+#include "decnet/datalink/bc.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/http/auth.h"
 #include "decnet/liveconfig.h"
@@ -11,7 +12,9 @@
 #include "decnet/session/session.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <cctype>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -49,6 +52,25 @@ std::vector<std::string> words (const std::string &s)
     return out;
 }
 
+// A hardware address as 08-00-2B-12-34-56, from that, colons or bare hex.
+// Empty if it is not one.
+std::string normal_hwaddr (const std::string &in)
+{
+    std::string hex;
+    for (char c : in) {
+        if (c == '-' || c == ':' || c == '.') continue;
+        if (!std::isxdigit (static_cast<unsigned char> (c))) return {};
+        hex += static_cast<char> (std::toupper (static_cast<unsigned char> (c)));
+    }
+    if (hex.size () != 12) return {};
+    std::string out;
+    for (std::size_t i = 0; i < 12; i += 2) {
+        if (i) out += '-';
+        out += hex.substr (i, 2);
+    }
+    return out;
+}
+
 }   // namespace
 
 // ---------------------------------------------------------------- tokens
@@ -80,9 +102,14 @@ DhcpTokens::DhcpTokens (std::string path) : path_ (std::move (path))
                     std::size_t comma = field[5].find (',', p);
                     std::string item = field[5].substr (p, comma == std::string::npos
                                                                ? comma : comma - p);
-                    if (auto eq = item.find ('='); eq != std::string::npos)
-                        t.given.push_back ({ Nodeid::parse (item.substr (0, eq)),
-                                             item.substr (eq + 1) });
+                    if (auto eq = item.find ('='); eq != std::string::npos) {
+                        std::string rest = item.substr (eq + 1), hw;
+                        if (auto eq2 = rest.find ('='); eq2 != std::string::npos) {
+                            hw = rest.substr (eq2 + 1);
+                            rest.erase (eq2);
+                        }
+                        t.given.push_back ({ Nodeid::parse (item.substr (0, eq)), rest, hw });
+                    }
                     if (comma == std::string::npos) break;
                     p = comma + 1;
                 }
@@ -106,8 +133,10 @@ std::string DhcpTokens::save ()
         o << t.id << '\t' << clean (t.owner) << '\t' << t.created << '\t' << t.hash
           << '\t' << t.first.str () << '-' << t.last.str () << '\t';
         if (t.given.empty ()) o << '-';
-        for (std::size_t i = 0; i < t.given.size (); ++i)
+        for (std::size_t i = 0; i < t.given.size (); ++i) {
             o << (i ? "," : "") << t.given[i].address.str () << '=' << t.given[i].node;
+            if (!t.given[i].hwaddr.empty ()) o << '=' << t.given[i].hwaddr;
+        }
         o << '\n';
     }
     return write_file_atomic (path_, o.str (), 0600);
@@ -193,14 +222,27 @@ DhcpTokens::Token *DhcpTokens::check (const std::string &token)
     return nullptr;
 }
 
-std::string DhcpTokens::give (unsigned id, Nodeid address, const std::string &node)
+std::string DhcpTokens::give (unsigned id, Nodeid address, const std::string &node,
+                              const std::string &hwaddr)
 {
     for (Token &t : tokens_) {
         if (t.id != id) continue;
-        t.given.push_back ({ address, node });
+        t.given.push_back ({ address, node, hwaddr });
         return save ();
     }
     return "no such token";
+}
+
+std::string DhcpTokens::set_hwaddr (unsigned id, Nodeid address, const std::string &hwaddr)
+{
+    for (Token &t : tokens_)
+        if (t.id == id)
+            for (Given &g : t.given)
+                if (g.address == address) {
+                    g.hwaddr = hwaddr;
+                    return save ();
+                }
+    return "no such address";
 }
 
 // ---------------------------------------------------------------- server
@@ -312,10 +354,15 @@ std::string DhcpServer::request (Nodeid from, const std::string &text)
     }
     std::vector<std::string> w = words (text);
     if (!w.empty () && (w[0] == "REQUEST" || w[0] == "request")) w.erase (w.begin ());
-    if (w.size () != 2) return "ERR send REQUEST <name> <token>";
+    if (w.size () != 3)
+        return "ERR send REQUEST <name> <token> <hardware address>";
     std::string name;
     try { name = nodename (w[0]); }
     catch (const std::exception &e) { return std::string ("ERR ") + e.what (); }
+    // Which system is asking: its Ethernet hardware address, which every
+    // request must give.
+    std::string hw = normal_hwaddr (w[2]);
+    if (hw.empty ()) return "ERR " + w[2] + " is not a hardware address";
 
     DhcpTokens::Token *t = tokens_->check (w[1]);
     if (!t) {
@@ -323,26 +370,68 @@ std::string DhcpServer::request (Nodeid from, const std::string &text)
                  from.str (), name);
         return "ERR that token is not valid";
     }
-    // A name this token gave before: the same address again.
-    for (const auto &g : t->given)
-        if (g.node == name) return "OK " + g.address.str () + " " + name;
-    // The name must not belong to some other node.
-    if (const Nodeinfo *i = node_->find_node (name); i && i->id.area () != area)
-        return "ERR the name " + name + " is " + i->id.str () + "'s";
-
-    std::vector<Nodeid> free = free_addresses (*t);
-    if (free.empty ()) {
-        DN_WARN ("DECDHCP: {} asked for an address, but token {}'s pool ({} to {}) "
-                 "is used up", name, t->id, t->first.str (), t->last.str ());
-        return "ERR no address is free in this token's pool";
+    // The system, by its hardware address: one address each.  Asking
+    // again, under whatever name, gets the same one.
+    for (const auto &tok : tokens_->all ())
+        for (const auto &g : tok.given) {
+            if (g.hwaddr != hw) continue;
+            if (tok.id != t->id)
+                return "ERR this system (" + hw + ") already has " + g.address.str ()
+                     + ", from token " + std::to_string (tok.id);
+            DN_INFO ("DECDHCP: {} asked again, as {}: still {} {}", hw, name,
+                     g.address.str (), g.node);
+            return "OK " + g.address.str () + " " + g.node;
+        }
+    // A name this token gave to some other system: not this one's.
+    for (const auto &g : t->given) {
+        if (g.node != name) continue;
+        if (g.hwaddr.empty ()) {
+            // Given before hardware addresses were asked for: it is this
+            // system's from now on.
+            tokens_->set_hwaddr (t->id, g.address, hw);
+            return "OK " + g.address.str () + " " + name;
+        }
+        return "ERR " + name + " is another system's (" + g.hwaddr + ")";
     }
-    Nodeid a = free.front ();
+    // The name already names a node.  If that is an address in this
+    // token's pool that no token has given out and nobody is using, the
+    // system is coming back for the address it has always had: it gets it.
+    // Otherwise the name is another node's.
+    Nodeid a;
+    if (const Nodeinfo *i = node_->find_node (name); i && i->id.area () != area) {
+        const Nodeid had = i->id;
+        bool given = false;
+        for (const auto &tok : tokens_->all ())
+            for (const auto &g : tok.given)
+                if (g.address == had) given = true;
+        routing::BaseRouter *r = node_->routing ();
+        const bool up = r && r->find_adjacency (had);
+        const bool pooled = had.area () == t->first.area ()
+                         && had.tid () >= t->first.tid () && had.tid () <= t->last.tid ();
+        if (!pooled || given || up || had == node_->nicenode ().id) {
+            if (up && pooled && !given)
+                return "ERR " + name + " (" + had.str () + ") is still up; try again "
+                       "when it has gone";
+            return "ERR the name " + name + " is " + had.str () + "'s";
+        }
+        a = had;
+        DN_INFO ("DECDHCP: {} is coming back for {}", name, had.str ());
+    } else {
+        std::vector<Nodeid> free = free_addresses (*t);
+        if (free.empty ()) {
+            DN_WARN ("DECDHCP: {} asked for an address, but token {}'s pool ({} to {}) "
+                     "is used up", name, t->id, t->first.str (), t->last.str ());
+            return "ERR no address is free in this token's pool";
+        }
+        a = free.front ();
+    }
     if (std::string why = live_->set_node_name (a.str (), name); !why.empty ())
         return "ERR " + why;
-    if (std::string why = tokens_->give (t->id, a, name); !why.empty ())
+    if (std::string why = tokens_->give (t->id, a, name, hw); !why.empty ())
         return "ERR " + why;
-    DN_INFO ("DECDHCP: {} is now {} (token {}, for {}), asked from {}",
-             a.str (), name, t->id, t->owner, from.str ());
+    DN_INFO ("DECDHCP: {} is now {} (token {}, for {}), asked from {}{}",
+             a.str (), name, t->id, t->owner, from.str (),
+             hw.empty () ? std::string () : ", hardware " + hw);
     return "OK " + a.str () + " " + name;
 }
 
@@ -404,6 +493,14 @@ void DhcpClient::timeout ()
     } else if (!asking_) {
         const Config &cfg = node_->config ();
         std::string req = "REQUEST " + cfg.dhcp_name () + " " + cfg.dhcp_token ();
+        // Say which system this is.  The server insists.
+        std::string hw = system_hwaddr ();
+        if (hw.empty ()) {
+            DN_ERROR ("DECDHCP: no hardware address to identify this system");
+            done_ = true;
+            return;
+        }
+        req += " " + hw;
         if (session::Session *s = node_->session ()) {
             if (s->connect (cfg.dhcp_server_address (), session::EndUser::named ("DECDHCP"),
                             session::EndUser::named ("DECDHCP"), {},
@@ -412,6 +509,71 @@ void DhcpClient::timeout ()
         }
     }
     node_->timers ().start (this, asking_ ? 10.0 : 2.0);
+}
+
+std::string random_hwaddr ()
+{
+    std::string hex = http::random_token (6);
+    unsigned first = static_cast<unsigned> (std::stoul (hex.substr (0, 2), nullptr, 16));
+    first = (first & 0xFC) | 0x02;       // unicast, locally administered
+    char buf[3];
+    std::snprintf (buf, sizeof buf, "%02x", first);
+    return normal_hwaddr (std::string (buf) + hex.substr (2));
+}
+
+std::string DhcpClient::system_hwaddr () const
+{
+    // The first Ethernet circuit's hardware address.
+    if (datalink::DatalinkLayer *dll = node_->datalink ())
+        for (datalink::Datalink *dl : dll->circuits ())
+            if (auto *bc = dynamic_cast<datalink::BcDatalink *> (dl)) {
+                // Not one made up (--random-address, which marks it locally
+                // administered): that changes every start.
+                std::string a = bc->hwaddr ().str ();
+                unsigned first = 0;
+                try { first = static_cast<unsigned> (std::stoul (a.substr (0, 2), nullptr, 16)); }
+                catch (...) {}
+                if (bc->hwaddr () != Macaddr {} && !(first & 0x02)) return a;
+            }
+    // One given in the configuration.
+    if (!node_->config ().dhcp_hwaddr ().empty ()) return node_->config ().dhcp_hwaddr ();
+    // One made up before, and kept.
+    const std::string kept = node_->config ().state_dir () + "/dhcp-hwaddr";
+    if (std::ifstream f (kept); f) {
+        std::string a;
+        if (f >> a) {
+            std::string norm = normal_hwaddr (a);
+            if (!norm.empty ()) return norm;
+        }
+    }
+#ifdef __linux__
+    // This host's own network card: the first that is not the loopback.
+    std::error_code ec;
+    std::vector<std::string> names;
+    for (const auto &e : std::filesystem::directory_iterator ("/sys/class/net", ec))
+        names.push_back (e.path ().filename ().string ());
+    std::sort (names.begin (), names.end ());
+    for (const std::string &n : names) {
+        if (n == "lo") continue;
+        std::ifstream f ("/sys/class/net/" + n + "/address");
+        std::string a;
+        if (f >> a && a != "00:00:00:00:00:00") {
+            std::string norm = normal_hwaddr (a);
+            if (!norm.empty ()) return norm;
+        }
+    }
+#endif
+    // Nothing to say who this is: make an address up, once, and keep it so
+    // the server knows this system again next time.  Locally administered
+    // (the 02 bit), so it cannot be any real board's.
+    std::string made = random_hwaddr ();
+    if (std::string why = write_file_atomic (kept, made + "\n", 0644); !why.empty ()) {
+        DN_ERROR ("DECDHCP: cannot keep a made-up hardware address: {}", why);
+        return {};
+    }
+    DN_INFO ("DECDHCP: no hardware address here; using {} from now on (kept in {})",
+             made, kept);
+    return made;
 }
 
 void DhcpClient::answered (const std::string &reply)

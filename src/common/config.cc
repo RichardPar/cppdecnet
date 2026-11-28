@@ -429,6 +429,7 @@ void Config::apply (ConfigLine line)
         if (has (line, "server")) dhcp_server_addr_ = Nodeid::parse (opt (line, "server", empty));
         if (has (line, "name"))   dhcp_name_ = nodename (opt (line, "name", empty));
         if (has (line, "token"))  dhcp_token_ = opt (line, "token", empty);
+        if (has (line, "hwaddr")) dhcp_hwaddr_ = opt (line, "hwaddr", empty);
         return;
     }
 

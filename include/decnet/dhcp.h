@@ -11,7 +11,11 @@
 //
 //   2. It connects to DECDHCP (a named object, "0=DECDHCP") and sends
 //
-//          REQUEST <name> <token>
+//          REQUEST <name> <token> <hardware address>
+//
+//      The hardware address (the Ethernet controller's own, as NCP SHOW
+//      LINE CHARACTERISTICS gives it) must be given: it identifies the
+//      system, which gets one address, the same each time it asks.
 //
 //      The token was made on the web configuration pages for the person
 //      setting the node up.  The server takes the first free address in
@@ -58,6 +62,7 @@ public:
     struct Given {
         Nodeid      address;
         std::string node;
+        std::string hwaddr;             // the system's, if it said: 08-00-2B-...
     };
     struct Token {
         unsigned    id = 0;
@@ -82,7 +87,10 @@ public:
 
     // The token this string is, or null.
     Token *check (const std::string &token);
-    std::string give (unsigned id, Nodeid address, const std::string &node);
+    std::string give (unsigned id, Nodeid address, const std::string &node,
+                      const std::string &hwaddr = {});
+    // Record a system's hardware address against what a token gave.
+    std::string set_hwaddr (unsigned id, Nodeid address, const std::string &hwaddr);
 
 private:
     std::string save ();
@@ -133,6 +141,13 @@ public:
 
     // The answer arrived.
     void answered (const std::string &reply);
+
+    // What identifies this system to the server, the first there is: the
+    // Ethernet circuit's hardware address, the dhcp line's --hwaddr, one
+    // made up before and kept in <state>/dhcp-hwaddr, the host's own
+    // network card (Linux), or else one made up now, at random, and kept
+    // there for next time.
+    std::string system_hwaddr () const;
     void lost ();
 
 private:
@@ -141,6 +156,10 @@ private:
     bool  done_ = false;
     std::chrono::steady_clock::time_point started_;
 };
+
+// A made-up hardware address, 02-xx-xx-xx-xx-xx style: unicast and
+// locally administered, so it is no real board's.
+std::string random_hwaddr ();
 
 }   // namespace decnet
 

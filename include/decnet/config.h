@@ -260,6 +260,9 @@ public:
     Nodeid dhcp_server_address () const noexcept { return dhcp_server_addr_; }
     const std::string &dhcp_name () const noexcept { return dhcp_name_; }
     const std::string &dhcp_token () const noexcept { return dhcp_token_; }
+    // dhcp --hwaddr: what identifies this system, when it has no Ethernet
+    // circuit of its own to say.
+    const std::string &dhcp_hwaddr () const noexcept { return dhcp_hwaddr_; }
     std::string dhcp_address_path () const { return state_dir_ + "/dhcp-address"; }
 
     // For a DECDHCP client: take the stored address, or a bootstrap one.
@@ -337,7 +340,7 @@ private:
     bool                         dhcp_client_ = false;
     bool                         dhcp_bootstrapping_ = false;
     Nodeid                       dhcp_server_addr_;
-    std::string                  dhcp_name_, dhcp_token_;
+    std::string                  dhcp_name_, dhcp_token_, dhcp_hwaddr_;
     std::string                  api_socket_;
     unsigned                     api_mode_ = 0666;
     bool                         api_on_demand_ = false;

@@ -480,8 +480,9 @@ working, they are moved into the main file once. The state directory is
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
 | `web-users` | web accounts: name, role, password hash (mode 600) |
-| `dhcp-tokens` | DECDHCP tokens: who each is for, its pool, what it has given out, and a hash of it (mode 600) |
+| `dhcp-tokens` | DECDHCP tokens: who each is for, its pool, what it has given out and to which system (hardware address), and a hash of it (mode 600) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
+| `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
 
 A name set on the web keeps the node's other settings (verification
@@ -631,9 +632,9 @@ token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
 - **Its own pool.** Each token has a block of addresses inside the
   range, chosen when it is made: say 29.152 to 29.154 for Alice and
   29.155 to 29.156 for Bob. Pools of different tokens may not overlap.
-- **One address per node name.** A token gives one address per node
-  name from its pool, so one person can set up several nodes. Asking
-  again with a name it already gave gets the same address.
+- **One address per system.** A token gives one address to each system
+  that asks from its pool, so one person can set up several. Asking again
+  from the same system gets the same address; see below.
 - **Shown once.** The token is shown once, when it is made, and only a
   hash of it is kept.
 - **Managing them.** The page lists each token's owner, pool, how many
@@ -647,7 +648,7 @@ an address:
 ```
 routing dhcp --type endnode
 node 29.150 CPPNOD
-dhcp --server 29.150 --name NEWBIE --token 4-9F3A6C21B0D4E8F2
+dhcp --server 29.150 --name NEWBIE --token 4-9F3A6C21B0D4E8F2 [--hwaddr 08-00-2B-12-34-56]
 circuit mul-0 Multinet 192.168.10.151:7200:connect
 ```
 
@@ -655,7 +656,8 @@ The first time it starts, it has no address. What happens then:
 
 1. It takes a temporary address in the bootstrap area at random, such
    as `63.632`, and dials the Multinet server.
-2. It connects to `DECDHCP` and sends `REQUEST NEWBIE <token>`.
+2. It connects to `DECDHCP` and sends `REQUEST NEWBIE <token>
+   <hardware address>`.
 3. The server picks the first free address in that token's pool, names
    it, saves that like any web change, and answers `OK 29.152 NEWBIE`
    (or `ERR` and why).
@@ -664,6 +666,41 @@ The first time it starts, it has no address. What happens then:
 
 If it has no link within 30 seconds, perhaps because another new node
 picked the same temporary address, it starts again on another.
+
+**One address per system.** Every request must give the system's
+hardware address, the Ethernet controller's own, which is unique to each
+DEC (and every other) Ethernet board. The server keeps it with the
+address it gives:
+
+- the same system asking again, under any name, gets the same address;
+- a system that already has an address cannot get another with a
+  different token;
+- a name given to one system is refused to any other;
+- a system that already had a name and an address in the token's pool
+  before DECDHCP, VAXXY at 29.157 say, gets that address back when it asks
+  under that name (the reclaim rule). That holds while no token has given
+  the address out, and while the address is not up (it answers "still up,
+  try again" until the old adjacency has gone). This lets an existing
+  system move onto DECDHCP without changing address.
+
+A cppdecnet node sends the first of these it has:
+
+1. its Ethernet circuit's hardware address;
+2. `--hwaddr` on its `dhcp` line;
+3. one it made up before and kept in `<state>/dhcp-hwaddr`;
+4. the host's own network card (on Linux);
+5. failing all of those, one made up now, at random.
+
+A made-up address is unicast and locally administered (`02-...`), so it
+is no real board's. It is kept in `<state>/dhcp-hwaddr` and used at
+every start from then on, so the server knows the system again. An
+address made up by `--random-address` on a circuit is never used, since
+it changes every start.
+
+The DECDHCP page shows each system's hardware address beside the address
+it was given. One caution: SIMH machines take their hardware address
+from the emulator's settings, so two copies of the same setup can share
+one. Give each its own (`set xq mac=...`).
 
 **Kept in quarantine.** While a node is on a temporary address:
 
@@ -689,11 +726,13 @@ $ MCR NCP DEFINE EXECUTOR ADDRESS 63.417     ! VMS; reboot
 $ MCR NCP SET NODE 29.150 NAME CPPNOD
 ```
 
-On VMS, [`VMS/DECDHCP.COM`](VMS/DECDHCP.COM) asks, and defines the
-address it gets as the system's own. Reboot to come up on it:
+On VMS, [`VMS/DECDHCP.COM`](VMS/DECDHCP.COM) reads the hardware address
+from NCP, asks, and defines the address it gets as the system's own.
+Reboot to come up on it:
 
 ```
 $ @DECDHCP CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+This system is 08-00-2B-12-34-56
 OK 29.152 NEWBIE
 This system is now 29.152 (NEWBIE) in the permanent
 database.  Reboot to come up on it.
@@ -703,7 +742,7 @@ The asking part is the same as asking `TIMESTAMP` for the time:
 
 ```
 $ OPEN/READ/WRITE D CPPNOD::"0=DECDHCP"
-$ WRITE D "REQUEST NEWBIE 4-9F3A6C21B0D4E8F2"
+$ WRITE D "REQUEST NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56"
 $ READ D ANSWER
 $ CLOSE D
 $ SHOW SYMBOL ANSWER
@@ -711,16 +750,36 @@ $ SHOW SYMBOL ANSWER
 ```
 
 On RSX, [`RSX/DHCPRQ.MAC`](RSX/README.md#dhcprq) asks and prints the
-answer. Set the address the way it was set in the first place, then
-restart DECnet:
+answer, with the hardware address as its last argument, from `NCP SHOW
+KNOWN LINES CHARACTERISTICS`. Set the address it gives the way it was
+set in the first place, then restart DECnet:
 
 ```
->DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
 OK 29.152 NEWBIE
 ```
 
-Neither has been tried on a real VMS or RSX system yet. The server side
-they talk to is tested, over Ethernet as well as Multinet.
+Both have been run against CPPNOD: `DHCPRQ` on RSX-11M-PLUS (RAXDA)
+and `DECDHCP.COM` on OpenVMS VAX 6.2 (VAXXY), both under SIMH. Each
+reads or takes the hardware address, connects to DECDHCP and handles the
+answer. From their real addresses the server refuses them, as it should.
+
+`DECDHCP.COM` has also been run all the way through. VAXXY was moved to
+63.417 and rebooted. It asked CPPNOD as VAXXY, with its hardware address
+08-00-2B-46-00-62, and got `OK 29.157 VAXXY`: its old address back, by
+the reclaim rule above. After a second reboot it was on 29.157 again,
+adjacent on ETH-0. `DHCPRQ` has not yet been run from a 63.x address.
+The server side is tested over Ethernet as well as Multinet.
+
+To fetch either file from a cppdecnet node's file share:
+
+- **RSX NFT** needs `/AS` for a text file:
+  `NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC`.
+- **VMS `COPY`** needs the name in quotes for now:
+  `COPY CPPNOD::"DECDHCP.COM" []`. dnfal sends file names back in Unix
+  form (`/DECDHCP.COM`), which VMS cannot parse.
+- The system must know the server's name across reboots:
+  `MCR NCP DEFINE NODE 29.150 NAME CPPNOD` as well as `SET`.
 
 ## API
 
