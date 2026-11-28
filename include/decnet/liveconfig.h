@@ -144,6 +144,8 @@ private:
 // restart_exit_code, which a service manager restarting on failure (as
 // the installer's unit does) takes as a reason to start it again.
 bool restart_requested () noexcept;
+// Ask for that restart: set the flag and wake main.  Returns why not.
+std::string request_restart ();
 inline constexpr int restart_exit_code = 75;
 
 // Write text to path through a temporary file and a rename, so a reader

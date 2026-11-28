@@ -42,6 +42,101 @@ If something fails you get the node, a step number (1 open, 2 connect,
 3 send, 4 receive, 5 setting the clock) and the status, and it moves
 on to the next node.
 
+## DHCPRQ
+
+Asks a cppdecnet node's DECDHCP object for a DECnet address for this
+system, with a token from that node's web configuration pages, and
+prints the answer:
+
+```
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
+OK 29.152 NEWBIE
+```
+
+The last argument is the system's hardware address, the Ethernet
+controller's own, as `NCP SHOW KNOWN LINES CHARACTERISTICS` shows it
+("Hardware address"). It must be given: it is how the server tells
+systems apart. It gives each one address, and the same one if it asks
+again.
+
+DECDHCP only answers a node on a bootstrap address, so first give the
+system a temporary address in area 63 (any number from 1 to 1023) and
+start DECnet on it. RSX also has to know the server's name
+(`NCP SET NODE 29.150 NAME CPPNOD`). Once it has an answer, set that
+address as the system's, the same way it was set in the first place,
+and restart DECnet.
+
+RSX will not change the address of a running system (`NCP SET EXECUTOR
+ADDRESS` answers "parameter not applicable"). Change it in the permanent
+database with CFE, then shut down and boot:
+
+```
+>PIP DB0:[5,54]CETAB.SAV=DB0:[5,54]CETAB.MAC   ; a copy, to be safe
+>RUN DB0:[5,54]CFE
+Enter filename: DB0:[5,54]CETAB.MAC
+CFE>DEFINE EXECUTOR ADDRESS 63.418
+CFE>DEFINE EXECUTOR HOST 63.418
+CFE>DEFINE NODE 29.150 NAME CPPNOD             ; known after reboots too
+CFE>EXIT
+>@LB:[1,2]SHUTUP
+```
+
+Boot, run `DHCPRQ`, then do the same with the address it gave.
+
+A refusal comes back as `ERR` and the reason, such as a token that is
+not valid or a pool with nothing left. A failure on the way gives a step
+number (1 open, 2 connect, 3 send, 4 receive) and the status, as TSTIME
+does.
+
+Built and run on RAXDA (RSX-11M-PLUS V4.6 BL87, under SIMH). From 29.158
+it connects to DECDHCP, which refuses it as not on a bootstrap address,
+and reports `STEP 000002 FAILED, STATUS 177666`, as it should.
+
+It has also been run all the way through. RAXDA was moved to 63.418 with
+CFE and rebooted. `DHCPRQ CPPNOD RAXDA <token> AA-00-04-00-9E-74` got
+`OK 29.158 RAXDA`, its old address back by the reclaim rule. CFE put
+29.158 back, and after a reboot RAXDA was adjacent to CPPNOD on 29.158.
+
+To fetch the source from a cppdecnet node's file share, use NFT's `/AS`
+switch, or the lines arrive joined together and MAC sees a few enormous
+ones:
+
+```
+>NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC
+```
+
+`DHCPRQ.TSK` here, and in CPPNOD's guest share, is the image built on
+RAXDA, so you can skip building it. Fetch it contiguous, since INS will
+not install a task file that is not:
+
+```
+>NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK
+>INS DHCPRQ/TASK=...DHC
+```
+
+Run with nothing after it, it says how to use it.
+
+Under SIMH the "Hardware address" NCP shows is the one set in the
+emulator's configuration (`set xu mac=...`), often the DECnet address
+itself, such as `AA-00-04-00-9E-74` for 29.158. It stays the same
+whatever DECnet address RSX later uses, so it still identifies the
+system, as long as no two machines are configured with the same one.
+
+Build it the same way:
+
+```
+>MAC DHCPRQ,DHCPRQ/-SP=LB:[1,1]NETLIB/ML,SY:DHCPRQ
+>TKB
+TKB>DHCPRQ/-FP=DHCPRQ
+TKB>/
+Enter Options:
+TKB>ASG=NS0:1:2,TI0:5
+TKB>//
+>INS DHCPRQ/TASK=...DHC
+```
+
+It needs no privileges: unlike TSTIME it changes nothing itself.
+
 ## Keeping the clock right
 
 Run with no command line at all it takes the nodes from the logical

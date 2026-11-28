@@ -260,7 +260,10 @@ void EndnodeLanCircuit::send_hello ()
 void EndnodeLanCircuit::handle (RoutingPacketBase &pkt, Macaddr src)
 {
     if (auto *rh = dynamic_cast<RouterHello *> (&pkt)) {
-        if (rh->id.area () != parent_->homearea ()) return;   // not ours
+        // A router in another area is not ours -- unless this node is on a
+        // DECDHCP bootstrap address, asking that router's node for one.
+        const bool asking = node () && node ()->config ().dhcp_bootstrapping ();
+        if (rh->id.area () != parent_->homearea () && !asking) return;   // not ours
     // Address neighbours by their frame source address rather than the
     // derived Phase IV address.  Some systems do not receive on the derived
     // address.
@@ -516,7 +519,12 @@ void RoutingLanCircuit::handle (RoutingPacketBase &pkt, Macaddr src)
     }
 
     if (auto *eh = dynamic_cast<EndnodeHello *> (&pkt)) {
-        if (eh->id.area () != parent_->homearea ()) return;
+        // From another area, an endnode is ignored, unless it is on a
+        // DECDHCP bootstrap address: then it comes in quarantined, to ask
+        // for an address (and fetch files from FAL) and do nothing else.
+        const bool bootstrap = eh->id.area () != parent_->homearea ()
+                            && parent_->bootstrap_peer (eh->id, ENDNODE, true);
+        if (eh->id.area () != parent_->homearea () && !bootstrap) return;
         LanAdjacency &a = adjacencies_[eh->id.value ()];
         if (a.state == AdjState::up) {
             if (a.adj) a.adj->alive ();
@@ -533,6 +541,9 @@ void RoutingLanCircuit::handle (RoutingPacketBase &pkt, Macaddr src)
         info.blksize = std::min (eh->blksize, ETHMTU);
         info.tiver   = eh->tiver;
         info.timer   = eh->timer;
+        info.quarantine = bootstrap;
+        if (bootstrap)
+            DN_INFO ("{}: {} is asking for an address (DECDHCP)", name_, eh->id.str ());
         adjacency_up (eh->id.value (), info);
         return;
     }

@@ -84,6 +84,9 @@ struct Session {
     std::chrono::steady_clock::time_point created, used;
     // What the last change did, shown once on the page it returns to.
     std::string note, error;
+    // A DECDHCP token just made, and who for: shown once, with the setup
+    // lines for a new node, then forgotten.
+    std::string new_token, new_token_owner;
 };
 
 class Sessions {

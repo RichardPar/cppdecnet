@@ -266,6 +266,36 @@ DN_TEST (fal, get_as_text_sends_a_record_per_line)
     DN_ASSERT_EQ (d[2].payload, bytes_of ("three"));
 }
 
+DN_TEST (fal, a_binary_file_goes_as_fixed_records_whatever_is_asked)
+{
+    // VMS COPY asks for variable length records with carriage control.  An
+    // image cut into lines at each LF byte would not run, so a binary file
+    // is described and sent as fixed 512 byte records instead.
+    Tree t;
+    std::string image (1024, '\0');
+    image[3] = '\n';
+    image[600] = '\n';
+    t.file ("DHCPRQ.EXE", image);
+    Attributes want;
+    want.menu.set (Attributes::m_rfm).set (Attributes::m_rat);
+    want.rfm = Attributes::fb_var;
+    want.rat.set (Attributes::rat_cr);
+    Script s;
+    s << v7 () << want << access (Access::open, "DHCPRQ.EXE")
+      << control (Control::connect) << control (Control::get)
+      << complete (AccessComplete::close);
+    FalServer (s, { t.root }).run ();
+    auto at = s.all<Attributes> ();
+    DN_ASSERT (!at.empty ());
+    DN_ASSERT_EQ (static_cast<int> (at[0].rfm), static_cast<int> (Attributes::fb_fix));
+    DN_ASSERT_EQ (at[0].mrs, 512u);
+    DN_ASSERT (!at[0].rat[Attributes::rat_cr]);
+    auto d = s.all<Data> ();
+    DN_ASSERT_EQ (d.size (), 2u);
+    DN_ASSERT_EQ (d[0].payload, Bytes (image.begin (), image.begin () + 512));
+    DN_ASSERT_EQ (d[1].payload, Bytes (image.begin () + 512, image.end ()));
+}
+
 DN_TEST (fal, nothing_outside_the_root_is_reachable)
 {
     Tree t;

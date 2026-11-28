@@ -4,6 +4,7 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/tls.h"
 #include "decnet/liveconfig.h"
+#include "decnet/dhcp.h"
 #include "pages.h"
 
 #include "decnet/common/logging.h"
@@ -266,6 +267,8 @@ button.btn.small { padding: 5px 10px; font-size: 12.5px; }
 .who { margin-left: auto; display: flex; gap: 10px; align-items: center;
        font-weight: 600; }
 .seg.sub { margin: 0 0 16px; }
+pre.code { font: 12.5px var(--mono); background: var(--head); padding: 10px 12px;
+           border-radius: 8px; white-space: pre-wrap; margin: 8px 0; }
 ul.pending { margin: 10px 0; padding-left: 34px; }
 ul.pending li { margin: 4px 0; }
 .card + .card, section.card + section.card { margin-top: 0; }
@@ -752,6 +755,10 @@ Server::Server (Node *node, unsigned port, unsigned https_port,
         accounts_ = std::make_unique<WebAccounts> (cfg.state_dir () + "/web-users");
         sessions_ = std::make_unique<Sessions> ();
         throttle_ = std::make_unique<LoginThrottle> ();
+        if (cfg.dhcp_server ()) {
+            dhcp_tokens_ = std::make_unique<DhcpTokens> (cfg.state_dir () + "/dhcp-tokens");
+            dhcp_ = std::make_unique<DhcpServer> (node_, live_.get (), dhcp_tokens_.get ());
+        }
     }
 }
 
@@ -793,6 +800,8 @@ void set_timeouts (int fd)
 
 void Server::start ()
 {
+    // Session control has started by now: the DECDHCP object can go in.
+    if (dhcp_) dhcp_->start ();
     if (want_http_) {
         listener_ = listen_on (port_);
         if (!listener_) {

@@ -84,6 +84,8 @@ void L1Router::start ()
 void L1Router::adj_up (const AdjacencyPtr &adj)
 {
     BaseRouter::adj_up (adj);
+    // A bootstrap node is never routed to, and never advertised.
+    if (adj->quarantined ()) return;
     unsigned tid_ = adj->nodeid ().tid ();
 
     if (adj->ntype () == L1ROUTER || adj->ntype () == L2ROUTER) {
@@ -113,6 +115,7 @@ void L1Router::adj_down (const AdjacencyPtr &adj)
     std::uint8_t ntype = adj->ntype ();
     unsigned tid_ = adj->nodeid ().tid ();
     BaseRouter::adj_down (adj);
+    if (adj->quarantined ()) return;
 
     if (ntype == L1ROUTER || ntype == L2ROUTER) {
         l1_.columns.erase (adj.get ());
@@ -321,6 +324,18 @@ Update *L1Router::update_for (Circuit *c) const
 
 void L1Router::forward (ShortData &pkt)
 {
+    // DECDHCP bootstrap nodes: this node may send to one, and one may send
+    // to this node.  Nothing else goes to or from them.
+    if (AdjacencyPtr q = quarantined (pkt.dstnode)) {
+        if (pkt.src == nullptr) {
+            if (Circuit *out = q->circuit ()) ++out->counters ().orig_sent;
+            q->send (pkt);
+        }
+        return;
+    }
+    if (pkt.src && pkt.dstnode != nodeid_ && quarantined (pkt.srcnode))
+        return;
+
     bool oor = false;
     Adjacency *a = find_oadj (pkt.dstnode, oor);
     bool aged = false;

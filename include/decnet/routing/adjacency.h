@@ -31,6 +31,9 @@ struct AdjacencyInfo {
     unsigned      timer = 0;       // the neighbour's hello timer, if it sent one
     unsigned      priority = 0;    // broadcast circuits only
     unsigned      rphase = 4;
+    // A node asking DECDHCP for an address, on a temporary one: it may
+    // reach only this node, and is never routed to or advertised.
+    bool          quarantine = false;
 };
 
 class Adjacency : public Element, public Timer,
@@ -53,6 +56,7 @@ public:
     // Only meaningful on a broadcast circuit, where it decides the
     // designated router election; zero everywhere else.
     unsigned      priority () const noexcept { return info_.priority; }
+    bool          quarantined () const noexcept { return info_.quarantine; }
 
     // The cost of the circuit this adjacency is on; zero for the self
     // adjacency, which costs nothing to reach.

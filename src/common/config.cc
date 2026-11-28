@@ -3,6 +3,7 @@
 #include "decnet/common/logging.h"
 
 #include <algorithm>
+#include <random>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -201,6 +202,7 @@ Config Config::from_file (const std::string &path)
     std::ostringstream buf;
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
+    if (cfg.dhcp_client ()) cfg.finish_dhcp_client ();
     {
         std::error_code ec;
         auto abs = std::filesystem::absolute (path, ec);
@@ -244,6 +246,36 @@ void Config::load_overlay (const std::string &path)
         throw;
     }
     in_overlay_ = false;
+}
+
+void Config::finish_dhcp_client ()
+{
+    if (!dhcp_client_ || !routing_) return;
+    if (dhcp_name_.empty () || dhcp_token_.empty () || !dhcp_server_addr_)
+        throw std::runtime_error ("routing dhcp needs a dhcp line with --server, "
+                                  "--name and --token");
+    // An address given before: use it, for good.
+    std::ifstream f (dhcp_address_path ());
+    std::string addr, name;
+    if (f >> addr >> name) {
+        routing_->id = Nodeid::parse (addr);
+        dhcp_bootstrapping_ = false;
+        name = nodename (name);
+    } else {
+        // None yet: a temporary address in the bootstrap area, at random so
+        // two new nodes are unlikely to pick the same one, to ask with.
+        std::random_device rd;
+        unsigned tid = 1 + rd () % 1023;
+        routing_->id = Nodeid (dhcp_area_, tid);
+        dhcp_bootstrapping_ = true;
+        name = dhcp_name_;
+    }
+    // This node's own name, for the address it has now.
+    std::erase_if (nodes_, [&] (const NodeConfig &n) { return n.name == name; });
+    NodeConfig self;
+    self.id = routing_->id;
+    self.name = name;
+    nodes_.push_back (self);
 }
 
 void Config::finish_web ()
@@ -376,6 +408,31 @@ void Config::apply (ConfigLine line)
         return;
     }
 
+    if (line.command == "dhcp") {
+        if (auto it = line.options.find ("pool"); it != line.options.end ()) {
+            for (const std::string &v : it->second) {
+                auto dash = v.find ('-');
+                if (dash == std::string::npos)
+                    throw std::runtime_error ("--pool is FIRST-LAST, as 29.150-29.159");
+                DhcpPool p { Nodeid::parse (v.substr (0, dash)),
+                             Nodeid::parse (v.substr (dash + 1)) };
+                if (p.first.area () != p.last.area () || p.last.tid () < p.first.tid ())
+                    throw std::runtime_error ("--pool " + v + ": one area, low to high");
+                dhcp_pools_.push_back (p);
+            }
+        }
+        if (has (line, "bootstrap-area")) {
+            dhcp_area_ = to_uint (opt (line, "bootstrap-area", empty), "bootstrap-area");
+            if (dhcp_area_ < 1 || dhcp_area_ > 63)
+                throw std::runtime_error ("--bootstrap-area is 1 to 63");
+        }
+        if (has (line, "server")) dhcp_server_addr_ = Nodeid::parse (opt (line, "server", empty));
+        if (has (line, "name"))   dhcp_name_ = nodename (opt (line, "name", empty));
+        if (has (line, "token"))  dhcp_token_ = opt (line, "token", empty);
+        if (has (line, "hwaddr")) dhcp_hwaddr_ = opt (line, "hwaddr", empty);
+        return;
+    }
+
     if (line.command == "remove") {
         // remove node ADDR | remove circuit NAME: written by the web
         // configuration into its overlay to take away something the main
@@ -403,7 +460,10 @@ void Config::apply (ConfigLine line)
         if (line.positional.empty ())
             throw std::runtime_error ("routing needs a node address");
         RoutingConfig r;
-        r.id = Nodeid::parse (line.positional[0]);
+        if (line.positional[0] == "dhcp")
+            dhcp_client_ = true;        // the address comes from a server
+        else
+            r.id = Nodeid::parse (line.positional[0]);
         if (has (line, "type")) r.type = node_type (opt (line, "type", empty));
         if (has (line, "maxnodes"))
             r.maxnodes = to_uint (opt (line, "maxnodes", empty), "maxnodes");

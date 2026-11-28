@@ -738,18 +738,24 @@ std::string LiveConfig::remove_share_user (const std::string &raw_name)
 
 // --------------------------------------------------------------- restart
 
-std::string LiveConfig::restart ()
+std::string request_restart ()
 {
 #ifdef _WIN32
-    return "restarting from the web is not supported on Windows";
+    return "restarting decnetd is not supported on Windows";
 #else
-    DN_INFO ("web configuration: restart requested");
     restart_flag.store (true);
     // main waits for SIGTERM with sigwait; a pending blocked signal wakes
     // it, and it stops the node cleanly.
     ::kill (::getpid (), SIGTERM);
     return {};
 #endif
+}
+
+std::string LiveConfig::restart ()
+{
+    DN_INFO ("web configuration: restart requested");
+    node_->restart_process ();
+    return {};
 }
 
 }   // namespace decnet

@@ -20,6 +20,7 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/tls.h"
 #include "decnet/liveconfig.h"
+#include "decnet/dhcp.h"
 #include "decnet/node.h"
 #include "decnet/routing/lan.h"
 #include "decnet/routing/ptp.h"
@@ -50,6 +51,7 @@ constexpr Section sections[] = {
     { "nodes",    "Nodes",     false },
     { "circuits", "Circuits",  false },
     { "shares",   "Shares",    false },
+    { "dhcp",     "DECDHCP",   false },
     { "accounts", "Accounts",  true  },
     { "password", "Password",  false },
 };
@@ -350,6 +352,7 @@ Response Server::config_page (const Request &req, Session *s,
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
         if (x.admin_only && !admin) continue;
+        if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
         b += "<a href=\"/config";
         if (*x.slug) { b += "/"; b += x.slug; }
         b += "\"";
@@ -568,6 +571,123 @@ Response Server::config_page (const Request &req, Session *s,
         }
         if (!any)
             b += "<div class=\"card\"><p class=\"none pad\">This node shares no files.</p></div>";
+    } else if (section == "dhcp") {
+        // ------------------------------------------------------- DECDHCP
+        if (!dhcp_) {
+            b += "<div class=\"card\"><p class=\"none pad\">DECDHCP is not set up: it "
+                 "needs a <code>dhcp --pool FIRST-LAST</code> line.</p></div>\n";
+        } else {
+            const Config &cfg = node_->config ();
+            std::string pools;
+            for (const auto &p : cfg.dhcp_pools ())
+                pools += (pools.empty () ? "" : ", ") + p.first.str () + " to " + p.last.str ();
+            std::string free;
+            for (Nodeid a : dhcp_->free_addresses ())
+                free += (free.empty () ? "" : ", ") + a.str ();
+            b += "<div class=\"grid\">\n<section class=\"card\"><div class=\"card-head\">"
+                 "<h2 class=\"entity\"><span class=\"kind\">Addresses</span>Range</h2>"
+               + badge (free.empty () ? "Used up" : "On") + "</div><table>"
+                 "<tr><th>Range</th><td>" + escape (pools) + "</td></tr>"
+                 "<tr><th>Free now</th><td>"
+               + (free.empty () ? std::string ("<span class=\"none\">none</span>") : escape (free))
+               + "</td></tr><tr><th>Asked from</th><td>area "
+               + std::to_string (cfg.dhcp_bootstrap_area ()) + "</td></tr></table></section>\n"
+                 "</div>\n";
+
+            // A token just made: shown this once, with what the person it is
+            // for puts on the new node, filled in.
+            if (!s->new_token.empty ()) {
+                const std::string tok = std::move (s->new_token);
+                const std::string owner = std::move (s->new_token_owner);
+                s->new_token.clear ();
+                s->new_token_owner.clear ();
+                const std::string me = node_->name ();
+                const std::string addr = node_->nicenode ().id.str ();
+                // This node's Multinet server port, for a new node to dial.
+                std::string port;
+                for (const auto &c : cfg.circuits ()) {
+                    const std::string &d = c.device;
+                    if (c.type != "Multinet" || d.size () < 7
+                        || d.compare (d.size () - 7, 7, ":server") != 0)
+                        continue;
+                    const std::string rest = d.substr (0, d.size () - 7);
+                    port = rest.substr (rest.rfind (':') + 1);
+                    break;
+                }
+                const std::string area = std::to_string (cfg.dhcp_bootstrap_area ());
+                b += "<section class=\"card wide pad\"><h2 class=\"entity\">"
+                     "<span class=\"kind\">New token</span>For " + escape (owner) + "</h2>"
+                     "<p>Copy it now: it is not shown again.</p>"
+                     "<pre class=\"code\">" + escape (tok) + "</pre>"
+                     "<p class=\"small\">Send them this, with NAME the new node's name.</p>"
+                     "<h3>cppdecnet</h3><pre class=\"code\">routing dhcp --type endnode\n"
+                     "node " + escape (addr + " " + me) + "\n"
+                     "dhcp --server " + escape (addr) + " --name NAME --token "
+                   + escape (tok) + "\n"
+                   + (port.empty ()
+                        ? std::string ("circuit eth-0 Ethernet INTERFACE")
+                        : "circuit mul-0 Multinet " + escape (host_of (req)) + ":"
+                          + escape (port) + ":connect")
+                   + "</pre>"
+                     "<h3>VMS, on the same Ethernet</h3><pre class=\"code\">"
+                     "$ MCR NCP DEFINE EXECUTOR ADDRESS " + area + ".NNN   ! then reboot\n"
+                     "$ MCR NCP DEFINE NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "$ MCR NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "$ @DECDHCP " + escape (me) + " NAME " + escape (tok)
+                   + "   ! then reboot</pre>"
+                     "<h3>RSX, on the same Ethernet</h3><pre class=\"code\">"
+                     "&gt;DHCPRQ " + escape (me) + " NAME " + escape (tok) + " HW-ADDR</pre>"
+                     "<p class=\"none small\">VMS and RSX start on any address in area "
+                   + area + "; cppdecnet picks one itself.  DECDHCP.COM and DHCPRQ.MAC "
+                     "are in cppdecnet's VMS and RSX folders.</p></section>\n";
+            }
+
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">DECDHCP</span>Tokens</h2></div>";
+            if (dhcp_->tokens ().all ().empty ()) {
+                b += "<p class=\"none pad\">none yet</p>";
+            } else {
+                b += "<table class=\"list\"><thead><tr><th>Token</th><th>For</th>"
+                     "<th>Pool</th><th>Made</th><th>Gave</th><th></th></tr></thead><tbody>";
+                for (const auto &t : dhcp_->tokens ().all ()) {
+                    std::string gave;
+                    for (const auto &g : t.given)
+                        gave += (gave.empty () ? "" : "<br>")
+                              + escape (g.address.str () + " " + g.node)
+                              + (g.hwaddr.empty () ? std::string ()
+                                 : " <span class=\"none\">" + escape (g.hwaddr) + "</span>");
+                    std::size_t left = dhcp_->free_addresses (t).size ();
+                    b += "<tr><td>" + std::to_string (t.id) + "</td><td>" + escape (t.owner)
+                       + "</td><td>" + escape (t.first.str () + " to " + t.last.str ())
+                       + " <span class=\"none\">" + std::to_string (left) + " free</span>"
+                       + "</td><td>" + escape (t.created) + "</td><td class=\"dir\">"
+                       + (gave.empty () ? std::string ("<span class=\"none\">not used yet</span>")
+                                        : gave)
+                       + "</td><td>";
+                    if (admin)
+                        b += form_open (here, "revoke", s, "inline")
+                           + "<input type=\"hidden\" name=\"id\" value=\""
+                           + std::to_string (t.id) + "\"><button class=\"btn small danger\">"
+                             "Revoke</button></form>";
+                    b += "</td></tr>";
+                }
+                b += "</tbody></table>";
+            }
+            if (admin)
+                b += "<div class=\"pad\"><h2 class=\"entity\">Make a token</h2>"
+                   + form_open (here, "create", s)
+                   + input ("owner", "For", "text", {}, "maxlength=\"40\" "
+                            "placeholder=\"who is setting the node up\" required")
+                   + input ("first", "Pool from", "text", {}, "placeholder=\"29.152\" required")
+                   + input ("last", "Pool to", "text", {}, "placeholder=\"29.154\" required")
+                   + "<button class=\"btn\">Make</button></form>"
+                     "<p class=\"none small\">Each token has a pool of its own, inside the "
+                     "range above, not overlapping another token's.  It gives one address "
+                     "per node name from it.  The token is shown once, above, when it is "
+                     "made, with the lines to send whoever sets the node up.  Revoking it does not take addresses back; remove the nodes' "
+                     "names for that.</p></div>";
+            b += "</section>\n";
+        }
     } else if (section == "accounts") {
         // ------------------------------------------------------ accounts
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
@@ -697,6 +817,30 @@ Response Server::config_post (const Request &req, Session *s)
         } else if (action == "remove") {
             error = live_->remove_share_user (req.form ("name"));
             if (error.empty ()) note = "User " + req.form ("name") + " removed.";
+        }
+    } else if (here == "/config/dhcp" && dhcp_) {
+        if (action == "create") {
+            Nodeid first, last;
+            try {
+                first = Nodeid::parse (req.form ("first"));
+                last = Nodeid::parse (req.form ("last"));
+            } catch (const std::exception &e) {
+                error = std::string ("the pool: ") + e.what ();
+            }
+            std::string token;
+            if (error.empty ())
+                token = dhcp_->tokens ().create (req.form ("owner"), first, last,
+                                                 dhcp_->allowed (), error);
+            if (error.empty ()) {
+                note = "Token made for " + req.form ("owner") + ".";
+                s->new_token = token;
+                s->new_token_owner = req.form ("owner");
+            }
+        } else if (action == "revoke") {
+            unsigned id = 0;
+            try { id = static_cast<unsigned> (std::stoul (req.form ("id"))); } catch (...) {}
+            error = dhcp_->tokens ().revoke (id);
+            if (error.empty ()) note = "Token revoked.";
         }
     } else if (here == "/config/accounts") {
         std::string name = req.form ("name");

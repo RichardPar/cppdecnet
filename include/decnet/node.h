@@ -16,6 +16,7 @@
 #include <chrono>
 #include <map>
 #include <set>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -35,6 +36,7 @@ namespace events   { class Event; class EventLogger; }
 namespace http     { class Server; }
 namespace api      { class Server; }
 class NodeFetcher;
+class DhcpClient;
 class NameLearner;
 
 // The NSP counters kept for every node we have talked to.  Port of
@@ -165,6 +167,11 @@ public:
     // Start every layer in order, then the main loop on its own thread.
     void start ();
 
+    // Have decnetd stop and start again (request_restart), or whatever a
+    // test has put in its place.
+    void restart_process ();
+    void set_restart_hook (std::function<void ()> f) { restart_hook_ = std::move (f); }
+
     // Post a Shutdown item and wait for the main loop to finish.
     void stop ();
 
@@ -260,6 +267,8 @@ private:
     std::unique_ptr<session::Session>        session_;
     std::unique_ptr<mop::Mop>                mop_;
     std::unique_ptr<http::Server>            http_;
+    std::unique_ptr<DhcpClient>              dhcp_client_;
+    std::function<void ()>                   restart_hook_;
     std::unique_ptr<api::Server>             api_;
     std::unique_ptr<NodeFetcher>             node_fetcher_;
     std::unique_ptr<events::EventLogger>     event_logger_;
