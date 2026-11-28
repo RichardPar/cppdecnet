@@ -70,10 +70,11 @@ public:
     const char *claim_conflict (Nodeid id, const Circuit *asking,
                                 std::string &where) const;
 
-    // May a neighbour claiming id come in on circuit as a DECDHCP
-    // bootstrap node?  Only an endnode in the bootstrap area, on a circuit
-    // a Multinet server made, when this node hands out addresses.
-    bool bootstrap_peer (Nodeid id, std::uint8_t ntype, bool server_circuit) const;
+    // May a neighbour claiming id come in as a DECDHCP bootstrap node?
+    // Only an endnode in the bootstrap area, when this node hands out
+    // addresses, on a circuit that takes them: a LAN, or a circuit a
+    // Multinet server made (allowed_circuit says which this is).
+    bool bootstrap_peer (Nodeid id, std::uint8_t ntype, bool allowed_circuit) const;
     // The bootstrap neighbour with this address, if there is one up.
     AdjacencyPtr quarantined (Nodeid id) const;
 

@@ -42,6 +42,45 @@ If something fails you get the node, a step number (1 open, 2 connect,
 3 send, 4 receive, 5 setting the clock) and the status, and it moves
 on to the next node.
 
+## DHCPRQ
+
+Asks a cppdecnet node's DECDHCP object for a DECnet address for this
+system, with a token from that node's web configuration pages, and
+prints the answer:
+
+```
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+OK 29.152 NEWBIE
+```
+
+DECDHCP only answers a node on a bootstrap address, so first give the
+system a temporary address in area 63 (any number from 1 to 1023) and
+start DECnet on it. RSX also has to know the server's name
+(`NCP SET NODE 29.150 NAME CPPNOD`). Once it has an answer, set that
+address as the system's, the same way it was set in the first place,
+and restart DECnet.
+
+A refusal comes back as `ERR` and the reason, such as a token that is
+not valid or a pool with nothing left. A failure on the way gives a step
+number (1 open, 2 connect, 3 send, 4 receive) and the status, as TSTIME
+does.
+
+Not tried on a real system yet: it is written from TSTIME, which is.
+Build it the same way:
+
+```
+>MAC DHCPRQ,DHCPRQ/-SP=LB:[1,1]NETLIB/ML,SY:DHCPRQ
+>TKB
+TKB>DHCPRQ/-FP=DHCPRQ
+TKB>/
+Enter Options:
+TKB>ASG=NS0:1:2,TI0:5
+TKB>//
+>INS DHCPRQ/TASK=...DHC
+```
+
+It needs no privileges: unlike TSTIME it changes nothing itself.
+
 ## Keeping the clock right
 
 Run with no command line at all it takes the nodes from the logical

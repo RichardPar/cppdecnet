@@ -411,3 +411,43 @@ DN_TEST (dhcp, area_63_is_never_advertised)
     client.stop ();
     server.stop ();
 }
+
+DN_TEST (dhcp, a_new_node_on_ethernet_gets_its_address)
+{
+    // The same over a LAN, as a VMS or RSX machine on the Ethernet would
+    // come: an endnode hello from area 63, quarantined on the LAN circuit.
+    TempDir sd, cd;
+    std::uint16_t pa = free_port (), pb = free_port ();
+    Config sc = Config::from_string (server_conf (sd.str (),
+        "circuit eth-0 Ethernet udp:" + std::to_string (pa) + ":127.0.0.1:"
+        + std::to_string (pb) + " --t3 2\n"));
+    std::string why, tok;
+    {
+        DhcpTokens t (sd.str () + "/dhcp-tokens");
+        tok = t.create ("Erin", A ("1.155"), A ("1.156"), range, why);
+    }
+    Node server (sc);
+    server.start ();
+
+    Config cc = Config::from_string (
+        "routing dhcp --type endnode\nnode 1.1 RTR\n"
+        "http --state " + cd.str () + "\n"
+        "dhcp --server 1.1 --name LANNOD --token " + tok + "\n"
+        "circuit eth-0 Ethernet udp:" + std::to_string (pb) + ":127.0.0.1:"
+        + std::to_string (pa) + " --t3 2\n");
+    cc.finish_dhcp_client ();
+    Nodeid boot = cc.routing ()->id;
+    Node client (cc);
+    std::atomic<bool> restarted { false };
+    client.set_restart_hook ([&] { restarted = true; });
+    client.start ();
+
+    DN_ASSERT (wait_until ([&] {
+        return on_node (server, [&] { return server.routing ()->quarantined (boot) != nullptr; }); }));
+    auto *l1 = dynamic_cast<routing::L1Router *> (server.routing ());
+    DN_ASSERT (!on_node (server, [&] { return l1->reachable (boot.tid ()); }));
+    DN_ASSERT (wait_until ([&] { return restarted.load (); }));
+    DN_ASSERT_EQ (slurp (cd.path / "dhcp-address"), std::string ("1.155 LANNOD\n"));
+    client.stop ();
+    server.stop ();
+}

@@ -667,8 +667,8 @@ picked the same temporary address, it starts again on another.
 
 **Kept in quarantine.** While a node is on a temporary address:
 
-- the server talks to it only on circuits a Multinet server made, and
-  only if it is an endnode in the bootstrap area;
+- the server lets it in only as an endnode in the bootstrap area, on an
+  Ethernet circuit or a circuit a Multinet server made;
 - it may connect only to `DECDHCP`, and anything else (`MIRROR`, `FAL`,
   ...) is refused;
 - nothing is routed to it or from it except between it and this node;
@@ -677,8 +677,50 @@ picked the same temporary address, it starts again on another.
 - `DECDHCP` itself refuses any request from outside the bootstrap area.
 
 Area 63 is not used on HECnet; `--bootstrap-area` picks another if that
-ever changes. VMS and RSX nodes still have their addresses set by hand,
-as always.
+ever changes.
+
+**From VMS and RSX.** A VMS or RSX machine on the same Ethernet can ask
+too. It has no way to pick a temporary address itself, so that step is
+by hand: give it any address in area 63, and restart DECnet (or reboot)
+to come up on it. Then it must know the server's name:
+
+```
+$ MCR NCP DEFINE EXECUTOR ADDRESS 63.417     ! VMS; reboot
+$ MCR NCP SET NODE 29.150 NAME CPPNOD
+```
+
+On VMS, [`VMS/DECDHCP.COM`](VMS/DECDHCP.COM) asks, and defines the
+address it gets as the system's own. Reboot to come up on it:
+
+```
+$ @DECDHCP CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+OK 29.152 NEWBIE
+This system is now 29.152 (NEWBIE) in the permanent
+database.  Reboot to come up on it.
+```
+
+The asking part is the same as asking `TIMESTAMP` for the time:
+
+```
+$ OPEN/READ/WRITE D CPPNOD::"0=DECDHCP"
+$ WRITE D "REQUEST NEWBIE 4-9F3A6C21B0D4E8F2"
+$ READ D ANSWER
+$ CLOSE D
+$ SHOW SYMBOL ANSWER
+  ANSWER = "OK 29.152 NEWBIE"
+```
+
+On RSX, [`RSX/DHCPRQ.MAC`](RSX/README.md#dhcprq) asks and prints the
+answer. Set the address the way it was set in the first place, then
+restart DECnet:
+
+```
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+OK 29.152 NEWBIE
+```
+
+Neither has been tried on a real VMS or RSX system yet. The server side
+they talk to is tested, over Ethernet as well as Multinet.
 
 ## API
 
@@ -1141,7 +1183,8 @@ in one process over real sockets. `BUILD` defaults to release; use
 ### RSX programs
 
 `RSX/` has a few MACRO-11 programs for testing from an RSX box, like
-TSTIME for querying the TIMESTAMP object. They get built on the PDP-11,
+TSTIME for querying the TIMESTAMP object and DHCPRQ for asking DECDHCP
+for an address. `VMS/DECDHCP.COM` does the latter from VMS. They get built on the PDP-11,
 not by make. Source and a built .TSK are both in there; see
 [RSX/README.md](RSX/README.md).
 

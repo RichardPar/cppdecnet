@@ -120,9 +120,9 @@ const char *BaseRouter::claim_conflict (Nodeid id, const Circuit *asking,
 }
 
 bool BaseRouter::bootstrap_peer (Nodeid id, std::uint8_t ntype,
-                                 bool server_circuit) const
+                                 bool allowed_circuit) const
 {
-    if (!node () || !server_circuit || ntype != ENDNODE) return false;
+    if (!node () || !allowed_circuit || ntype != ENDNODE) return false;
     const Config &cfg = node ()->config ();
     return cfg.dhcp_server () && id.area () == cfg.dhcp_bootstrap_area ()
         && id.area () != homearea ();
