@@ -205,6 +205,41 @@ public:
     // HTTP port.  Zero means not configured.
     unsigned http_port () const noexcept { return http_port_; }
 
+    // HTTPS: the port (zero for none), and the certificate and key files.
+    // Empty files mean a self-signed pair kept in the state directory.
+    // The configuration pages are offered only over HTTPS.
+    unsigned https_port () const noexcept { return https_port_; }
+    const std::string &https_cert () const noexcept { return https_cert_; }
+    const std::string &https_key () const noexcept { return https_key_; }
+
+    // Where the web configuration keeps what it changes: the overlay file
+    // (web.conf), the web accounts, extra file-share users and the
+    // self-signed certificate.  /var/lib/decnet unless --state says.
+    const std::string &state_dir () const noexcept { return state_dir_; }
+    std::string overlay_path () const { return state_dir_ + "/web.conf"; }
+    std::string fal_web_users_path () const
+    { return state_dir_ + "/fal-web.users"; }
+
+    // Networks the first web admin account may be created from, while
+    // there is none (--setup-from, CIDR).  Empty means the networks this
+    // node's own interfaces are on, and the loopback.
+    const std::vector<std::string> &setup_from () const noexcept
+    { return setup_from_; }
+
+    // True once web configuration is possible: HTTPS is configured.
+    bool web_config () const noexcept { return https_port_ != 0; }
+
+    // Apply an overlay file over what is already loaded: the web
+    // configuration's changes.  A node line replaces any entry for the
+    // same address or name, a circuit line any circuit of the same name,
+    // and "remove node ADDR" and "remove circuit NAME" take one away.
+    // A file that is not there is not an error.
+    void load_overlay (const std::string &path);
+
+    // After everything is loaded: file-share objects that already check a
+    // users file also read the web's own (fal_web_users_path).
+    void finish_web ();
+
     // API socket path and file mode.  An empty path means not configured.
     const std::string &api_socket () const noexcept { return api_socket_; }
     unsigned api_mode () const noexcept { return api_mode_; }
@@ -253,6 +288,11 @@ private:
     std::string                  identification_;
     std::string                  node_name_;
     unsigned                     http_port_ = 0;
+    unsigned                     https_port_ = 0;
+    std::string                  https_cert_, https_key_;
+    std::string                  state_dir_ = "/var/lib/decnet";
+    std::vector<std::string>     setup_from_;
+    bool                         in_overlay_ = false;
     std::string                  api_socket_;
     unsigned                     api_mode_ = 0666;
     bool                         api_on_demand_ = false;

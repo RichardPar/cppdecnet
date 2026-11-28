@@ -10,7 +10,8 @@
 //
 //     ROOT          the directory served
 //     rw            allow create, delete and rename (without a user file)
-//     users=FILE    check user names and passwords; see dap/fal_users.h
+//     users=FILE    check user names and passwords; see dap/fal_users.h.
+//                   May be repeated: the files are merged, the first wins.
 //     trace         log each DAP message
 //     ostype=N      the operating system type to claim; default 7, VMS
 //     filesys=N     the file system type to claim; default 3, RMS-32
@@ -208,13 +209,16 @@ int main (int argc, char **argv)
     ::_setmode (::_fileno (stdout), _O_BINARY);
 #endif
     dap::FalOptions opts;
-    std::string users_file;
+    // users= may be given more than once: the files are read in order, and
+    // a user in an earlier one wins.  decnetd adds the web configuration's
+    // own file after the configured one.
+    std::vector<std::string> users_files;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--hash")                         return make_hash ();
         if (a == "rw" || a == "--write")           opts.writable = true;
         else if (a == "trace" || a == "--trace")   opts.trace = true;
-        else if (a.rfind ("users=", 0) == 0)       users_file = a.substr (6);
+        else if (a.rfind ("users=", 0) == 0)       users_files.push_back (a.substr (6));
         else if (a.rfind ("ostype=", 0) == 0)
             opts.ostype = static_cast<std::uint8_t> (std::stoi (a.substr (7)));
         else if (a.rfind ("filesys=", 0) == 0)
@@ -247,11 +251,11 @@ int main (int argc, char **argv)
     if (who.proxy && who.password.empty ())
         user = (user.empty () ? who.source_user : user) + " by proxy";
 
-    if (!users_file.empty ()) {
-        // Read the file for each connection, so changes apply at once.
+    if (!users_files.empty ()) {
+        // Read the files for each connection, so changes apply at once.
         std::optional<dap::FalUser> auth;
         try {
-            auto users = dap::FalUsers::load (users_file, opts.root);
+            auto users = dap::FalUsers::load_all (users_files, opts.root);
             auth = users.authenticate (who);
         } catch (const std::exception &e) {
             log (40, e.what ());

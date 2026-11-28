@@ -58,7 +58,19 @@ public:
     void reconnect (bool now = false);
 
     // Work items reach the state machine through here.
-    void dispatch (Work &w) override { StateMachine<PtpDatalink>::dispatch (w); }
+    void dispatch (Work &w) override
+    {
+        if (link_retired_) return;      // removed: stale work
+        StateMachine<PtpDatalink>::dispatch (w);
+    }
+
+    // Take this link out of service for good, because its circuit is being
+    // removed while the node runs: stop and join the receive thread, close
+    // the connection, stop its timers, and ignore whatever is still queued
+    // for it.  Node thread only.  The object must then be kept until
+    // nothing queued can refer to it (BaseRouter's graveyard does that).
+    void retire_link ();
+    bool link_retired () const noexcept { return link_retired_; }
 
     // Common handling for every state, before the state action.  Virtual so
     // DDCMP can restart its protocol instead of its connection.
@@ -137,6 +149,7 @@ private:
     std::atomic<bool>        stopnow_ { false };
     std::atomic<bool>        thread_running_ { false };
     bool                     is_up_ = false;
+    bool                     link_retired_ = false;
     bool                     restart_now_ = false;
 };
 

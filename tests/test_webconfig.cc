@@ -1,0 +1,542 @@
+// The web configuration: the overlay, accounts and sessions, the pages'
+// gates (HTTPS, login, form tokens, roles), live changes, and HTTPS itself.
+
+#include "harness.h"
+
+#include "decnet/common/socket.h"
+#include "decnet/config.h"
+#include "decnet/dap/fal_users.h"
+#include "decnet/http/auth.h"
+#include "decnet/http/server.h"
+#include "decnet/liveconfig.h"
+#include "decnet/node.h"
+#include "decnet/routing/routing.h"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <sstream>
+#include <thread>
+
+#ifdef DN_HAVE_OPENSSL
+#include <openssl/ssl.h>
+#endif
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+using namespace decnet;
+using namespace decnet::http;
+namespace fs = std::filesystem;
+
+namespace {
+
+bool contains (const std::string &hay, const std::string &needle)
+{
+    return hay.find (needle) != std::string::npos;
+}
+
+std::string slurp (const fs::path &p)
+{
+    std::ifstream f (p);
+    std::stringstream s;
+    s << f.rdbuf ();
+    return s.str ();
+}
+
+// A state directory for one test, removed afterwards.
+struct TempDir {
+    fs::path path;
+    TempDir ()
+    {
+        path = fs::temp_directory_path ()
+             / ("dnweb-" + std::to_string (::getpid ()) + "-"
+                + std::to_string (std::chrono::steady_clock::now ()
+                                      .time_since_epoch ().count ()));
+        fs::create_directories (path);
+    }
+    ~TempDir () { std::error_code ec; fs::remove_all (path, ec); }
+    std::string str () const { return path.string (); }
+};
+
+std::uint16_t free_port ()
+{
+    SourceAddress any ("127.0.0.1", 0);
+    Socket s = any.create_server ();
+    sockaddr_storage sa {};
+    socklen_t len = sizeof sa;
+    ::getsockname (s.fd (), reinterpret_cast<sockaddr *> (&sa), &len);
+    return ntohs (reinterpret_cast<sockaddr_in *> (&sa)->sin_port);
+}
+
+template <typename P>
+bool wait_until (P pred, std::chrono::milliseconds timeout = std::chrono::seconds (15))
+{
+    auto deadline = std::chrono::steady_clock::now () + timeout;
+    while (std::chrono::steady_clock::now () < deadline) {
+        if (pred ()) return true;
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+    }
+    return pred ();
+}
+
+template <typename F>
+auto on_node (Node &n, F fn) -> decltype (fn ())
+{
+    using R = decltype (fn ());
+    auto p = std::make_shared<std::promise<R>> ();
+    auto f = p->get_future ();
+    n.add_work (std::make_unique<CallbackWork> ([p, fn] { p->set_value (fn ()); }));
+    if (f.wait_for (std::chrono::seconds (5)) != std::future_status::ready)
+        throw std::runtime_error ("node thread did not answer");
+    return f.get ();
+}
+
+// A router with web configuration over HTTPS, state in dir.
+std::string router_conf (const std::string &dir, const std::string &extra = "")
+{
+    return "routing 1.1 --type l1router\nnode 1.1 RTR\nnode 1.5 OLDNAM\n"
+           "http --https-port 1 --state " + dir + "\n" + extra;
+}
+
+Request req (const std::string &method, const std::string &path,
+             const std::string &body = {}, const std::string &cookie = {},
+             const std::string &peer = "127.0.0.1:40000")
+{
+    Request r;
+    r.method = method;
+    r.path = path;
+    r.body = body;
+    r.peer = peer;
+    r.secure = true;
+    r.headers["host"] = "rtr.example:8443";
+    if (!cookie.empty ()) r.headers["cookie"] = "dnsession=" + cookie;
+    return r;
+}
+
+std::string header_of (const Response &r, const std::string &name)
+{
+    for (const auto &[k, v] : r.headers) if (k == name) return v;
+    return {};
+}
+
+// The session token a Set-Cookie carries.
+std::string token_of (const Response &r)
+{
+    std::string c = header_of (r, "Set-Cookie");
+    auto eq = c.find ('='), semi = c.find (';');
+    return (eq == std::string::npos) ? std::string () : c.substr (eq + 1, semi - eq - 1);
+}
+
+// The form token on a page.
+std::string csrf_of (const std::string &body)
+{
+    auto at = body.find ("name=\"csrf\" value=\"");
+    if (at == std::string::npos) return {};
+    at += 19;
+    return body.substr (at, body.find ('"', at) - at);
+}
+
+// Make the first admin from home and return its session.
+std::string setup_admin (Server &s)
+{
+    Response r = s.serve (req ("POST", "/config/setup",
+                               "name=boss&password=correct+horse&password2=correct+horse"));
+    return token_of (r);
+}
+
+}   // namespace
+
+// --------------------------------------------------------------- overlay
+
+DN_TEST (web, overlay_renames_without_losing_the_rest)
+{
+    TempDir d;
+    std::ofstream (d.path / "web.conf")
+        << "node 1.5 NEWNAM\nnode 1.9 OLDNAM\nremove node 1.7\n"
+           "circuit mul-1 Multinet 10.0.0.2:700:connect --cost 7\n"
+           "remove circuit mul-2\n";
+    Config c = Config::from_string (
+        "routing 1.1 --type l1router\nnode 1.1 RTR\n"
+        "node 1.5 OLDNAM --inbound-verification secret\nnode 1.7 GONE\n"
+        "circuit mul-1 Multinet 10.0.0.1:700:connect\n"
+        "circuit mul-2 Multinet 10.0.0.3:700:connect\n");
+    c.load_overlay ((d.path / "web.conf").string ());
+
+    std::map<std::uint16_t, NodeConfig> by;
+    for (const NodeConfig &n : c.nodes ()) by[n.id.value ()] = n;
+    DN_ASSERT_EQ (by[Nodeid::parse ("1.5").value ()].name, std::string ("NEWNAM"));
+    // The verification string stays.
+    DN_ASSERT_EQ (by[Nodeid::parse ("1.5").value ()].inbound_verification,
+                  std::string ("secret"));
+    DN_ASSERT_EQ (by[Nodeid::parse ("1.9").value ()].name, std::string ("OLDNAM"));
+    DN_ASSERT (by[Nodeid::parse ("1.7").value ()].name.empty ());
+
+    DN_ASSERT_EQ (c.circuits ().size (), 1u);
+    DN_ASSERT_EQ (c.circuits ().front ().device, std::string ("10.0.0.2:700:connect"));
+    DN_ASSERT_EQ (c.circuits ().front ().cost, 7u);
+}
+
+DN_TEST (web, the_overlay_takes_only_what_the_web_writes)
+{
+    TempDir d;
+    std::ofstream (d.path / "web.conf") << "routing 9.9 --type l2router\n";
+    Config c = Config::from_string ("routing 1.1 --type endnode\nnode 1.1 A\n");
+    DN_ASSERT_THROWS (std::runtime_error, c.load_overlay ((d.path / "web.conf").string ()));
+    // And no overlay at all is fine.
+    c.load_overlay ((d.path / "nothing.conf").string ());
+}
+
+DN_TEST (web, a_circuit_name_twice_is_an_error_but_servers_may_share)
+{
+    DN_ASSERT_THROWS (std::runtime_error, Config::from_string (
+        "circuit mul-1 Multinet a:1:connect\ncircuit mul-1 Multinet b:1:connect\n"));
+    Config ok = Config::from_string (
+        "circuit mul Multinet :7200:server\ncircuit mul Multinet :7201:server\n");
+    DN_ASSERT_EQ (ok.circuits ().size (), 2u);
+}
+
+DN_TEST (web, shares_with_a_users_file_also_read_the_webs)
+{
+    Config c = Config::from_string (
+        "http --https-port 1 --state /srv/st\n"
+        "object --number 17 --name FAL --file dnfal --argument /srv/x "
+        "--argument users=/etc/fal.users\n"
+        "object --name OPEN --file dnfal --argument /srv/y\n");
+    c.finish_web ();
+    const auto &objs = c.objects ();
+    DN_ASSERT_EQ (objs[0].arguments.back (), std::string ("users=/srv/st/fal-web.users"));
+    // A share anyone may use gets no users file: that would shut them out.
+    DN_ASSERT_EQ (objs[1].arguments.size (), 1u);
+}
+
+DN_TEST (web, users_files_merge_and_the_first_wins)
+{
+    TempDir d;
+    std::ofstream (d.path / "a") << "RICHARD - richard rw\n";
+    std::ofstream (d.path / "b") << "RICHARD - other ro\nGUEST - pub ro\n";
+    auto u = dap::FalUsers::load_all ({ (d.path / "a").string (), (d.path / "b").string (),
+                                        (d.path / "missing").string () }, "/srv");
+    DN_ASSERT_EQ (u.users ().size (), 2u);
+    DN_ASSERT (u.users ()[0].writable);         // RICHARD from the first file
+    DN_ASSERT_EQ (u.users ()[1].name, std::string ("GUEST"));
+}
+
+// ------------------------------------------------------------- accounts
+
+DN_TEST (web, accounts_are_kept_and_the_last_admin_stays)
+{
+    TempDir d;
+    std::string path = (d.path / "web-users").string ();
+    {
+        WebAccounts a (path);
+        DN_ASSERT (a.empty ());
+        DN_ASSERT_EQ (a.add ("boss", "short", Role::admin),
+                      std::string ("a password is at least 8 characters"));
+        DN_ASSERT (a.add ("boss", "long enough", Role::admin).empty ());
+        DN_ASSERT (a.add ("eve", "watching you", Role::viewer).empty ());
+        DN_ASSERT (!a.add ("BOSS", "long enough", Role::admin).empty ());   // twice
+        DN_ASSERT (!a.remove ("boss").empty ());                // last admin
+        DN_ASSERT (!a.set_role ("boss", Role::viewer).empty ());
+    }
+    WebAccounts again (path);                   // read back from the file
+    DN_ASSERT_EQ (again.all ().size (), 2u);
+    DN_ASSERT (again.check ("Boss", "long enough").has_value ());
+    DN_ASSERT (!again.check ("boss", "wrong").has_value ());
+    DN_ASSERT (!again.check ("nobody", "long enough").has_value ());
+    DN_ASSERT (!contains (slurp (path), "long enough"));       // hashed
+    DN_ASSERT_EQ ((fs::status (path).permissions () & fs::perms::others_read),
+                  fs::perms::none);
+}
+
+DN_TEST (web, home_network_check)
+{
+    DN_ASSERT (on_home_network ("127.0.0.1:5000", {}));
+    DN_ASSERT (on_home_network ("::1:5000", {}));
+    DN_ASSERT (on_home_network ("::ffff:192.168.10.7:5000", { "192.168.10.0/24" }));
+    DN_ASSERT (!on_home_network ("192.168.11.7:5000", { "192.168.10.0/24" }));
+    DN_ASSERT (!on_home_network ("203.0.113.9:5000", { "10.0.0.0/8" }));
+}
+
+// ---------------------------------------------------------------- gates
+
+DN_TEST (web, configuration_is_only_over_https)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    Request r = req ("GET", "/config");
+    r.secure = false;
+    Response got = s.serve (r);
+    DN_ASSERT_EQ (got.status, 303);
+    DN_ASSERT_EQ (header_of (got, "Location"), std::string ("https://rtr.example:1/config"));
+}
+
+DN_TEST (web, the_first_admin_is_made_only_from_home)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str (), "http --setup-from 10.1.0.0/16\n"));
+    Node n (c);
+    Server s (&n, 0, 1);
+
+    // Everything leads to the setup page while there is no account.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/nodes")), "Location"),
+                  std::string ("/config/setup"));
+    // Not from elsewhere.
+    Response away = s.serve (req ("GET", "/config/setup", {}, {}, "203.0.113.5:9999"));
+    DN_ASSERT_EQ (away.status, 403);
+    DN_ASSERT_EQ (s.serve (req ("POST", "/config/setup",
+                               "name=x&password=12345678&password2=12345678", {},
+                               "203.0.113.5:9999")).status, 403);
+    // From home, yes, and it signs you in.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/config/setup", {}, {}, "10.1.2.3:9999")).status, 200);
+    Response made = s.serve (req ("POST", "/config/setup",
+                                  "name=boss&password=correct+horse&password2=correct+horse",
+                                  {}, "10.1.2.3:9999"));
+    DN_ASSERT_EQ (made.status, 303);
+    std::string tok = token_of (made);
+    DN_ASSERT (!tok.empty ());
+    DN_ASSERT (contains (header_of (made, "Set-Cookie"), "HttpOnly"));
+    DN_ASSERT (contains (header_of (made, "Set-Cookie"), "Secure"));
+    DN_ASSERT (contains (header_of (made, "Set-Cookie"), "SameSite=Strict"));
+    DN_ASSERT_EQ (s.serve (req ("GET", "/config", {}, tok)).status, 200);
+    // And the setup page has gone.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/setup", {}, tok)), "Location"),
+                  std::string ("/config"));
+}
+
+DN_TEST (web, a_change_needs_the_form_token_and_this_site)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string tok = setup_admin (s);
+    std::string csrf = csrf_of (s.serve (req ("GET", "/config/nodes", {}, tok)).body);
+    DN_ASSERT (!csrf.empty ());
+
+    // No token: refused.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/config/nodes",
+                               "action=set&address=1.5&name=FRED", tok)).status, 403);
+    // From another site: refused.
+    Request evil = req ("POST", "/config/nodes",
+                        "action=set&address=1.5&name=FRED&csrf=" + csrf, tok);
+    evil.headers["origin"] = "https://evil.example";
+    DN_ASSERT_EQ (s.serve (evil).status, 403);
+    // Not signed in: to the login page.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config")), "Location"),
+                  std::string ("/login"));
+
+    // With both, it is done: at once, and saved.
+    Request good = req ("POST", "/config/nodes",
+                        "action=set&address=1.5&name=FRED&csrf=" + csrf, tok);
+    good.headers["origin"] = "https://rtr.example:8443";
+    Response r = s.serve (good);
+    DN_ASSERT_EQ (r.status, 303);
+    DN_ASSERT_EQ (n.nicenode (Nodeid::parse ("1.5")).name, std::string ("FRED"));
+    DN_ASSERT (contains (slurp (d.path / "web.conf"), "node 1.5 FRED"));
+    // The page says so, once.
+    std::string after = s.serve (req ("GET", "/config/nodes", {}, tok)).body;
+    DN_ASSERT (contains (after, "is now named"));
+    DN_ASSERT (!contains (s.serve (req ("GET", "/config/nodes", {}, tok)).body, "is now named"));
+
+    // And it survives a restart: the overlay goes over the main file.
+    Config again = Config::from_string (router_conf (d.str ()));
+    again.load_overlay ((d.path / "web.conf").string ());
+    Node n2 (again);
+    DN_ASSERT_EQ (n2.nicenode (Nodeid::parse ("1.5")).name, std::string ("FRED"));
+}
+
+DN_TEST (web, a_viewer_may_look_but_not_change)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    std::string csrf = csrf_of (s.serve (req ("GET", "/config/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/config/accounts",
+                  "action=add&name=eve&password=watching+you&role=viewer&csrf=" + csrf, boss));
+
+    Response in = s.serve (req ("POST", "/login", "name=eve&password=watching+you"));
+    std::string eve = token_of (in);
+    DN_ASSERT (!eve.empty ());
+    Response page = s.serve (req ("GET", "/config/nodes", {}, eve));
+    DN_ASSERT_EQ (page.status, 200);
+    DN_ASSERT (contains (page.body, "changes need an admin account"));
+    std::string ecsrf = csrf_of (page.body);
+    s.serve (req ("POST", "/config/nodes", "action=set&address=1.5&name=EVE&csrf=" + ecsrf, eve));
+    DN_ASSERT_EQ (n.nicenode (Nodeid::parse ("1.5")).name, std::string ("OLDNAM"));
+    // Accounts are not even listed for a viewer.
+    Response acc = s.serve (req ("GET", "/config/accounts", {}, eve));
+    DN_ASSERT_EQ (acc.status, 303);
+    DN_ASSERT (contains (s.serve (req ("GET", "/config", {}, eve)).body,
+                         "only an admin account can see that"));
+}
+
+DN_TEST (web, failed_logins_are_slowed)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    setup_admin (s);
+    // Each attempt from a new port, as a browser makes them.
+    for (int i = 0; i < 5; ++i)
+        DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=guess",
+                                    {}, "192.0.2.1:" + std::to_string (40000 + i))).status, 200);
+    // Locked out now, even with the right password.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
+                                {}, "192.0.2.1:41000")).status, 429);
+    // Somebody else is not.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
+                                {}, "192.0.2.2:1")).status, 303);
+}
+
+// ---------------------------------------------------------- share users
+
+DN_TEST (web, share_users_are_added_for_the_next_connection)
+{
+    TempDir d;
+    fs::create_directories (d.path / "share" / "pub");
+    std::ofstream (d.path / "fal.users") << "RICHARD - . rw\n";
+    std::string conf = router_conf (d.str (),
+        "object --number 17 --name FAL --file dnfal --argument "
+        + (d.path / "share").string () + " --argument users="
+        + (d.path / "fal.users").string () + "\n");
+    Config c = Config::from_string (conf);
+    c.finish_web ();
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string tok = setup_admin (s);
+    std::string csrf = csrf_of (s.serve (req ("GET", "/config/shares", {}, tok)).body);
+
+    // A name the share's own file has: refused.
+    s.serve (req ("POST", "/config/shares",
+                  "action=add&object=FAL&name=richard&password=pw1&directory=pub&access=ro&csrf="
+                  + csrf, tok));
+    DN_ASSERT (!fs::exists (d.path / "fal-web.users"));
+    s.serve (req ("POST", "/config/shares",
+                  "action=add&object=FAL&name=guest&password=hello+there&directory=pub"
+                  "&access=ro&csrf=" + csrf, tok));
+    std::string file = slurp (d.path / "fal-web.users");
+    DN_ASSERT (contains (file, "GUEST"));
+    DN_ASSERT (!contains (file, "hello there"));
+
+    // dnfal reads them both and lets GUEST in with that password.
+    auto users = dap::FalUsers::load_all ({ (d.path / "fal.users").string (),
+                                            (d.path / "fal-web.users").string () },
+                                          (d.path / "share").string ());
+    DN_ASSERT (users.authenticate ("GUEST", "hello there").has_value ());
+    DN_ASSERT (!users.authenticate ("GUEST", "wrong").has_value ());
+    // And the Files page lists GUEST, without the hash.
+    std::string files = s.serve (req ("GET", "/files", {}, tok)).body;
+    DN_ASSERT (contains (files, "GUEST"));
+
+    s.serve (req ("POST", "/config/shares", "action=remove&name=guest&csrf=" + csrf, tok));
+    DN_ASSERT (!contains (slurp (d.path / "fal-web.users"), "GUEST"));
+}
+
+// -------------------------------------------------------- live circuits
+
+DN_TEST (web, a_multinet_circuit_is_added_and_removed_live)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    Config rc = Config::from_string (router_conf (d.str ()));
+    Node r (rc);
+    r.start ();
+    auto live = std::make_shared<std::unique_ptr<LiveConfig>> ();
+    on_node (r, [&] { *live = std::make_unique<LiveConfig> (&r); return 0; });
+
+    std::string why = on_node (r, [&] {
+        return (*live)->add_circuit ("mul-4 Multinet 127.0.0.1:" + std::to_string (port)
+                                     + ":listen --t3 2");
+    });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT (contains (slurp (d.path / "web.conf"), "circuit MUL-4 Multinet"));
+
+    Config ec = Config::from_string (
+        "routing 1.5 --type endnode\nnode 1.5 END\nnode 1.1 RTR\n"
+        "circuit mul-0 Multinet 127.0.0.1:" + std::to_string (port) + ":connect --t3 2\n");
+    Node e (ec);
+    e.start ();
+    DN_ASSERT (wait_until ([&] {
+        return on_node (r, [&] { return r.routing ()->adjacency_count (); }) == 1; }));
+
+    why = on_node (r, [&] { return (*live)->remove_circuit ("MUL-4"); });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->circuits ().size (); }), 0u);
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 0u);
+    DN_ASSERT (!contains (slurp (d.path / "web.conf"), "MUL-4"));
+
+    // The port is free again: the same circuit can come straight back.
+    why = on_node (r, [&] {
+        return (*live)->add_circuit ("mul-4 Multinet 127.0.0.1:" + std::to_string (port)
+                                     + ":listen --t3 2");
+    });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT (wait_until ([&] {
+        return on_node (r, [&] { return r.routing ()->adjacency_count (); }) == 1; }));
+
+    // Long enough for the removed one to be freed: nothing may still use it.
+    std::this_thread::sleep_for (std::chrono::seconds (6));
+    DN_ASSERT_EQ (on_node (r, [&] { return r.routing ()->adjacency_count (); }), 1u);
+
+    // An Ethernet circuit waits for a restart.
+    why = on_node (r, [&] { return (*live)->add_circuit ("eth-9 Ethernet udp:1:127.0.0.1:2"); });
+    DN_ASSERT_EQ (why, std::string ());
+    DN_ASSERT_EQ (on_node (r, [&] { return (*live)->pending ().size (); }), 1u);
+
+    e.stop ();
+    on_node (r, [&] { live->reset (); return 0; });
+    r.stop ();
+}
+
+// ----------------------------------------------------------------- https
+
+#ifdef DN_HAVE_OPENSSL
+DN_TEST (web, the_pages_are_served_over_tls)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    Config c = Config::from_string (
+        "routing 1.1 --type endnode\nnode 1.1 NODEA\n"
+        "circuit mul-0 Multinet 127.0.0.1:1:connect\n"
+        "http --https-port " + std::to_string (port) + " --state " + d.str () + "\n");
+    Node n (c);
+    n.start ();
+    DN_ASSERT (fs::exists (d.path / "https-cert.pem"));
+    DN_ASSERT ((fs::status (d.path / "https-key.pem").permissions () & fs::perms::group_read)
+               == fs::perms::none);
+
+    SSL_CTX *ctx = SSL_CTX_new (TLS_client_method ());
+    int fd = ::socket (AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons (port);
+    a.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+    std::string got;
+    if (::connect (fd, reinterpret_cast<sockaddr *> (&a), sizeof a) == 0) {
+        SSL *ssl = SSL_new (ctx);
+        SSL_set_fd (ssl, fd);
+        if (SSL_connect (ssl) == 1) {
+            std::string get = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            SSL_write (ssl, get.data (), static_cast<int> (get.size ()));
+            char buf[4096];
+            int k;
+            while ((k = SSL_read (ssl, buf, sizeof buf)) > 0) got.append (buf, k);
+        }
+        SSL_free (ssl);
+    }
+    ::close (fd);
+    SSL_CTX_free (ctx);
+    n.stop ();
+    DN_ASSERT (contains (got, "HTTP/1.1 200 OK"));
+    DN_ASSERT (contains (got, "Strict-Transport-Security"));
+    DN_ASSERT (contains (got, "NODEA"));
+}
+#endif

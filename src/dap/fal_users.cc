@@ -209,6 +209,27 @@ FalUsers FalUsers::load (const std::string &path, const std::string &base)
     return parse (s.str (), base, path);
 }
 
+void FalUsers::merge (const FalUsers &other)
+{
+    for (const FalUser &u : other.users_)
+        if (!find (u.name)) users_.push_back (u);
+    for (const Proxy &p : other.proxies_) proxies_.push_back (p);
+}
+
+FalUsers FalUsers::load_all (const std::vector<std::string> &paths,
+                             const std::string &base)
+{
+    FalUsers out;
+    for (std::size_t i = 0; i < paths.size (); ++i) {
+        if (i > 0) {
+            std::ifstream probe (paths[i]);
+            if (!probe) continue;
+        }
+        out.merge (load (paths[i], base));
+    }
+    return out;
+}
+
 FalUsers FalUsers::parse (const std::string &text, const std::string &base,
                           const std::string &source)
 {

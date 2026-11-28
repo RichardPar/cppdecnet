@@ -54,6 +54,14 @@ if (NOT WIN32)
     endif ()
 endif ()
 
+# OpenSSL (HTTPS for the monitoring and configuration pages): optional.
+# Without it the configuration pages are not offered.
+find_package (OpenSSL)
+if (OPENSSL_FOUND)
+    target_compile_definitions (decnet PUBLIC DN_HAVE_OPENSSL=1)
+    target_link_libraries (decnet PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif ()
+
 # ------------------------------------------------------------ daemon, tools
 add_executable (decnetd src/main/main.cc)
 target_link_libraries (decnetd PRIVATE decnet)

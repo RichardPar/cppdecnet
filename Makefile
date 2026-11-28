@@ -120,6 +120,7 @@ features:
 	@echo "BUILD      = $(BUILD)  ($(OPTFLAGS))"
 	@echo "sanitizers = $(if $(SANFLAGS),$(SANITIZE),none)"
 	@echo "libpcap    = $(HAVE_PCAP)"
+	@echo "openssl    = $(HAVE_OPENSSL)"
 	@echo "epoll      = $(HAVE_EPOLL)"
 	@echo "kqueue     = $(HAVE_KQUEUE)"
 	@echo "sources    = $(words $(LIB_SRCS)) library, $(words $(TEST_SRCS)) tests"

@@ -201,7 +201,59 @@ Config Config::from_file (const std::string &path)
     std::ostringstream buf;
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
+    // What the web configuration has changed goes over the top.
+    if (cfg.web_config ()) {
+        cfg.load_overlay (cfg.overlay_path ());
+        cfg.finish_web ();
+    }
     return cfg;
+}
+
+void Config::load_overlay (const std::string &path)
+{
+    std::ifstream f (path);
+    if (!f) return;                     // nothing changed yet
+    std::string raw;
+    unsigned lineno = 0;
+    in_overlay_ = true;
+    try {
+        while (std::getline (f, raw)) {
+            ++lineno;
+            std::string where = path + ":" + std::to_string (lineno);
+            std::vector<std::string> words;
+            try {
+                words = split_config_line (raw);
+                if (words.empty ()) continue;
+                // Only what the web configuration writes belongs here.
+                const std::string &cmd = words[0];
+                if (cmd != "node" && cmd != "circuit" && cmd != "remove")
+                    throw std::runtime_error ("\"" + cmd + "\" is not "
+                                              "allowed in the overlay");
+                apply (parse_config_line (words, where));
+            } catch (const std::exception &e) {
+                throw std::runtime_error (where + ": " + e.what ());
+            }
+        }
+    } catch (...) {
+        in_overlay_ = false;
+        throw;
+    }
+    in_overlay_ = false;
+}
+
+void Config::finish_web ()
+{
+    const std::string extra = "users=" + fal_web_users_path ();
+    for (ObjectConfig &o : objects_) {
+        bool checks_users = false, has_extra = false;
+        for (const std::string &a : o.arguments) {
+            if (a.rfind ("users=", 0) == 0) checks_users = true;
+            if (a == extra) has_extra = true;
+        }
+        // Only a share that already checks users: adding a file to one that
+        // lets anyone in would shut everyone out.
+        if (checks_users && !has_extra) o.arguments.push_back (extra);
+    }
 }
 
 void Config::apply (ConfigLine line)
@@ -246,6 +298,25 @@ void Config::apply (ConfigLine line)
             }
         }
         c.raw            = std::move (line);
+        // A Multinet server line's name is only the prefix for the circuits
+        // it makes, and several may share one.
+        auto server = [] (const CircuitConfig &x) {
+            return x.type == "Multinet" && x.device.size () >= 7
+                && x.device.compare (x.device.size () - 7, 7, ":server") == 0;
+        };
+        auto same = std::find_if (circuits_.begin (), circuits_.end (),
+                                  [&] (const CircuitConfig &o) {
+                                      return o.name == c.name && !(server (o) && server (c));
+                                  });
+        if (same != circuits_.end ()) {
+            // A name is a key: two circuits with one name would leave the
+            // layers holding a freed one.  The overlay replaces; anywhere
+            // else it is a mistake.
+            if (!in_overlay_)
+                throw std::runtime_error ("circuit " + c.name + " twice");
+            *same = std::move (c);
+            return;
+        }
         circuits_.push_back (std::move (c));
         return;
     }
@@ -280,9 +351,45 @@ void Config::apply (ConfigLine line)
     }
 
     if (line.command == "http") {
-        // --https-port is accepted and ignored.
         if (has (line, "http-port"))
             http_port_ = to_uint (opt (line, "http-port", empty), "http-port");
+        if (has (line, "https-port"))
+            https_port_ = to_uint (opt (line, "https-port", empty), "https-port");
+        if (has (line, "cert")) https_cert_ = opt (line, "cert", empty);
+        if (has (line, "key"))  https_key_  = opt (line, "key", empty);
+        if ((https_cert_.empty ()) != (https_key_.empty ()))
+            throw std::runtime_error ("--cert and --key go together");
+        if (has (line, "state")) {
+            state_dir_ = opt (line, "state", empty);
+            while (state_dir_.size () > 1 && state_dir_.back () == '/')
+                state_dir_.pop_back ();
+        }
+        if (auto it = line.options.find ("setup-from"); it != line.options.end ())
+            for (const std::string &v : it->second)
+                if (!v.empty ()) setup_from_.push_back (v);
+        return;
+    }
+
+    if (line.command == "remove") {
+        // remove node ADDR | remove circuit NAME: written by the web
+        // configuration into its overlay to take away something the main
+        // file has.
+        if (line.positional.size () != 2)
+            throw std::runtime_error ("remove needs \"node ADDR\" or "
+                                      "\"circuit NAME\"");
+        const std::string &what = line.positional[0];
+        if (what == "node") {
+            // The name goes; the rest of what is known about the node
+            // stays.  A fetched or learned name may apply again.
+            Nodeid id = Nodeid::parse (line.positional[1]);
+            for (NodeConfig &n : nodes_)
+                if (n.id == id) n.name.clear ();
+        } else if (what == "circuit") {
+            std::string name = circname (line.positional[1]);
+            std::erase_if (circuits_, [&] (const CircuitConfig &c) { return c.name == name; });
+        } else {
+            throw std::runtime_error ("remove what? \"" + what + "\"");
+        }
         return;
     }
 
@@ -378,6 +485,26 @@ void Config::apply (ConfigLine line)
         n.inbound_verification  = opt (line, "inbound-verification", empty);
         n.outbound_verification = opt (line, "outbound-verification", empty);
         n.from_source = in_source_include_;
+        if (in_overlay_) {
+            // The web's word on this address's name, and on who has this
+            // name, is final.  Anything else the configuration says about
+            // the node (its verification strings) stays.
+            for (NodeConfig &o : nodes_)
+                if (o.id != n.id && !n.name.empty () && o.name == n.name)
+                    o.name.clear ();
+            bool found = false;
+            for (NodeConfig &o : nodes_) {
+                if (o.id != n.id) continue;
+                if (!found) {
+                    o.name = n.name;
+                    o.from_source = false;
+                    found = true;
+                } else {
+                    o.name.clear ();
+                }
+            }
+            if (found) return;
+        }
         // The node line naming our own address also names this system.
         nodes_.push_back (std::move (n));
         return;

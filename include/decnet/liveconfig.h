@@ -1,0 +1,136 @@
+// decnet/liveconfig.h -- changing the running node, and remembering it.
+//
+// The web configuration pages change the node while it runs: node names,
+// file-share users, circuits.  Each change is applied to the node at once
+// where that can be done safely, and saved where it survives a restart:
+//
+//   - <state>/web.conf, the overlay: node, circuit and "remove" lines that
+//     Config::load_overlay applies over the main configuration file, which
+//     is never written.
+//   - <state>/fal-web.users: file-share users added on the web, in the
+//     format of a dnfal users file.  dnfal reads it after the configured
+//     users file (Config::finish_web), on every connection.
+//
+// What cannot be changed live -- an Ethernet circuit, a Multinet server
+// line, this node's own name -- is saved and listed as waiting for a
+// restart, which restart () brings about.
+//
+// Node thread only, like everything that touches the layers.
+
+#ifndef DECNET_LIVECONFIG_H
+#define DECNET_LIVECONFIG_H
+
+#include "decnet/common/types.h"
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace decnet {
+
+class Node;
+
+class LiveConfig {
+public:
+    explicit LiveConfig (Node *node);
+
+    // ------------------------------------------------------- node names
+
+    // Names the overlay gives, and addresses whose configured name it
+    // takes away.
+    const std::map<std::uint16_t, std::string> &node_names () const noexcept
+    { return node_names_; }
+    const std::set<std::uint16_t> &removed_names () const noexcept
+    { return removed_names_; }
+
+    // Each returns an empty string when done, or why not.
+    std::string set_node_name (const std::string &address,
+                               const std::string &name);
+    std::string remove_node_name (const std::string &address);
+
+    // --------------------------------------------------------- circuits
+
+    // Circuit lines the overlay adds (name -> the line, without "circuit"),
+    // and configured circuits it removes.
+    const std::map<std::string, std::string> &circuits () const noexcept
+    { return circuits_; }
+    const std::set<std::string> &removed_circuits () const noexcept
+    { return removed_circuits_; }
+
+    // Can this circuit be added or removed without a restart?
+    bool live_capable (const std::string &type, const std::string &device) const;
+
+    // line is a circuit line without "circuit": "NAME TYPE DEVICE [opts]".
+    std::string add_circuit (const std::string &line);
+    std::string remove_circuit (const std::string &name);
+
+    // Where a running circuit came from: "config", "web", or "" for one
+    // the node made itself (a Multinet server's connection).
+    std::string circuit_origin (const std::string &name) const;
+
+    // ----------------------------------------------- file-share users
+
+    struct ShareUser {
+        std::string name;               // upper case
+        std::string hash;               // crypt(3); never shown
+        std::string directory;          // as entered: relative to the root
+        bool        writable = false;
+    };
+    const std::vector<ShareUser> &share_users () const noexcept
+    { return share_users_; }
+
+    // configured is the share's own users file, whose names may not be
+    // reused here.
+    std::string add_share_user (const std::string &name,
+                                const std::string &password,
+                                const std::string &directory, bool writable,
+                                const std::string &configured,
+                                const std::string &root);
+    std::string remove_share_user (const std::string &name);
+
+    // ---------------------------------------------------------- restart
+
+    // Changes saved but waiting for decnetd to restart.
+    const std::vector<std::string> &pending () const noexcept
+    { return pending_; }
+
+    // Stop decnetd so that its service manager starts it again, with the
+    // overlay applied.  Returns why not, if it cannot.
+    std::string restart ();
+
+    const std::string &overlay_path () const noexcept { return overlay_; }
+    const std::string &users_path () const noexcept { return users_; }
+
+private:
+    void load ();
+    std::string save_overlay ();
+    std::string save_users ();
+
+    Node        *node_;
+    std::string  overlay_, users_;
+
+    std::map<std::uint16_t, std::string> node_names_;
+    std::set<std::uint16_t>              removed_names_;
+    std::map<std::string, std::string>   circuits_;
+    std::set<std::string>                removed_circuits_;
+    std::set<std::string>                main_circuits_;    // from the main file
+    std::vector<ShareUser>               share_users_;
+    std::vector<std::string>             pending_;
+};
+
+// Set once a restart has been asked for: decnetd's main then exits with
+// restart_exit_code, which a service manager restarting on failure (as
+// the installer's unit does) takes as a reason to start it again.
+bool restart_requested () noexcept;
+inline constexpr int restart_exit_code = 75;
+
+// Write text to path through a temporary file and a rename, so a reader
+// never sees half a file.  mode is the new file's permissions.  Returns
+// why not, or empty.
+std::string write_file_atomic (const std::string &path,
+                               const std::string &text, unsigned mode);
+
+}   // namespace decnet
+
+#endif  // DECNET_LIVECONFIG_H

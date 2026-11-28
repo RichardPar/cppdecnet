@@ -73,6 +73,16 @@ public:
 
     std::size_t size () const noexcept { return users_.size (); }
 
+    // Add another file's entries after these.  A user this one already has
+    // keeps its entry here: the first file read wins.
+    void merge (const FalUsers &other);
+
+    // Read several files, merged in order.  A file after the first that is
+    // not there counts as empty, so an optional extra file (the one the web
+    // configuration writes) need not exist yet.
+    static FalUsers load_all (const std::vector<std::string> &paths,
+                              const std::string &base);
+
     struct Proxy {
         std::string node, user;     // upper case; "*" for any
         std::string local;          // user entry; "-" to refuse

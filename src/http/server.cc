@@ -1,6 +1,10 @@
 // src/http/server.cc -- the monitoring pages.  Port of http.py and html.py.
 
 #include "decnet/http/server.h"
+#include "decnet/http/auth.h"
+#include "decnet/http/tls.h"
+#include "decnet/liveconfig.h"
+#include "pages.h"
 
 #include "decnet/common/logging.h"
 #include "decnet/common/work.h"
@@ -29,7 +33,8 @@
 
 namespace decnet::http {
 
-namespace {
+// Shared with webconfig.cc through pages.h.
+namespace detail {
 
 // The entity kinds a page is offered for, in the order NCP lists them.
 struct PageDef {
@@ -228,6 +233,43 @@ table.list td { white-space: nowrap; }
 table.list td:first-child { font-weight: 600; }
 table.list td .none { font-family: var(--sans); font-size: 12.5px; }
 table.list td.dir { white-space: normal; }
+/* the configuration pages */
+.pad { padding: 14px 16px; }
+.narrow { max-width: 460px; margin: 0 auto; }
+.small { font-size: 12.5px; }
+code { font: 12.5px var(--mono); background: var(--head); padding: 1px 5px;
+       border-radius: 5px; }
+form.row { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-end;
+           margin: 10px 0 4px; }
+form.stack { display: flex; flex-direction: column; gap: 12px; }
+form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;
+             color: var(--muted); font-weight: 550; }
+input, select { font: 14px var(--sans); color: var(--ink); background: var(--panel);
+                border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
+                min-width: 0; }
+form.row input, form.row select { width: 170px; }
+form.row input[type=number] { width: 100px; }
+input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+button.btn { font: 600 13.5px var(--sans); border: 0; border-radius: 8px;
+             padding: 8px 14px; background: var(--accent); color: var(--accent-ink);
+             cursor: pointer; }
+button.btn:hover { filter: brightness(1.08); }
+button.btn.ghost { background: transparent; color: var(--accent);
+                   box-shadow: inset 0 0 0 1px var(--line); }
+button.btn.danger { background: var(--bad); color: #fff; }
+button.btn.small { padding: 5px 10px; font-size: 12.5px; }
+.flash { padding: 10px 14px; border-radius: 10px; margin: 0 0 14px;
+         font-weight: 550; }
+.flash.ok { background: var(--ok-bg); color: var(--ok); }
+.flash.bad { background: var(--bad-bg); color: var(--bad); }
+.who { margin-left: auto; display: flex; gap: 10px; align-items: center;
+       font-weight: 600; }
+.seg.sub { margin: 0 0 16px; }
+ul.pending { margin: 10px 0; padding-left: 34px; }
+ul.pending li { margin: 4px 0; }
+.card + .card, section.card + section.card { margin-top: 0; }
+main > section.card { margin-bottom: 16px; }
 footer { text-align: center; color: var(--muted); font-size: 12px;
          padding: 0 0 28px; }
 )";
@@ -286,7 +328,8 @@ const char *favicon =
     "stroke-linecap='round'/%3E%3C/svg%3E\">";
 
 std::string header (const std::string &brand, const std::string &addr,
-                    const std::string &soft, const char *active)
+                    const std::string &soft, const char *active,
+                    bool config_tab)
 {
     std::string h = "<header class=\"bar\"><div class=\"brand\">";
     h += logo_svg;
@@ -318,6 +361,11 @@ std::string header (const std::string &brand, const std::string &addr,
     h += "<a href=\"/files\"";
     if (active && std::strcmp (active, "files") == 0) h += " class=\"on\"";
     h += ">Files</a>";
+    if (config_tab) {
+        h += "<a href=\"/config\"";
+        if (active && std::strcmp (active, "config") == 0) h += " class=\"on\"";
+        h += ">Config</a>";
+    }
     h += "</nav></header>\n";
     return h;
 }
@@ -337,7 +385,7 @@ std::string page (const std::string &title, const std::string &head,
     out += "</title><style>";
     out += style;
     out += "</style></head><body>\n";
-    out += head.empty () ? header ("", "", "", nullptr) : head;
+    out += head.empty () ? header ("", "", "", nullptr, false) : head;
     out += "<main>\n";
     out += body;
     out += "</main>\n<footer>DECnet Phase IV &middot; NICE over HTTP</footer>\n"
@@ -377,14 +425,15 @@ std::string entity_title (const std::string &s)
 // The header for a page of this node's, with tab active marked.
 std::string site_head (const Node *n, const char *active)
 {
-    if (!n) return header ("", "", "", active);
+    if (!n) return header ("", "", "", active, false);
     return header (n->name (), n->nicenode ().id.str (),
-                   n->software_identification (), active);
+                   n->software_identification (), active,
+                   n->config ().web_config ());
 }
 
 // A page that is only a message, for errors.
 std::string message_page (const std::string &title, const std::string &text,
-                          const std::string &head = std::string ())
+                          const std::string &head)
 {
     return page (title, head,
                  "<h1>" + escape (title) + "</h1>\n<div class=\"card\">"
@@ -432,14 +481,6 @@ std::string value_of (const std::vector<std::string> &lines,
 
 // A FAL object from the configuration, and what its arguments say.  The
 // arguments are dnfal's; see tools/dnfal.cc.
-struct FalSetup {
-    const ObjectConfig *object = nullptr;
-    std::string root;
-    std::string users;              // the users file, if any
-    bool        rw = false, trace = false;
-    unsigned    ostype = 7, filesys = 3;
-};
-
 bool is_fal (const ObjectConfig &o)
 {
     std::string name = o.name;
@@ -455,7 +496,12 @@ FalSetup fal_setup (const ObjectConfig &o)
     for (const std::string &a : o.arguments) {
         if (a == "rw")                       f.rw = true;
         else if (a == "trace")               f.trace = true;
-        else if (a.rfind ("users=", 0) == 0) f.users = a.substr (6);
+        else if (a.rfind ("users=", 0) == 0) {
+            // The first is the configured file; any after it are extras,
+            // the web configuration's own among them.
+            if (f.users.empty ()) f.users = a.substr (6);
+            else                  f.extra_users.push_back (a.substr (6));
+        }
         else if (a.rfind ("ostype=", 0) == 0) {
             try { f.ostype = static_cast<unsigned> (std::stoul (a.substr (7))); }
             catch (...) {}
@@ -489,7 +535,9 @@ bool users_file_exposed (const FalSetup &f)
     try {
         // Named, not a temporary: a range-for over a member of a temporary
         // would outlive it.
-        const dap::FalUsers users = dap::FalUsers::load (f.users, f.root);
+        std::vector<std::string> files { f.users };
+        files.insert (files.end (), f.extra_users.begin (), f.extra_users.end ());
+        const dap::FalUsers users = dap::FalUsers::load_all (files, f.root);
         for (const dap::FalUser &u : users.users ())
             if (under (u.root)) return true;
     } catch (...) {}
@@ -569,20 +617,91 @@ std::string stats_text (const DirStats &d)
     return t;
 }
 
-}   // namespace
+}   // namespace detail
+
+using namespace detail;
 
 // ------------------------------------------------------------- Request
 
-std::string Request::param (const std::string &name) const
+std::string url_decode (const std::string &s, bool plus_is_space)
 {
-    std::string rest = query;
+    std::string out;
+    out.reserve (s.size ());
+    for (std::size_t i = 0; i < s.size (); ++i) {
+        char c = s[i];
+        if (c == '+' && plus_is_space) { out += ' '; continue; }
+        if (c == '%' && i + 2 < s.size ()
+            && std::isxdigit (static_cast<unsigned char> (s[i + 1]))
+            && std::isxdigit (static_cast<unsigned char> (s[i + 2]))) {
+            out += static_cast<char> (std::stoi (s.substr (i + 1, 2), nullptr, 16));
+            i += 2;
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
+namespace {
+
+// The value for name in "a=1&b=2", decoded.
+std::string field (const std::string &text, const std::string &name)
+{
+    std::string rest = text;
     while (!rest.empty ()) {
         auto [item, tail] = split_at (rest, '&');
         auto [key, value] = split_at (item, '=');
-        if (key == name) return value;
+        if (url_decode (key) == name) return url_decode (value);
         rest = tail;
     }
     return { };
+}
+
+}   // namespace
+
+std::string Request::param (const std::string &name) const
+{
+    return field (query, name);
+}
+
+std::string Request::form (const std::string &name) const
+{
+    return field (body, name);
+}
+
+std::string Request::header (const std::string &name) const
+{
+    std::string key = name;
+    for (char &c : key) c = static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
+    auto it = headers.find (key);
+    return it == headers.end () ? std::string () : it->second;
+}
+
+std::string Request::cookie (const std::string &name) const
+{
+    std::string all = header ("cookie");
+    std::size_t at = 0;
+    while (at < all.size ()) {
+        std::size_t end = all.find (';', at);
+        if (end == std::string::npos) end = all.size ();
+        std::string item = all.substr (at, end - at);
+        std::size_t a = item.find_first_not_of (' ');
+        if (a != std::string::npos) item.erase (0, a);
+        auto [k, v] = split_at (item, '=');
+        if (k == name) return v;
+        at = end + 1;
+    }
+    return { };
+}
+
+Response Response::redirect (const std::string &location)
+{
+    Response r;
+    r.status = 303;
+    r.headers.push_back ({ "Location", location });
+    r.body = "<!doctype html><title>See other</title><a href=\"" + escape (location)
+           + "\">continue</a>\n";
+    return r;
 }
 
 // ------------------------------------------------------------ Response
@@ -590,13 +709,21 @@ std::string Request::param (const std::string &name) const
 Bytes Response::encode () const
 {
     const char *reason = status == 200 ? "OK"
+                       : status == 303 ? "See Other"
                        : status == 404 ? "Not Found"
                        : status == 400 ? "Bad Request"
+                       : status == 403 ? "Forbidden"
+                       : status == 429 ? "Too Many Requests"
                                        : "Error";
     std::string head = "HTTP/1.1 " + std::to_string (status) + " " + reason
                      + "\r\nContent-Type: " + content_type
                      + "\r\nContent-Length: " + std::to_string (body.size ())
-                     + "\r\nConnection: close\r\n\r\n";
+                     + "\r\nCache-Control: no-store"
+                       "\r\nX-Content-Type-Options: nosniff"
+                       "\r\nX-Frame-Options: DENY"
+                       "\r\nReferrer-Policy: same-origin";
+    for (const auto &[k, v] : headers) head += "\r\n" + k + ": " + v;
+    head += "\r\nConnection: close\r\n\r\n";
     Bytes out (head.begin (), head.end ());
     out.insert (out.end (), body.begin (), body.end ());
     return out;
@@ -604,92 +731,188 @@ Bytes Response::encode () const
 
 // -------------------------------------------------------------- Server
 
-Server::Server (Node *node, unsigned port)
-    : Element (node), node_ (node), port_ (port)
+Server::Server (Node *node, unsigned port, unsigned https_port,
+                bool want_http)
+    : Element (node), node_ (node), port_ (port), https_port_ (https_port),
+      want_http_ (want_http)
 {
+    if (!node_ || !https_port_) return;
+    const Config &cfg = node_->config ();
+    tls_ = std::make_unique<Tls> ();
+    if (std::string why = tls_->init (cfg.https_cert (), cfg.https_key (),
+                                      cfg.state_dir (), node_->name ());
+        !why.empty ()) {
+        DN_ERROR ("https: {}", why);
+        tls_.reset ();
+        return;
+    }
+    if (cfg.web_config ()) {
+        live_     = std::make_unique<LiveConfig> (node_);
+        accounts_ = std::make_unique<WebAccounts> (cfg.state_dir () + "/web-users");
+        sessions_ = std::make_unique<Sessions> ();
+        throttle_ = std::make_unique<LoginThrottle> ();
+    }
 }
 
 Server::~Server () { stop (); }
 
-void Server::start ()
+namespace {
+
+// Bind a listener; port 0 means any, and the port chosen is written back.
+Socket listen_on (unsigned &port)
 {
-    SourceAddress src ("", static_cast<std::uint16_t> (port_));
-    listener_ = src.create_server ();
-    if (!listener_) {
-        DN_ERROR ("http: cannot listen on port {}", port_);
-        return;
-    }
-    // Port 0 means "any", and a test needs to know which one that was.
-    if (port_ == 0) {
+    SourceAddress src ("", static_cast<std::uint16_t> (port));
+    Socket s = src.create_server ();
+    if (!s) return s;
+    if (port == 0) {
         sockaddr_in6 a {};
         socklen_t len = sizeof a;
-        if (::getsockname (listener_.fd (), reinterpret_cast<sockaddr *> (&a),
-                           &len) == 0)
-            port_ = ntohs (a.sin6_port);
+        if (::getsockname (s.fd (), reinterpret_cast<sockaddr *> (&a), &len) == 0)
+            port = ntohs (a.sin6_port);
     }
-    DN_INFO ("http: monitoring on port {}", port_);
-    thread_ = std::thread ([this] { run (); });
+    return s;
+}
+
+// A client that stops talking must not hold the server up: connections
+// are served one at a time.
+void set_timeouts (int fd)
+{
+#ifdef _WIN32
+    DWORD ms = 10000;
+    ::setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *> (&ms), sizeof ms);
+    ::setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *> (&ms), sizeof ms);
+#else
+    timeval tv { 10, 0 };
+    ::setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ::setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+}
+
+}   // namespace
+
+void Server::start ()
+{
+    if (want_http_) {
+        listener_ = listen_on (port_);
+        if (!listener_) {
+            DN_ERROR ("http: cannot listen on port {}", port_);
+        } else {
+            DN_INFO ("http: monitoring on port {}", port_);
+            thread_ = std::thread ([this] { run (listener_, false); });
+        }
+    }
+    if (tls_) {
+        tls_listener_ = listen_on (https_port_);
+        if (!tls_listener_) {
+            DN_ERROR ("https: cannot listen on port {}", https_port_);
+        } else {
+            DN_INFO ("https: monitoring{} on port {}",
+                     live_ ? " and configuration" : "", https_port_);
+            tls_thread_ = std::thread ([this] { run (tls_listener_, true); });
+        }
+    }
 }
 
 void Server::stop ()
 {
-    if (!thread_.joinable ()) return;
     stopping_ = true;
-    // Closing the listener is what wakes the accept.
-    listener_.shutdown ();
-    listener_.close ();
-    thread_.join ();
+    // Closing a listener is what wakes its accept.
+    for (Socket *l : { &listener_, &tls_listener_ }) {
+        l->shutdown ();
+        l->close ();
+    }
+    if (thread_.joinable ()) thread_.join ();
+    if (tls_thread_.joinable ()) tls_thread_.join ();
 }
 
-void Server::run ()
+void Server::run (Socket &listener, bool secure)
 {
-    logging::set_thread_name (node_ ? node_->name () : "http");
+    logging::set_thread_name ((node_ ? node_->name () : std::string ("http"))
+                              + (secure ? ".https" : ".http"));
     while (!stopping_) {
-        int fd = sock_accept (listener_.fd ());
+        int fd = sock_accept (listener.fd ());
         if (fd < 0) {
             if (sock_interrupted (sock_errno ())) continue;
             break;                      // listener closed, or gone
         }
-        handle (Socket (fd));
+        handle (Socket (fd), secure);
     }
 }
 
-void Server::handle (Socket conn)
+void Server::handle (Socket conn, bool secure)
 {
-    // Read up to the end of the headers.  A monitoring request has no body,
-    // so that is the whole of it.
+    set_timeouts (conn.fd ());
+    std::unique_ptr<Stream> io = secure ? tls_->accept (conn.fd ())
+                                        : plain_stream (conn.fd ());
+    if (!io) return;
+
+    // Read the headers, then as much body as they say there is.
+    constexpr std::size_t max_head = 32 * 1024, max_body = 64 * 1024;
     std::string buf;
-    char tmp[2048];
-    while (buf.find ("\r\n\r\n") == std::string::npos && buf.size () < 64 * 1024) {
-        ssize_t n = sock_recv (conn.fd (), tmp, sizeof tmp);
+    char tmp[4096];
+    std::size_t head_end;
+    while ((head_end = buf.find ("\r\n\r\n")) == std::string::npos
+           && buf.size () < max_head) {
+        long n = io->read (tmp, sizeof tmp);
         if (n <= 0) break;
         buf.append (tmp, static_cast<std::size_t> (n));
     }
 
-    Request req;
+    auto req = std::make_shared<Request> ();
+    req->secure = secure;
+    req->peer = peer_of (conn.fd ()).str ();
     std::size_t eol = buf.find ("\r\n");
     if (eol != std::string::npos) {
         std::string line = buf.substr (0, eol);
         std::size_t a = line.find (' ');
         std::size_t b = line.rfind (' ');
         if (a != std::string::npos && b != std::string::npos && b > a) {
-            req.method = line.substr (0, a);
+            req->method = line.substr (0, a);
             std::string target = line.substr (a + 1, b - a - 1);
             auto [path, query] = split_at (target, '?');
-            req.path = path;
-            req.query = query;
+            req->path = path;
+            req->query = query;
+        }
+        std::size_t at = eol + 2;
+        std::size_t stop = head_end == std::string::npos ? buf.size () : head_end;
+        while (at < stop) {
+            std::size_t e = buf.find ("\r\n", at);
+            if (e == std::string::npos || e > stop) e = stop;
+            std::string h = buf.substr (at, e - at);
+            if (auto c = h.find (':'); c != std::string::npos) {
+                std::string k = h.substr (0, c);
+                for (char &ch : k) ch = static_cast<char> (std::tolower (static_cast<unsigned char> (ch)));
+                std::string v = h.substr (c + 1);
+                std::size_t f = v.find_first_not_of (" \t");
+                req->headers[k] = f == std::string::npos ? std::string () : v.substr (f);
+            }
+            at = e + 2;
         }
     }
+    if (head_end != std::string::npos) {
+        std::size_t want = 0;
+        try { want = std::stoul (req->header ("content-length")); } catch (...) {}
+        if (want > max_body) want = 0;          // refused below by the page
+        std::string body = buf.substr (head_end + 4);
+        while (body.size () < want) {
+            long n = io->read (tmp, sizeof tmp);
+            if (n <= 0) break;
+            body.append (tmp, static_cast<std::size_t> (n));
+        }
+        if (body.size () > want) body.resize (want);
+        req->body = std::move (body);
+    }
 
-    // Gather data on the node thread.
+    // Build the page on the node thread.  The work item owns what it uses:
+    // if the node is too slow and we give up, it must not touch this frame.
     Response resp;
     if (node_) {
-        std::promise<Response> p;
-        std::future<Response> f = p.get_future ();
+        auto p = std::make_shared<std::promise<Response>> ();
+        std::future<Response> f = p->get_future ();
         node_->add_work (std::make_unique<CallbackWork> (
-            [this, &req, &p] {
-                try { p.set_value (serve (req)); }
-                catch (...) { p.set_exception (std::current_exception ()); }
+            [this, req, p] {
+                try { p->set_value (serve (*req)); }
+                catch (...) { p->set_exception (std::current_exception ()); }
             }));
         if (f.wait_for (std::chrono::seconds (5)) == std::future_status::ready) {
             try { resp = f.get (); }
@@ -704,29 +927,37 @@ void Server::handle (Socket conn)
             resp.body = message_page ("Error", "the node did not answer");
         }
     } else {
-        resp = serve (req);
+        resp = serve (*req);
     }
+    if (secure)
+        resp.headers.push_back ({ "Strict-Transport-Security", "max-age=86400" });
 
     Bytes out = resp.encode ();
     std::size_t sent = 0;
     while (sent < out.size ()) {
-        ssize_t n = sock_send (conn.fd (), out.data () + sent, out.size () - sent);
+        long n = io->write (reinterpret_cast<const char *> (out.data ()) + sent,
+                            out.size () - sent);
         if (n <= 0) break;
         sent += static_cast<std::size_t> (n);
     }
+    io.reset ();                        // TLS close_notify first
     conn.shutdown ();
 }
 
 Response Server::serve (const Request &req)
 {
     Response r;
+    std::string path = req.path;
+    const bool config_path = path == "/config" || path.rfind ("/config/", 0) == 0
+                          || path == "/login" || path == "/logout";
+    if (config_path) return config (req);
+
     if (!req.method.empty () && req.method != "GET" && req.method != "HEAD") {
         r.status = 400;
         r.body = message_page ("Bad request", "only GET is served");
         return r;
     }
 
-    std::string path = req.path;
     if (path.empty () || path == "/") {
         r.body = index_page ();
         return r;
@@ -1098,7 +1329,11 @@ std::string Server::files_page () const
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Users file</span>Who may connect</h2></div>\n";
         try {
-            dap::FalUsers users = dap::FalUsers::load (f.users, f.root);
+            // As dnfal reads them: the configured file, then any extras
+            // (the web configuration's own among them).
+            std::vector<std::string> files { f.users };
+            files.insert (files.end (), f.extra_users.begin (), f.extra_users.end ());
+            dap::FalUsers users = dap::FalUsers::load_all (files, f.root);
             if (users.users ().empty () && users.proxies ().empty ()) {
                 b += "<p class=\"none\">no entries: every connect is refused</p>";
             } else {

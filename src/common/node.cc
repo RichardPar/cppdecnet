@@ -61,7 +61,7 @@ Node::Node (const Config &config)
         info.name                  = n.name;
         info.inbound_verification  = n.inbound_verification;
         info.outbound_verification = n.outbound_verification;
-        add_node (std::move (info));
+        add_node (std::move (info), n.from_source);
         // Remember which names the operator wrote, so a refresh of a
         // fetched list cannot rename them.
         if (!n.from_source && !n.name.empty ())
@@ -92,8 +92,10 @@ Node::Node (const Config &config)
     mop_ = std::make_unique<mop::Mop> (this, config);
 
     // Monitoring server, if configured.
-    if (config.http_port ())
-        http_ = std::make_unique<http::Server> (this, config.http_port ());
+    if (config.http_port () || config.https_port ())
+        http_ = std::make_unique<http::Server> (this, config.http_port (),
+                                                config.https_port (),
+                                                config.http_port () != 0);
 
     // Node name lists to keep up to date.  The configuration has already
     // loaded each one's cache; this refreshes them in the background.
@@ -200,13 +202,73 @@ void Node::add_work (std::vector<WorkPtr> &ws)
     queue_.put_all (ws);
 }
 
-void Node::add_node (Nodeinfo info)
+void Node::add_node (Nodeinfo info, bool from_source)
 {
+    // A fetched list never replaces what the operator wrote.
+    if (from_source && config_named_.count (info.id.value ())) return;
     std::string name = info.name;
+    // A second entry for an address replaces the first.  Its name must go
+    // from the name index with it, or the index would point at a freed
+    // entry.
+    if (auto old = by_id_.find (info.id.value ()); old != by_id_.end ()) {
+        const std::string &was = old->second->name;
+        if (!was.empty ()) {
+            auto n = by_name_.find (was);
+            if (n != by_name_.end () && n->second == old->second.get ())
+                by_name_.erase (n);
+        }
+    }
     auto owned = std::make_unique<Nodeinfo> (std::move (info));
     Nodeinfo *p = owned.get ();
     by_id_[p->id.value ()] = std::move (owned);
-    if (!name.empty ()) by_name_[name] = p;
+    if (!name.empty ()) {
+        // A name names one node.  One the operator gave stays where it is;
+        // otherwise whoever had it before loses it.
+        if (auto n = by_name_.find (name); n != by_name_.end () && n->second != p) {
+            if (config_named_.count (n->second->id.value ()) && from_source) {
+                p->name.clear ();
+                return;
+            }
+            n->second->name.clear ();
+        }
+        by_name_[name] = p;
+    }
+}
+
+std::string Node::set_operator_name (Nodeid id, const std::string &name)
+{
+    std::string n;
+    try { n = nodename (name); }
+    catch (const std::exception &e) { return e.what (); }
+    if (id == id_ && n != name_)
+        return "this node's own name changes when decnetd restarts";
+    Nodeinfo *info = find_node (id);
+    if (!info) return "no such node";
+    // The name moves here from any node that had it.
+    if (auto other = by_name_.find (n);
+        other != by_name_.end () && other->second != info) {
+        other->second->name.clear ();
+        by_name_.erase (other);
+    }
+    if (!info->name.empty ()) by_name_.erase (info->name);
+    info->name = n;
+    by_name_[n] = info;
+    // As if it had been written in the configuration: no fetched list or
+    // learned name replaces it.
+    config_named_.insert (id.value ());
+    return {};
+}
+
+std::string Node::clear_operator_name (Nodeid id)
+{
+    if (id == id_) return "this node must have a name";
+    Nodeinfo *info = find_node (id, false);
+    if (info && !info->name.empty ()) {
+        by_name_.erase (info->name);
+        info->name.clear ();
+    }
+    config_named_.erase (id.value ());
+    return {};
 }
 
 bool Node::set_node_name (Nodeid id, const std::string &name)
