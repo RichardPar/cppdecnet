@@ -49,15 +49,24 @@ system, with a token from that node's web configuration pages, and
 prints the answer:
 
 ```
->DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+THIS SYSTEM IS AA-00-04-00-9E-74
 OK 29.152 NEWBIE
 ```
 
-The last argument is the system's hardware address, the Ethernet
-controller's own, as `NCP SHOW KNOWN LINES CHARACTERISTICS` shows it
-("Hardware address"). It must be given: it is how the server tells
-systems apart. It gives each one address, and the same one if it asks
-again.
+Every request carries the system's hardware address, the Ethernet
+controller's own: it is how the server tells systems apart. It gives
+each one address, and the same one if it asks again. `DHCPRQ` finds it
+by itself. It runs `NCP SHOW KNOWN LINES CHARACTERISTICS TO
+SY:DHCPHW.TMP` (spawned through MCR), takes the first "Hardware address"
+in that file, and deletes the file. To use another address, give it as a
+last argument:
+
+```
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
+```
+
+If NCP shows none, it says so and asks for it as the last argument.
 
 DECDHCP only answers a node on a bootstrap address, so first give the
 system a temporary address in area 63 (any number from 1 to 1023) and

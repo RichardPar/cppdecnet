@@ -753,12 +753,13 @@ $ SHOW SYMBOL ANSWER
 ```
 
 On RSX, [`RSX/DHCPRQ.MAC`](RSX/README.md#dhcprq) asks and prints the
-answer, with the hardware address as its last argument, from `NCP SHOW
-KNOWN LINES CHARACTERISTICS`. Set the address it gives the way it was
-set in the first place, then restart DECnet:
+answer. Like `DECDHCP.COM`, it finds the hardware address with NCP;
+give it as a last argument to use another. Set the address it gives the
+way it was set in the first place, then restart DECnet:
 
 ```
->DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2 08-00-2B-12-34-56
+>DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+THIS SYSTEM IS AA-00-04-00-9E-74
 OK 29.152 NEWBIE
 ```
 
@@ -787,8 +788,8 @@ the answer, and leaves the NCP part to you (`DECDHCP.COM` does it all).
 |---|---|---|
 | `DECDHCP.TXT` | both | how to copy, build and use them |
 | `DECDHCP.COM` | VMS | asks, and defines the address it gets |
-| `DHCPRQ.EXE`, `DHCPRQ.MAR` | VMS | asks and prints the answer; built on VAXXY |
-| `DHCPRQ.TSK`, `DHCPRQ.MAC` | RSX | the same; built on RAXDA |
+| `DHCPRQ.EXE`, `DHCPRQ.MAR` | VMS | asks and prints the answer, with the hardware address given; built on VAXXY |
+| `DHCPRQ.TSK`, `DHCPRQ.MAC` | RSX | the same, and finds the hardware address with NCP; built on RAXDA |
 
 A bootstrap node on 63.x may use FAL, so a new system can fetch them
 before it has an address. To fetch them from a cppdecnet node's file
@@ -945,12 +946,13 @@ Boot, then on 63.418:
 >NCP SET NODE 29.150 NAME CPPNOD
 >NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK
 >INS DHCPRQ/TASK=...DHC
->NCP SHOW KNOWN LINES CHARACTERISTICS
-   ...
-   Hardware address = AA-00-04-00-9E-74
->DHCPRQ CPPNOD NEWRSX 4-9F3A6C21B0D4E8F2 AA-00-04-00-9E-74
+>DHCPRQ CPPNOD NEWRSX 4-9F3A6C21B0D4E8F2
+THIS SYSTEM IS AA-00-04-00-9E-74
 OK 29.153 NEWRSX
 ```
+
+`DHCPRQ` reads the hardware address from NCP itself (`NCP SHOW KNOWN
+LINES CHARACTERISTICS`). Give it as a last argument to use another.
 
 A second system, NEWRSX, on Alice's token, so it gets the next free address.
 Then run CFE again with `29.153` for the address and the host, and boot.
@@ -988,7 +990,7 @@ will meet:
 | no answer: the link is refused. `%SYSTEM-F-NOSUCHOBJ` from `DHCPRQ` on VMS (`DECDHCP.COM` says "Cannot reach CPPNOD"), or `STEP 000002 FAILED, STATUS 177666` on RSX | the system asked from its real address, and DECDHCP takes links only from area 63 | move to a 63.x address and reboot first |
 | `ERR that token is not valid` | a mistyped or revoked token, or the `4-` prefix left off | copy the whole token, `<id>-<secret>`. The case does not matter |
 | `ERR send REQUEST <name> <token> <hardware address>` | a part is missing | give all three |
-| `ERR XYZ is not a hardware address` | the last part is not six hex bytes | copy it from `NCP SHOW KNOWN LINES CHARACTERISTICS` |
+| `ERR XYZ is not a hardware address` | the last part is not six hex bytes | copy it from `NCP SHOW KNOWN LINES CHARACTERISTICS`, or leave it off and let `DECDHCP.COM` or RSX `DHCPRQ` find it |
 | `ERR this system (08-00-2B-...) already has 29.155, from token 5` | the system already has an address from another token | use that token, or revoke the other one |
 | `ERR NEWBIE is another system's (08-00-2B-...)` | this token gave the name to a different machine | pick another name |
 | `ERR the name NEWBIE is 29.140's` | the name belongs to a node outside the token's pool | pick another name |

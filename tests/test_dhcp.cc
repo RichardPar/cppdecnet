@@ -400,6 +400,8 @@ DN_TEST (dhcp, tokens_are_made_on_the_config_page)
     // Shown in a card of its own, with the setup lines filled in.
     DN_ASSERT (contains (shown, "New token</span>For Alice"));
     DN_ASSERT (contains (shown, "--name NAME --token 1-"));
+    DN_ASSERT (contains (shown, "DHCPRQ.TSK/CO="));
+    DN_ASSERT (!contains (shown, "HW-ADDR"));
     DN_ASSERT (contains (shown, "not used yet"));
     // Once only.
     DN_ASSERT (!contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "New token</span>"));

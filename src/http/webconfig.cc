@@ -633,13 +633,22 @@ Response Server::config_page (const Request &req, Session *s,
                      "$ MCR NCP DEFINE EXECUTOR ADDRESS " + area + ".NNN   ! then reboot\n"
                      "$ MCR NCP DEFINE NODE " + escape (addr) + " NAME " + escape (me) + "\n"
                      "$ MCR NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
-                     "$ @DECDHCP " + escape (me) + " NAME " + escape (tok)
+                     "$ COPY " + escape (me) + "::\"DECDHCP.COM\" SYS$MANAGER:\n"
+                     "$ @SYS$MANAGER:DECDHCP " + escape (me) + " NAME " + escape (tok)
                    + "   ! then reboot</pre>"
                      "<h3>RSX, on the same Ethernet</h3><pre class=\"code\">"
-                     "&gt;DHCPRQ " + escape (me) + " NAME " + escape (tok) + " HW-ADDR</pre>"
+                     "&gt;! CFE: DEFINE EXECUTOR ADDRESS and HOST " + area + ".NNN, then reboot\n"
+                     "&gt;NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "&gt;NFT DHCPRQ.TSK/CO=" + escape (me) + "::DHCPRQ.TSK\n"
+                     "&gt;INS DHCPRQ/TASK=...DHC\n"
+                     "&gt;DHCPRQ " + escape (me) + " NAME " + escape (tok)
+                   + "   ! then CFE again, and reboot</pre>"
                      "<p class=\"none small\">VMS and RSX start on any address in area "
-                   + area + "; cppdecnet picks one itself.  DECDHCP.COM and DHCPRQ.MAC "
-                     "are in cppdecnet's VMS and RSX folders.</p></section>\n";
+                   + area + "; cppdecnet picks one itself.  Both find their hardware "
+                     "address with NCP.  DECDHCP.COM and DHCPRQ.TSK come from this "
+                     "node's file share, if it has them (a node on a bootstrap "
+                     "address may use FAL), or from cppdecnet's VMS and RSX "
+                     "folders.</p></section>\n";
             }
 
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
