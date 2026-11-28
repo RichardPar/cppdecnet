@@ -10,7 +10,7 @@
 # (-j) are safe.
 
 PROJECT := cppdecnet
-VERSION := 0.2.0-dev
+VERSION := 0.3.0-dev
 
 include mk/config.mk
 
