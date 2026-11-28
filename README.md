@@ -429,6 +429,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Nodes | set or remove a node's name | at once |
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
+| DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (with `dhcp --pool`); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
 | Accounts | web accounts and their roles (admin only) | at once |
 | Password | your own password | at once |
 
@@ -479,6 +480,8 @@ working, they are moved into the main file once. The state directory is
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
 | `web-users` | web accounts: name, role, password hash (mode 600) |
+| `dhcp-tokens` | DECDHCP tokens: who each is for, its pool, what it has given out, and a hash of it (mode 600) |
+| `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
 
 A name set on the web keeps the node's other settings (verification
@@ -497,6 +500,12 @@ self-signed certificate the first time.
 - **Roles.** An admin may change everything, including accounts. A
   viewer may look at the configuration pages but change only their own
   password. The last admin account cannot be removed or demoted.
+- **Accounts.** On the **Accounts** page an admin adds accounts (a name
+  of up to 16 letters, digits, `$` or `_`, a password of 8 or more
+  characters, and a role), removes them, switches them between admin and
+  viewer, and sets a new password for one. Removing an account, or
+  setting a new password for someone else, ends their sessions at once.
+  Everyone can change their own password on the **Password** page.
 - **Sessions.** A session ends on **Sign out**, after two hours unused,
   or after twelve hours. Its cookie is `HttpOnly`, `Secure` and
   `SameSite=Strict`.
@@ -895,6 +904,23 @@ whenever no user and password are given, unless its executor's outgoing
 proxy is disabled. From PathNoWorks, `pnw-dir --proxy 'PNW::'` asks as
 your Linux login name.
 
+**Users added on the web.** With the
+[web configuration](#web-configuration), an admin can add users to a share
+on the **Shares** page of the Config tab: a name, a password, a directory
+inside the share, and read only or read and write. They apply at the next
+connection, with no restart.
+
+- **Where they go.** They are kept in `<state>/fal-web.users`, not in the
+  share's own users file, which decnetd never writes. decnetd gives each
+  share that has a users file a second `users=` argument for it.
+- **The share's file wins.** dnfal reads the share's own file first, so a
+  name there cannot also be added on the web.
+- **Only shares with a users file.** A share without one lets anyone in,
+  and adding web users to it would shut everyone else out, so the page
+  leaves such a share alone.
+
+The [Files page](#on-the-monitoring-pages) lists both kinds together.
+
 Without a users file at all, anyone who can reach the node can read the
 root, and, with `--argument rw`, change it too. That's fine on a private
 network of your own, but please don't put a FAL on HECnet without one.
@@ -948,6 +974,11 @@ at `--log-level debug`. It's the first thing to look at when a transfer
 misbehaves.
 
 ### Other arguments
+
+`users=FILE` may be given more than once. The files are read in order
+and merged, and a user in an earlier file wins over one of the same name
+in a later one. A file after the first that is not there counts as empty.
+This is how the web configuration's own users file joins a share's.
 
 dnfal tells requesters it is VMS with an RMS-32 file system: VMS `COPY`
 will not send a binary file to a file system it thinks is ULTRIX's, which
