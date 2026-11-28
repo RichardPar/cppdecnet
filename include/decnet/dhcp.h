@@ -56,8 +56,9 @@ namespace session { class SessionConnection; }
 // The tokens, kept in <state>/dhcp-tokens.  Each is for one person, and
 // has a pool of its own inside the configured range: the addresses it may
 // give out, one per node name.  Pools of different tokens do not overlap.
-// Only a hash of each secret is kept: the token itself is shown once,
-// when it is made.
+// A token is checked against a hash of its secret.  The token itself is
+// kept too, so an admin can see it again on the web pages; the file is
+// readable by decnetd's user only.
 class DhcpTokens {
 public:
     struct Given {
@@ -70,6 +71,7 @@ public:
         std::string owner;              // who it is for
         std::string created;            // date
         std::string hash;               // of the secret
+        std::string token;              // "<id>-<secret>"; empty if made before it was kept
         Nodeid      first, last;        // its pool
         std::vector<Given> given;       // what it has given out
     };

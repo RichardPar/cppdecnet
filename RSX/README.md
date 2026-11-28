@@ -42,6 +42,37 @@ If something fails you get the node, a step number (1 open, 2 connect,
 3 send, 4 receive, 5 setting the clock) and the status, and it moves
 on to the next node.
 
+## DECDHCP.CMD
+
+Gives this system its DECnet address from a cppdecnet node's DECDHCP,
+with one command and nothing else to do. The token comes from that
+node's web configuration pages (Config, DECDHCP, select the pool), which
+also give these lines, filled in:
+
+```
+>NCP SET NODE 29.150 NAME CPPNOD
+>NFT LB:[1,2]DECDHCP.CMD/AS=CPPNOD::DECDHCP.CMD
+>@LB:[1,2]DECDHCP 29.150 CPPNOD 4-9F3A6C21B0D4E8F2
+```
+
+Run it privileged (it uses CFE, INS and `BOO`). The name is the
+system's DECnet name now; give another after the token. It:
+
+1. remembers the system's address, and fetches `DHCPRQ.TSK` from the
+   server into `LB:[1,2]` if it is not there;
+2. puts a temporary address in area 63 into `LB:[5,54]CETAB.MAC` with
+   CFE (a copy of the original is kept as `CETAB.SAV`), and reboots
+   with `BOO LB:[1,54]RSX11M.SYS`;
+3. at the next boot, from two lines it adds once to
+   `LB:[1,2]USERPROG.CMD`, asks with `DHCPRQ`, trying for up to five
+   minutes, puts the address it is given into CETAB, and reboots onto
+   it. Refused, or with no answer, it puts the old address back instead.
+
+It logs to `LB:[1,2]DECDHCP.LOG` and the console, and keeps the token
+off the console. Run on RAXDA (RSX-11M-PLUS V4.6 BL87, under SIMH): from
+29.158 it went to 63.801, rebooted, got `OK 29.158 RAXDA`, and rebooted
+onto 29.158, with no other input.
+
 ## DHCPRQ
 
 Asks a cppdecnet node's DECDHCP object for a DECnet address for this

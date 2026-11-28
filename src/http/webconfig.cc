@@ -578,101 +578,266 @@ Response Server::config_page (const Request &req, Session *s,
                  "needs a <code>dhcp --pool FIRST-LAST</code> line.</p></div>\n";
         } else {
             const Config &cfg = node_->config ();
-            std::string pools;
-            for (const auto &p : cfg.dhcp_pools ())
-                pools += (pools.empty () ? "" : ", ") + p.first.str () + " to " + p.last.str ();
-            std::string free;
-            for (Nodeid a : dhcp_->free_addresses ())
-                free += (free.empty () ? "" : ", ") + a.str ();
-            b += "<div class=\"grid\">\n<section class=\"card\"><div class=\"card-head\">"
-                 "<h2 class=\"entity\"><span class=\"kind\">Addresses</span>Range</h2>"
-               + badge (free.empty () ? "Used up" : "On") + "</div><table>"
-                 "<tr><th>Range</th><td>" + escape (pools) + "</td></tr>"
-                 "<tr><th>Free now</th><td>"
-               + (free.empty () ? std::string ("<span class=\"none\">none</span>") : escape (free))
-               + "</td></tr><tr><th>Asked from</th><td>area "
-               + std::to_string (cfg.dhcp_bootstrap_area ()) + "</td></tr></table></section>\n"
-                 "</div>\n";
+            const unsigned barea = cfg.dhcp_bootstrap_area ();
+            routing::BaseRouter *rt = node_->routing ();
+            const auto &toks = dhcp_->tokens ().all ();
+            const Nodeid self = node_->nicenode ().id;
 
-            // A token just made: shown this once, with what the person it is
-            // for puts on the new node, filled in.
-            if (!s->new_token.empty ()) {
-                const std::string tok = std::move (s->new_token);
-                const std::string owner = std::move (s->new_token_owner);
-                s->new_token.clear ();
-                s->new_token_owner.clear ();
-                const std::string me = node_->name ();
-                const std::string addr = node_->nicenode ().id.str ();
-                // This node's Multinet server port, for a new node to dial.
-                std::string port;
-                for (const auto &c : cfg.circuits ()) {
-                    const std::string &d = c.device;
-                    if (c.type != "Multinet" || d.size () < 7
-                        || d.compare (d.size () - 7, 7, ":server") != 0)
-                        continue;
-                    const std::string rest = d.substr (0, d.size () - 7);
-                    port = rest.substr (rest.rfind (':') + 1);
-                    break;
+            // Each person's pool has a colour of its own, by token number.
+            auto hue = [] (unsigned id) {
+                static const int h[] = { 152, 32, 278, 350, 188, 96, 256, 200 };
+                return std::to_string (h[(id + 7) % 8]);
+            };
+            auto token_of = [&] (Nodeid a) -> const DhcpTokens::Token * {
+                for (const auto &t : toks)
+                    if (a.area () == t.first.area () && a.tid () >= t.first.tid ()
+                        && a.tid () <= t.last.tid ())
+                        return &t;
+                return nullptr;
+            };
+            auto given_at = [&] (Nodeid a) -> const DhcpTokens::Given * {
+                for (const auto &t : toks)
+                    for (const auto &g : t.given)
+                        if (g.address == a) return &g;
+                return nullptr;
+            };
+            // Up: adjacent here, on a real (not bootstrap) footing.
+            auto up_on = [&] (Nodeid a) -> std::string {
+                if (!rt) return {};
+                routing::AdjacencyPtr adj = rt->find_adjacency (a);
+                if (!adj || adj->quarantined () || !adj->circuit ()) return {};
+                return adj->circuit ()->name ();
+            };
+            auto name_of = [&] (Nodeid a) -> std::string {
+                const Nodeinfo *i = node_->find_node (a, false);
+                return i ? i->name : std::string ();
+            };
+
+            // Every address in the range, and what it is.
+            std::vector<Nodeid> range;
+            for (const auto &p : cfg.dhcp_pools ())
+                for (unsigned t = p.first.tid (); t <= p.last.tid (); ++t)
+                    range.emplace_back (p.first.area (), t);
+            std::set<std::uint16_t> freeset;
+            for (Nodeid a : dhcp_->free_addresses ()) freeset.insert (a.value ());
+            std::size_t n_given = 0, n_free = 0, n_spare = 0, n_pooled = 0;
+            for (Nodeid a : range) {
+                const bool pooled = token_of (a) != nullptr;
+                if (pooled) ++n_pooled;
+                if (given_at (a)) ++n_given;
+                else if (freeset.count (a.value ())) ++(pooled ? n_free : n_spare);
+            }
+            std::vector<routing::AdjacencyPtr> asking;
+            if (rt)
+                for (const auto &[k, adj] : rt->adjacencies ())
+                    if (adj && adj->quarantined ()) asking.push_back (adj);
+
+            std::string ranges;
+            for (const auto &p : cfg.dhcp_pools ())
+                ranges += (ranges.empty () ? "" : ", ") + p.first.str () + "&ndash;" + p.last.str ();
+            auto stat = [] (std::size_t n, const std::string &what) {
+                return "<div class=\"stat\"><b>" + std::to_string (n) + "</b><span>"
+                     + what + "</span></div>";
+            };
+            b += "<div class=\"stats\">"
+               + stat (range.size (), "addresses, " + ranges)
+               + stat (toks.size (), toks.size () == 1 ? "person with a pool" : "people with pools")
+               + stat (n_given, "given out")
+               + stat (n_free, "free in their pools")
+               + stat (n_spare, "spare: in no pool yet")
+               + stat (asking.size (), "asking now, from area " + std::to_string (barea))
+               + "</div>\n";
+
+            // The map: one cell per address.
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Addresses</span>" + ranges + "</h2></div>";
+            if (range.size () > 512) {
+                b += "<p class=\"none pad\">" + std::to_string (range.size ())
+                   + " addresses: too many to draw.</p>";
+            } else {
+                b += "<div class=\"amap\">";
+                for (Nodeid a : range) {
+                    const DhcpTokens::Token *t = token_of (a);
+                    const DhcpTokens::Given *g = given_at (a);
+                    const std::string on = up_on (a);
+                    std::string cls, label, title = a.str ();
+                    if (a == self) {
+                        cls = "self";
+                        label = name_of (a);
+                        title += " " + label + ": this node";
+                    } else if (g) {
+                        cls = "given";
+                        label = g->node;
+                        title += " " + g->node + ": given to "
+                               + (g->hwaddr.empty () ? std::string ("a system") : g->hwaddr);
+                    } else if (!freeset.count (a.value ())) {
+                        cls = "taken";
+                        label = name_of (a);
+                        title += (label.empty () ? std::string () : " " + label)
+                               + ": in use, not from DECDHCP";
+                    } else if (t) {
+                        cls = "free";
+                        label = "free";
+                        title += ": free";
+                    } else {
+                        cls = "spare";
+                        title += ": spare, in no pool";
+                    }
+                    if (t) title += ", " + t->owner + "'s pool";
+                    if (!on.empty ()) title += ", up on " + on;
+                    b += "<div class=\"cell " + cls + "\"";
+                    if (t) b += " style=\"--h:" + hue (t->id) + "\"";
+                    b += " title=\"" + escape (title) + "\"><b>." + std::to_string (a.tid ())
+                       + "</b><span>" + escape (label.empty () ? std::string ("\xC2\xA0") : label)
+                       + "</span>" + (on.empty () ? "" : "<i class=\"up\"></i>") + "</div>";
                 }
-                const std::string area = std::to_string (cfg.dhcp_bootstrap_area ());
-                b += "<section class=\"card wide pad\"><h2 class=\"entity\">"
-                     "<span class=\"kind\">New token</span>" + escape (owner) + "'s pool</h2>"
-                     "<p>Copy it now: it is not shown again.</p>"
-                     "<pre class=\"code\">" + escape (tok) + "</pre>"
-                     "<p class=\"small\">Send them this, with NAME the new node's name.</p>"
-                     "<h3>cppdecnet</h3><pre class=\"code\">routing dhcp --type endnode\n"
-                     "node " + escape (addr + " " + me) + "\n"
-                     "dhcp --server " + escape (addr) + " --name NAME --token "
-                   + escape (tok) + "\n"
-                   + (port.empty ()
-                        ? std::string ("circuit eth-0 Ethernet INTERFACE")
-                        : "circuit mul-0 Multinet " + escape (host_of (req)) + ":"
-                          + escape (port) + ":connect")
-                   + "</pre>"
-                     "<h3>VMS, on the same Ethernet</h3><pre class=\"code\">"
-                     "$ MCR NCP DEFINE EXECUTOR ADDRESS " + area + ".NNN   ! then reboot\n"
-                     "$ MCR NCP DEFINE NODE " + escape (addr) + " NAME " + escape (me) + "\n"
-                     "$ MCR NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
-                     "$ COPY " + escape (me) + "::\"DECDHCP.COM\" SYS$MANAGER:\n"
-                     "$ @SYS$MANAGER:DECDHCP " + escape (me) + " NAME " + escape (tok)
-                   + "   ! then reboot</pre>"
-                     "<h3>RSX, on the same Ethernet</h3><pre class=\"code\">"
-                     "&gt;! CFE: DEFINE EXECUTOR ADDRESS and HOST " + area + ".NNN, then reboot\n"
-                     "&gt;NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
-                     "&gt;NFT DHCPRQ.TSK/CO=" + escape (me) + "::DHCPRQ.TSK\n"
-                     "&gt;INS DHCPRQ/TASK=...DHC\n"
-                     "&gt;DHCPRQ " + escape (me) + " NAME " + escape (tok)
-                   + "   ! then CFE again, and reboot</pre>"
-                     "<p class=\"none small\">VMS and RSX start on any address in area "
-                   + area + "; cppdecnet picks one itself.  Both find their hardware "
-                     "address with NCP.  DECDHCP.COM and DHCPRQ.TSK come from this "
-                     "node's file share, if it has them (a node on a bootstrap "
-                     "address may use FAL), or from cppdecnet's VMS and RSX "
-                     "folders.</p></section>\n";
+                b += "</div><div class=\"legend\">";
+                for (const auto &t : toks)
+                    b += "<span><span class=\"chip\" style=\"--h:" + hue (t.id) + "\"></span>"
+                       + escape (t.owner) + "</span>";
+                b += "<span><span class=\"key given\"></span>given out</span>"
+                     "<span><span class=\"key free\"></span>free in a pool</span>"
+                     "<span><span class=\"key spare\"></span>spare</span>"
+                     "<span><span class=\"key taken\"></span>in use, not from DECDHCP</span>"
+                     "<span><span class=\"key self\"></span>this node</span>"
+                     "<span><i class=\"dot up\"></i>up</span></div>";
+            }
+            b += "</section>\n";
+
+            // Nodes on a bootstrap address, quarantined, asking.
+            if (!asking.empty ()) {
+                b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                     "<span class=\"kind\">Bootstrap</span>Asking now</h2>"
+                   + badge (std::to_string (asking.size ()) + " in quarantine") + "</div>"
+                     "<table class=\"list\"><thead><tr><th>Address</th><th>Circuit</th>"
+                     "<th>What it may do</th></tr></thead><tbody>";
+                for (const auto &adj : asking)
+                    b += "<tr><td>" + escape (adj->nodeid ().str ()) + "</td><td>"
+                       + escape (adj->circuit () ? adj->circuit ()->name () : std::string ())
+                       + "</td><td><span class=\"none\">reach DECDHCP and FAL here; "
+                         "never routed or advertised</span></td></tr>";
+                b += "</tbody></table></section>\n";
             }
 
+            // One pool, selected: its token, and how whoever it is for sets
+            // up a new system with it, filled in.
+            const DhcpTokens::Token *sel = nullptr;
+            {
+                unsigned want = 0;
+                try { want = static_cast<unsigned> (std::stoul (req.param ("pool"))); }
+                catch (...) {}
+                for (const auto &t : toks)
+                    if (t.id == want) sel = &t;
+            }
+            if (sel) {
+                const DhcpTokens::Token &t = *sel;
+                const std::string me = node_->name ();
+                const std::string addr = node_->nicenode ().id.str ();
+                const std::string area = std::to_string (barea);
+                const std::string who = escape (t.owner);
+                // The token as the steps show it: itself, for an admin.
+                const bool can_see = admin && !t.token.empty ();
+                const std::string tok = can_see ? escape (t.token) : std::string ("TOKEN");
+                // The address the next system will get, for the examples.
+                std::vector<Nodeid> nf = dhcp_->free_addresses (t);
+                const std::string next = nf.empty () ? t.first.str () : nf.front ().str ();
+                // This node's Multinet server port, for a cppdecnet node to dial,
+                // and whether it has an Ethernet, which VMS and RSX need.
+                std::string port;
+                bool ether = false;
+                for (const auto &c : cfg.circuits ()) {
+                    if (c.type == "Ethernet") ether = true;
+                    const std::string &d = c.device;
+                    if (port.empty () && c.type == "Multinet" && d.size () > 7
+                        && d.compare (d.size () - 7, 7, ":server") == 0) {
+                        const std::string rest = d.substr (0, d.size () - 7);
+                        port = rest.substr (rest.rfind (':') + 1);
+                    }
+                }
+
+                b += "<section class=\"card wide\" id=\"pool\"><div class=\"card-head\">"
+                     "<h2 class=\"entity\"><span class=\"kind\">Pool " + std::to_string (t.id)
+                   + "</span><span class=\"chip\" style=\"--h:" + hue (t.id) + "\"></span>"
+                   + who + "&#39;s pool</h2><span class=\"badge\">"
+                   + escape (t.first.str () + " to " + t.last.str ()) + "</span>"
+                     "<a class=\"btn small ghost\" href=\"" + here + "\">Close</a></div>"
+                     "<div class=\"pad howto\">"
+                     "<h3>Token</h3>";
+                if (can_see)
+                    b += "<pre class=\"code token\">" + tok + "</pre>";
+                else if (!admin)
+                    b += "<p class=\"none\">Only an admin can see the token.</p>";
+                else
+                    b += "<p class=\"none\">Not kept: this token was made before tokens "
+                         "were kept.  Revoke it and make a new one to see it here.</p>";
+                // DECnet node numbers, for a VMS node spec: area * 1024 + node.
+                const std::string vmsnode = std::to_string (node_->nicenode ().id.value ());
+                b += "<p>Nothing more is needed on this node: the token works now.  Send "
+                     "<b>" + who + "</b> the token, or just the lines below for the system "
+                     "they are setting up.  Each does the whole job by itself, rebooting as "
+                     "it needs to, and the system ends up on the next free address in this "
+                     "pool (now " + escape (next) + ").  Asking again, it gets the same one.</p>"
+
+                     "<h3>A new cppdecnet node (Linux)</h3>"
+                     "<p class=\"small\">From a cppdecnet checkout.  It installs decnetd, "
+                     "asks, and starts on the address it is given.  Its name is the host's; "
+                     "add <code>--name NAME</code> for another.</p>"
+                   + (port.empty ()
+                        ? std::string ("<p class=\"none\">This node has no Multinet server "
+                                       "line for a new node to dial.</p>")
+                        : "<pre class=\"code\">tools/install-decnetd.sh --dhcp " + tok
+                          + " --server " + escape (addr) + " " + escape (me) + " --via "
+                          + escape (host_of (req)) + ":" + escape (port) + "</pre>")
+                   + "<h3>A new VMS system</h3>"
+                     "<p class=\"small\">As SYSTEM.  Its name is its DECnet name now; add it "
+                     "after the token for another.  It reboots twice.</p>"
+                     "<pre class=\"code\">$ COPY " + vmsnode + "::\"DECDHCP.COM\" SYS$MANAGER:\n"
+                     "$ @SYS$MANAGER:DECDHCP " + escape (addr) + " " + tok + "</pre>"
+
+                     "<h3>A new RSX system</h3>"
+                     "<p class=\"small\">Privileged.  Its name is its DECnet name now; add it "
+                     "after the token for another.  It reboots twice.</p>"
+                     "<pre class=\"code\">&gt;NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "&gt;NFT LB:[1,2]DECDHCP.CMD/AS=" + escape (me) + "::DECDHCP.CMD\n"
+                     "&gt;@LB:[1,2]DECDHCP " + escape (addr) + " " + escape (me) + " " + tok + "</pre>"
+
+                     "<p class=\"none small\">VMS and RSX reach this node over Ethernet, "
+                     "not Multinet"
+                   + (ether ? std::string (".") : std::string (", and this node has no "
+                                                   "Ethernet circuit."))
+                   + "  They copy the script from this node's file share, so they must be "
+                     "on DECnet already, on any address; otherwise copy DECDHCP.COM or "
+                     "DECDHCP.CMD from cppdecnet's VMS and RSX folders.  Each logs what it "
+                     "did in SYS$MANAGER:DECDHCP.LOG or LB:[1,2]DECDHCP.LOG.</p>"
+                     "</div></section>\n";
+            }
+
+            // The pools: one per person.
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-                 "<span class=\"kind\">DECDHCP</span>Tokens</h2></div>";
-            if (dhcp_->tokens ().all ().empty ()) {
+                 "<span class=\"kind\">DECDHCP</span>Pools</h2></div>";
+            if (toks.empty ()) {
                 b += "<p class=\"none pad\">none yet</p>";
             } else {
-                b += "<table class=\"list\"><thead><tr><th>Token</th><th>Name</th>"
-                     "<th>Pool</th><th>Made</th><th>Gave</th><th></th></tr></thead><tbody>";
-                for (const auto &t : dhcp_->tokens ().all ()) {
-                    std::string gave;
-                    for (const auto &g : t.given)
-                        gave += (gave.empty () ? "" : "<br>")
-                              + escape (g.address.str () + " " + g.node)
-                              + (g.hwaddr.empty () ? std::string ()
-                                 : " <span class=\"none\">" + escape (g.hwaddr) + "</span>");
-                    std::size_t left = dhcp_->free_addresses (t).size ();
-                    b += "<tr><td>" + std::to_string (t.id) + "</td><td>" + escape (t.owner)
-                       + "</td><td>" + escape (t.first.str () + " to " + t.last.str ())
-                       + " <span class=\"none\">" + std::to_string (left) + " free</span>"
-                       + "</td><td>" + escape (t.created) + "</td><td class=\"dir\">"
-                       + (gave.empty () ? std::string ("<span class=\"none\">not used yet</span>")
-                                        : gave)
-                       + "</td><td>";
+                b += "<table class=\"list\"><thead><tr><th>Name</th><th>Token</th>"
+                     "<th>Pool</th><th>Used</th><th>Made</th><th></th></tr></thead><tbody>";
+                for (const auto &t : toks) {
+                    const std::size_t size = t.last.tid () - t.first.tid () + 1;
+                    const std::size_t used = t.given.size ();
+                    const std::size_t left = dhcp_->free_addresses (t).size ();
+                    const unsigned pct = static_cast<unsigned> (
+                        size ? std::min<std::size_t> (100, used * 100 / size) : 0);
+                    b += std::string (sel == &t ? "<tr class=\"sel\">" : "<tr>")
+                       + "<td><a href=\"" + here + "?pool=" + std::to_string (t.id) + "#pool\">"
+                         "<span class=\"chip\" style=\"--h:" + hue (t.id) + "\"></span>"
+                       + escape (t.owner) + "</a></td><td>" + std::to_string (t.id) + "</td><td>"
+                       + escape (t.first.str () + " to " + t.last.str ()) + "</td><td>"
+                         "<span class=\"meter\" style=\"--h:" + hue (t.id) + "\"><i style=\"width:"
+                       + std::to_string (pct) + "%\"></i></span>"
+                       + std::to_string (used) + " of " + std::to_string (size)
+                       + " <span class=\"none\">"
+                       + (used == 0 ? std::string ("not used yet")
+                                    : std::to_string (left) + " free")
+                       + "</span></td><td>" + escape (t.created) + "</td><td>";
                     if (admin)
                         b += form_open (here, "revoke", s, "inline")
                            + "<input type=\"hidden\" name=\"id\" value=\""
@@ -682,21 +847,67 @@ Response Server::config_page (const Request &req, Session *s,
                 }
                 b += "</tbody></table>";
             }
-            if (admin)
-                b += "<div class=\"pad\"><h2 class=\"entity\">Make a token</h2>"
+            b += "</section>\n";
+
+            // What has been given out, address by address.
+            std::vector<std::pair<const DhcpTokens::Token *, const DhcpTokens::Given *>> gl;
+            for (const auto &t : toks)
+                for (const auto &g : t.given) gl.emplace_back (&t, &g);
+            std::sort (gl.begin (), gl.end (), [] (const auto &x, const auto &y) {
+                return x.second->address.value () < y.second->address.value ();
+            });
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">DECDHCP</span>Allocations</h2></div>";
+            if (gl.empty ()) {
+                b += "<p class=\"none pad\">nothing given out yet</p>";
+            } else {
+                b += "<table class=\"list\"><thead><tr><th>Address</th><th>Node</th>"
+                     "<th>Pool</th><th>Hardware address</th><th>Now</th></tr></thead><tbody>";
+                for (const auto &[t, g] : gl) {
+                    const std::string on = up_on (g->address);
+                    b += "<tr><td>" + escape (g->address.str ()) + "</td><td>" + escape (g->node)
+                       + "</td><td><span class=\"chip\" style=\"--h:" + hue (t->id) + "\"></span>"
+                       + escape (t->owner) + "</td><td>"
+                       + (g->hwaddr.empty () ? std::string ("<span class=\"none\">not given</span>")
+                                             : escape (g->hwaddr))
+                       + "</td><td>"
+                       + (on.empty () ? std::string ("<span class=\"badge\">not seen</span>")
+                                      : "<span class=\"badge ok\">up on " + escape (on) + "</span>")
+                       + "</td></tr>";
+                }
+                b += "</tbody></table>";
+            }
+            b += "</section>\n";
+
+            // A new token, its pool suggested: the first run of spare
+            // addresses.
+            if (admin) {
+                std::string sfirst, slast;
+                for (Nodeid a : range) {
+                    const bool spare = !token_of (a) && freeset.count (a.value ());
+                    if (spare && sfirst.empty ()) sfirst = slast = a.str ();
+                    else if (spare && !slast.empty ()
+                             && Nodeid::parse (slast).tid () + 1 == a.tid ())
+                        slast = a.str ();
+                    else if (!sfirst.empty ()) break;
+                }
+                b += "<section class=\"card wide\"><div class=\"pad\"><h2 class=\"entity\">"
+                     "<span class=\"kind\">DECDHCP</span>Make a token</h2>"
                    + form_open (here, "create", s)
                    + input ("owner", "Name", "text", {}, "maxlength=\"40\" "
                             "placeholder=\"whose pool it is: Fred, Paul...\" required")
-                   + input ("first", "Pool from", "text", {}, "placeholder=\"29.152\" required")
-                   + input ("last", "Pool to", "text", {}, "placeholder=\"29.154\" required")
+                   + input ("first", "Pool from", "text", sfirst, "placeholder=\"29.152\" required")
+                   + input ("last", "Pool to", "text", slast, "placeholder=\"29.154\" required")
                    + "<button class=\"btn\">Make</button></form>"
-                     "<p class=\"none small\">Each token is for one person, named here, "
-                     "and has a pool of its own, inside the "
-                     "range above, not overlapping another token's.  It gives one address "
-                     "per node name from it.  The token is shown once, above, when it is "
-                     "made, with the lines to send whoever sets the node up.  Revoking it does not take addresses back; remove the nodes' "
-                     "names for that.</p></div>";
-            b += "</section>\n";
+                     "<p class=\"none small\">Each token is for one person, named here, and "
+                     "has a pool of its own inside the range, not overlapping another's"
+                   + (sfirst.empty () ? std::string (": no spare addresses are left.")
+                                      : std::string (": the first spare run is filled in."))
+                   + "  It gives one address per system from it.  Select a pool to see its "
+                     "token, and the steps to send them.  Revoking it "
+                     "does not take addresses back; remove the nodes' names for that.</p>"
+                     "</div></section>\n";
+            }
         }
     } else if (section == "accounts") {
         // ------------------------------------------------------ accounts
@@ -842,9 +1053,11 @@ Response Server::config_post (const Request &req, Session *s)
                 token = dhcp_->tokens ().create (req.form ("owner"), first, last,
                                                  dhcp_->allowed (), error);
             if (error.empty ()) {
-                note = "Token made for " + req.form ("owner") + ".";
-                s->new_token = token;
-                s->new_token_owner = req.form ("owner");
+                // Straight to the new pool, with its token and the steps.
+                s->note = "Token made for " + req.form ("owner") + ".";
+                s->error.clear ();
+                return Response::redirect (here + "?pool=" + token.substr (0, token.find ('-'))
+                                          + "#pool");
             }
         } else if (action == "revoke") {
             unsigned id = 0;

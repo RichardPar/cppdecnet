@@ -138,7 +138,7 @@ const std::vector<std::pair<Nodeid, Nodeid>> range {
 Nodeid A (const char *s) { return Nodeid::parse (s); }
 }
 
-DN_TEST (dhcp, tokens_are_kept_hashed)
+DN_TEST (dhcp, tokens_are_kept_privately)
 {
     TempDir d;
     std::string path = (d.path / "dhcp-tokens").string ();
@@ -173,8 +173,11 @@ DN_TEST (dhcp, tokens_are_kept_hashed)
     DN_ASSERT_EQ (again.all ().front ().first, A ("1.152"));
     DN_ASSERT_EQ (again.all ().front ().last, A ("1.154"));
     DN_ASSERT (again.check (token) != nullptr);
-    // The secret is not in the file.
-    DN_ASSERT (!contains (slurp (path), token.substr (token.find ('-') + 1)));
+    // The token is kept, so an admin can see it again, in a file only
+    // decnetd's user may read.  It is still checked against its hash.
+    DN_ASSERT_EQ (again.all ().front ().token, token);
+    DN_ASSERT ((fs::status (path).permissions () & (fs::perms::group_all | fs::perms::others_all))
+               == fs::perms::none);
     DN_ASSERT_EQ (again.revoke (again.all ().front ().id), std::string ());
     DN_ASSERT (again.check (token) == nullptr);
 }
@@ -390,21 +393,49 @@ DN_TEST (dhcp, tokens_are_made_on_the_config_page)
     for (const auto &[k, v] : made.headers)
         if (k == "Set-Cookie") cookie = v.substr (10, v.find (';') - 10);
     std::string page = s.serve (req ("GET", "/config/dhcp", {}, cookie)).body;
-    DN_ASSERT (contains (page, "1.152, 1.153"));        // free: not 1.150, 1.151
+    // The map: 1.150 and 1.151 have names, so are not spare; 1.152 on are.
+    DN_ASSERT (contains (page, "title=\"1.152: spare, in no pool\""));
+    DN_ASSERT (!contains (page, "1.150: spare"));
+    DN_ASSERT (!contains (page, "1.151: spare"));
+    // A new token's pool is suggested: the first spare run.
+    DN_ASSERT (contains (page, "name=\"first\" value=\"1.152\""));
     auto at = page.find ("name=\"csrf\" value=\"") + 19;
     std::string csrf = page.substr (at, page.find ('"', at) - at);
 
-    s.serve (req ("POST", "/config/dhcp",
+    // Making a token goes straight to its pool.
+    http::Response made_tok = s.serve (req ("POST", "/config/dhcp",
                   "action=create&owner=Alice&first=1.152&last=1.154&csrf=" + csrf, cookie));
+    std::string went;
+    for (const auto &[k, v] : made_tok.headers)
+        if (k == "Location") went = v;
+    DN_ASSERT_EQ (went, std::string ("/config/dhcp?pool=1#pool"));
+
     std::string shown = s.serve (req ("GET", "/config/dhcp", {}, cookie)).body;
-    // Shown in a card of its own, with the setup lines filled in.
-    DN_ASSERT (contains (shown, "New token</span>Alice's pool"));
-    DN_ASSERT (contains (shown, "--name NAME --token 1-"));
-    DN_ASSERT (contains (shown, "DHCPRQ.TSK/CO="));
-    DN_ASSERT (!contains (shown, "HW-ADDR"));
     DN_ASSERT (contains (shown, "not used yet"));
-    // Once only.
-    DN_ASSERT (!contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "New token</span>"));
+    DN_ASSERT (contains (shown, "1.152: free, Alice&#39;s pool"));
+    DN_ASSERT (contains (shown, "nothing given out yet"));
+    DN_ASSERT (contains (shown, "?pool=1#pool"));                  // the pool, to select
+    DN_ASSERT (!contains (shown, "id=\"pool\""));                  // none selected
+
+    // Selected: its token, as often as it is looked at, with the steps.
+    http::Request sel = req ("GET", "/config/dhcp", {}, cookie);
+    sel.query = "pool=1";
+    for (int i = 0; i < 2; ++i) {
+        std::string pool = s.serve (sel).body;
+        DN_ASSERT (contains (pool, "Alice&#39;s pool"));
+        DN_ASSERT (contains (pool, "<pre class=\"code token\">1-"));
+        DN_ASSERT (contains (pool, "Nothing more is needed on this node"));
+        DN_ASSERT (contains (pool, "(now 1.152)"));                 // the next free address
+        // One line per kind of system, each a script that does the rest.
+        DN_ASSERT (contains (pool, "@SYS$MANAGER:DECDHCP 1.1 1-"));
+        DN_ASSERT (contains (pool, "DECDHCP.CMD/AS=RTR::DECDHCP.CMD"));
+        DN_ASSERT (contains (pool, "@LB:[1,2]DECDHCP 1.1 RTR 1-"));
+    }
+    // And kept across a restart: read back from the file.
+    DhcpTokens again ((d.path / "dhcp-tokens").string ());
+    DN_ASSERT_EQ (again.all ().size (), 1u);
+    DN_ASSERT (again.all ()[0].token.rfind ("1-", 0) == 0);
+    DN_ASSERT (again.check (again.all ()[0].token) != nullptr);
 
     s.serve (req ("POST", "/config/dhcp", "action=revoke&id=1&csrf=" + csrf, cookie));
     DN_ASSERT (contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "none yet"));

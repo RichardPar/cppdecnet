@@ -480,7 +480,7 @@ working, they are moved into the main file once. The state directory is
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
 | `web-users` | web accounts: name, role, password hash (mode 600) |
-| `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and a hash of it (mode 600) |
+| `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and the token itself, with a hash it is checked against (mode 600: it holds the tokens) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
@@ -638,12 +638,31 @@ token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
 - **One address per system.** A token gives one address to each system
   that asks from its pool, so one person can set up several. Asking again
   from the same system gets the same address; see below.
-- **Shown once.** The token is shown once, when it is made, and only a
-  hash of it is kept.
-- **Managing them.** The page lists each token's name, pool, how many
-  addresses are left in it, and the nodes it has given addresses to. A
-  token can be revoked; the addresses it gave keep their names until you
-  remove them.
+- **Seen again.** Select a pool on the DECDHCP page to see its token,
+  and the line to run on a new cppdecnet, VMS or RSX system, filled in.
+  Each is a script that does the whole job (see below). Only admins see
+  the token. Nothing more is needed on the server: a token works as soon
+  as it is made.
+- **Managing them.** The DECDHCP page shows it all at a glance:
+  - figures: the addresses in the range, people with pools, addresses
+    given out, free in pools, spare (in no pool yet), and nodes asking now;
+  - a map of the range, one cell per address, in the colour of the pool it
+    belongs to. It shows what was given out and to which node, what is
+    free, what is in use but not from DECDHCP (this node, PNW...), what is
+    spare, and a dot for each node that is up;
+  - the pools: each person's name, token, pool, a bar of how much is used,
+    and the date it was made, with Revoke. Select one to see its token
+    and setup steps;
+  - the allocations: each address given out, its node, whose pool, the
+    system's hardware address, and whether it is up now and on which
+    circuit;
+  - the nodes asking now: those on a bootstrap address, in quarantine.
+
+  Making a token suggests the first run of spare addresses as its pool.
+  Revoking a token stops it giving out more; the addresses it gave keep
+  their names until you remove them.
+
+![The DECDHCP page](doc/images/web-config-dhcp.png)
 
 **The new node** is told the server, its name and the token, instead of
 an address:
@@ -722,29 +741,70 @@ one. Give each its own (`set xq mac=...`).
 Area 63 is not used on HECnet; `--bootstrap-area` picks another if that
 ever changes.
 
-**From VMS and RSX.** A VMS or RSX machine on the same Ethernet can ask
-too. It has no way to pick a temporary address itself, so that step is
-by hand: give it any address in area 63, and restart DECnet (or reboot)
-to come up on it. Then it must know the server's name:
+**Setting up a new system: one command.** Select the pool on the
+DECDHCP page. Under its token it gives, filled in with this node, the
+token and the next free address, the line to run on each kind of
+system. Each is a script that does the whole job, rebooting as it needs
+to. Nothing else is typed.
 
-```
-$ MCR NCP DEFINE EXECUTOR ADDRESS 63.417     ! VMS; reboot
-$ MCR NCP SET NODE 29.150 NAME CPPNOD
-```
+| System | What to run | What it does |
+|---|---|---|
+| cppdecnet (Linux) | `tools/install-decnetd.sh --dhcp TOKEN --server 29.150 CPPNOD --via HOST:PORT` | installs decnetd as a DECDHCP client (`routing dhcp`), starts it; it asks, and restarts on its address |
+| OpenVMS | `$ COPY 29846::"DECDHCP.COM" SYS$MANAGER:` then `$ @SYS$MANAGER:DECDHCP 29.150 TOKEN` | [`VMS/DECDHCP.COM`](VMS/DECDHCP.COM): to 63.x, reboot, ask, define the address, reboot |
+| RSX-11M-PLUS | `>NCP SET NODE 29.150 NAME CPPNOD`, `>NFT LB:[1,2]DECDHCP.CMD/AS=CPPNOD::DECDHCP.CMD`, then `>@LB:[1,2]DECDHCP 29.150 CPPNOD TOKEN` | [`RSX/DECDHCP.CMD`](RSX/DECDHCP.CMD): the same, with CFE and `BOO` |
 
-On VMS, [`VMS/DECDHCP.COM`](VMS/DECDHCP.COM) reads the hardware address
-from NCP, asks, and defines the address it gets as the system's own.
-Reboot to come up on it:
+The node's name is the machine's host name (cppdecnet) or its DECnet
+name now (VMS, RSX); give another after the token. VMS and RSX reach the
+server over Ethernet, and copy the script from its file share, so they
+must already be on DECnet, on any address. (`29846::` is 29.150 as a
+number, so VMS needs no name for it.) Otherwise copy the script from
+cppdecnet's VMS or RSX folder some other way.
 
-```
-$ @DECDHCP CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
-This system is 08-00-2B-12-34-56
-OK 29.152 NEWBIE
-This system is now 29.152 (NEWBIE) in the permanent
-database.  Reboot to come up on it.
-```
+What the VMS and RSX scripts do:
 
-The asking part is the same as asking `TIMESTAMP` for the time:
+1. Find the system's hardware address with NCP, and remember its present
+   address. RSX also fetches `DHCPRQ.TSK` from the server into `LB:[1,2]`.
+2. Give the system a temporary address in area 63, picked from the
+   clock, and reboot: DECDHCP answers only a system on such an address.
+   VMS uses `NCP DEFINE EXECUTOR`. RSX uses CFE on `LB:[5,54]CETAB.MAC`,
+   since NCP will not change a running RSX system's address; a copy of
+   the original is kept as `CETAB.SAV`.
+3. At the next boot they carry on, from a line they add once to the
+   site startup: `SYS$MANAGER:SYSTARTUP_VMS.COM` on VMS (before its last
+   `EXIT`, after DECnet has started), `LB:[1,2]USERPROG.CMD` on RSX. They
+   ask the server, trying for up to five minutes while the adjacency
+   comes up.
+4. Given an address, they make it the system's, with its name, and
+   reboot onto it. Refused, or with no answer, they put the old address
+   back and reboot onto that.
+
+Each logs what it did, in `SYS$MANAGER:DECDHCP.LOG` or
+`LB:[1,2]DECDHCP.LOG`, and on the console. The RSX script keeps the
+token off the console.
+
+Both have been run all the way through against CPPNOD, under SIMH:
+
+- **VAXXY** (OpenVMS VAX 6.2), on 29.157, ran `@SYS$MANAGER:DECDHCP
+  29.150 <token>`. It went to 63.128, rebooted, asked as VAXXY with its
+  hardware address 08-00-2B-46-00-62, got `OK 29.157 VAXXY` (its old
+  address, by the reclaim rule above), and rebooted onto 29.157.
+- **RAXDA** (RSX-11M-PLUS 4.6), on 29.158, ran `@LB:[1,2]DECDHCP 29.150
+  CPPNOD <token>`, with no `DHCPRQ.TSK` yet. It fetched the task, went to
+  63.801 with CFE, rebooted with `BOO`, asked, got `OK 29.158 RAXDA`, and
+  rebooted onto 29.158.
+
+The tools underneath can be used by hand too:
+
+| File | For | What |
+|---|---|---|
+| `DECDHCP.TXT` | both | how to copy and use them |
+| `DECDHCP.COM` | VMS | the whole job, as above |
+| `DECDHCP.CMD` | RSX | the whole job, as above |
+| `DHCPRQ.TSK`, `DHCPRQ.MAC` | RSX | asks once and prints the answer (`DHCPRQ node name token [hwaddr]`), finding the hardware address with NCP; also writes it to `SY:DHCPRQ.ANS` |
+| `DHCPRQ.EXE`, `DHCPRQ.MAR` | VMS | asks once and prints the answer, with the hardware address given |
+
+A request is one line, so it can also be made from DCL by hand, the
+same way as asking `TIMESTAMP` for the time:
 
 ```
 $ OPEN/READ/WRITE D CPPNOD::"0=DECDHCP"
@@ -755,232 +815,100 @@ $ SHOW SYMBOL ANSWER
   ANSWER = "OK 29.152 NEWBIE"
 ```
 
-On RSX, [`RSX/DHCPRQ.MAC`](RSX/README.md#dhcprq) asks and prints the
-answer. Like `DECDHCP.COM`, it finds the hardware address with NCP;
-give it as a last argument to use another. Set the address it gives the
-way it was set in the first place, then restart DECnet:
+To fetch files from a cppdecnet node's file share: RSX NFT needs `/AS`
+for a text file and `/CO` for a task (INS takes only a contiguous file);
+VMS `COPY` needs the remote name in quotes, since dnfal sends names back
+in Unix form (`/DECDHCP.COM`), which VMS cannot parse. A bootstrap node
+on 63.x may use FAL, so a system can fetch them from there too.
 
-```
->DHCPRQ CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
-THIS SYSTEM IS AA-00-04-00-9E-74
-OK 29.152 NEWBIE
-```
+#### Worked example: a new VMS system
 
-Both have been run against CPPNOD: `DHCPRQ` on RSX-11M-PLUS (RAXDA)
-and `DECDHCP.COM` on OpenVMS VAX 6.2 (VAXXY), both under SIMH. Each
-reads or takes the hardware address, connects to DECDHCP and handles the
-answer. From their real addresses the server refuses them, as it should.
+Alice is setting up a new OpenVMS VAX system, NEWBIE, on the same
+Ethernet as CPPNOD (29.150). The answers and log lines are as VAXXY and
+CPPNOD gave them in testing; only the name, addresses, token and
+hardware address are made up.
 
-`DECDHCP.COM` has also been run all the way through. VAXXY was moved to
-63.417 and rebooted. It asked CPPNOD as VAXXY, with its hardware address
-08-00-2B-46-00-62, and got `OK 29.157 VAXXY`: its old address back, by
-the reclaim rule above. After a second reboot it was on 29.157 again,
-adjacent on ETH-0. `DHCPRQ` was run the same way on RAXDA: from 63.418
-it got `OK 29.158 RAXDA`. RSX changes its address with CFE and a reboot,
-since NCP will not change it on a running system (see
-[RSX/README.md](RSX/README.md#dhcprq)).
-The server side is tested over Ethernet as well as Multinet.
-
-Built programs are there too, so neither system needs to assemble
-anything: `DHCPRQ.TSK` for RSX-11M-PLUS and
-[`VMS/DHCPRQ.EXE`](VMS/DHCPRQ.MAR) for OpenVMS VAX. The VMS one is
-the same command as RSX's `DHCPRQ`, in MACRO-32: it asks and prints
-the answer, and leaves the NCP part to you (`DECDHCP.COM` does it all).
-
-| File | For | What |
-|---|---|---|
-| `DECDHCP.TXT` | both | how to copy, build and use them |
-| `DECDHCP.COM` | VMS | asks, and defines the address it gets |
-| `DHCPRQ.EXE`, `DHCPRQ.MAR` | VMS | asks and prints the answer, with the hardware address given; built on VAXXY |
-| `DHCPRQ.TSK`, `DHCPRQ.MAC` | RSX | the same, and finds the hardware address with NCP; built on RAXDA |
-
-A bootstrap node on 63.x may use FAL, so a new system can fetch them
-before it has an address. To fetch them from a cppdecnet node's file
-share:
-
-- **RSX NFT** needs `/AS` for a text file, and `/CO` for a task, since
-  INS takes only a contiguous file:
-  `NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC`,
-  `NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK`, then
-  `INS DHCPRQ/TASK=...DHC`.
-- **VMS `COPY`** needs the name in quotes for now:
-  `COPY CPPNOD::"DHCPRQ.EXE" SYS$MANAGER:`, then
-  `DHCPRQ :== $SYS$MANAGER:DHCPRQ`. dnfal sends file names back in Unix
-  form (`/DECDHCP.COM`), which VMS cannot parse.
-- The system must know the server's name across reboots:
-  `MCR NCP DEFINE NODE 29.150 NAME CPPNOD` as well as `SET`.
-
-#### Worked example: a VMS system from start to finish
-
-A reference run, end to end. Alice is setting up a new OpenVMS VAX
-system, NEWBIE, on the same Ethernet as CPPNOD (29.150). The commands,
-answers and log lines are as VAXXY, RAXDA and CPPNOD gave them in
-testing. Only the name, address, token and hardware address are made up.
-
-**1. On CPPNOD: the server.** In `/etc/decnet/decnetd.conf`:
-
-```
-dhcp --pool 29.150-29.159
-http --http-port 8102 --https-port 8443 --state /var/lib/decnet --write-config
-```
-
-When decnetd starts, it says:
-
-```
-CPPNOD: INFO: DECDHCP: handing out addresses to nodes in area 63 that ask
-```
-
-**2. On CPPNOD's web pages: a token for Alice.** Log in as an admin, go
-to **Config**, then **DECDHCP**. Make a token with name `Alice`, first
-address `29.152` and last address `29.154`. The page shows it once, in a
-**New token** card ("Alice's pool"), with the setup lines filled in. Copy it then:
-
-```
-4-9F3A6C21B0D4E8F2
-```
-
-The log records it, without the secret:
+**1. On CPPNOD: a token for Alice.** Log in as an admin, go to
+**Config**, then **DECDHCP**, and make a token with name `Alice`, first
+address `29.152` and last address `29.154`. The page opens Alice's pool:
+her token, and the line for each kind of system, filled in. The log
+records it, without the secret:
 
 ```
 CPPNOD: INFO: DECDHCP: token 4 made for Alice, pool 29.152 to 29.154
 ```
 
-**3. On NEWBIE: a bootstrap address.** Pick any address from 63.1 to
-63.1023 and reboot. VMS will not change its address while running.
+**2. On NEWBIE, as SYSTEM: the two lines from the page.**
 
 ```
-$ MCR NCP DEFINE EXECUTOR ADDRESS 63.417
-$ MCR NCP DEFINE NODE 29.150 NAME CPPNOD
-$ @SYS$SYSTEM:SHUTDOWN 0 "DECDHCP" NO NO SOON YES NONE
+$ COPY 29846::"DECDHCP.COM" SYS$MANAGER:
+$ @SYS$MANAGER:DECDHCP 29.150 4-9F3A6C21B0D4E8F2
+This system is 08-00-2B-12-34-56, to be named NEWBIE.
+Its address now is 1.20.
+Added a line to SYS$SYSROOT:[SYSMGR]SYSTARTUP_VMS.COM to carry on after the reboot.
+DECDHCP: NEWBIE (08-00-2B-12-34-56) going to 63.128 to ask 29.150 for an address
+Rebooting on 63.128.  It asks 29.150 at the next boot, then
+reboots again onto the address it is given.
 ```
 
-It comes back up on 63.417:
+That is all. NEWBIE reboots on 63.128, and CPPNOD lets it in,
+quarantined:
 
 ```
-DECnet event 4.10, circuit up
-From node 63.417,  1-JAN-1977 00:00:53.64
+CPPNOD: INFO: ETH-0: 63.128 is asking for an address (DECDHCP)
+CPPNOD: INFO: ETH-0 adjacency up: 63.128 (Endnode)
 ```
 
-CPPNOD lets it in, quarantined. It is never routed or advertised, and
-it may reach only DECDHCP and FAL:
+At startup, NEWBIE asks, and the console shows:
 
 ```
-CPPNOD: INFO: ETH-0: 63.417 is asking for an address (DECDHCP)
-CPPNOD: INFO: ETH-0 adjacency up: 63.417 (Endnode)
+DECDHCP: 29.150 answered: OK 29.152 NEWBIE
+DECDHCP: now 29.152 (NEWBIE); rebooting onto it
 ```
 
-**4. On NEWBIE: fetch the helper and ask.** The guest share is open to
-a bootstrap node, so the helper can come from CPPNOD itself:
-
-```
-$ MCR NCP SET NODE 29.150 NAME CPPNOD
-$ COPY CPPNOD::"DECDHCP.COM" SYS$MANAGER:DECDHCP.COM
-$ SET DEFAULT SYS$MANAGER
-$ @DECDHCP CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
-This system is 08-00-2B-12-34-56
-OK 29.152 NEWBIE
-This system is now 29.152 (NEWBIE) in the permanent
-database.  Reboot to come up on it.
-```
-
-CPPNOD gives it the first free address in Alice's pool, names it, and
-records the system's hardware address with it:
+CPPNOD gave it the first free address in Alice's pool:
 
 ```
 CPPNOD: INFO: web configuration: node 29.152 is now NEWBIE
-CPPNOD: INFO: DECDHCP: 29.152 is now NEWBIE (token 4, for Alice), asked from 63.417, hardware 08-00-2B-12-34-56
+CPPNOD: INFO: DECDHCP: 29.152 is now NEWBIE (token 4, for Alice), asked from 63.128, hardware 08-00-2B-12-34-56
 ```
 
-**5. On NEWBIE: reboot onto the new address.**
+**3. Done.** NEWBIE reboots onto 29.152, an ordinary node:
 
 ```
-$ MCR NCP LIST EXECUTOR
-Executor node = 29.152 (NEWBIE)
-$ @SYS$SYSTEM:SHUTDOWN 0 "DECDHCP done" NO NO SOON YES NONE
-...
 DECnet event 4.10, circuit up
 From node 29.152 (NEWBIE),  1-JAN-1977 00:00:53.64
 ```
 
-On CPPNOD, the bootstrap adjacency times out and the real one comes up.
-NEWBIE is now an ordinary node:
-
 ```
-CPPNOD: INFO: ETH-0 adjacency down: 63.417
+CPPNOD: INFO: ETH-0 adjacency down: 63.128
 CPPNOD: INFO: ETH-0 adjacency up: 29.152 (Endnode)
 ```
 
-**6. What CPPNOD keeps.** The DECDHCP page lists NEWBIE under Alice's
-token, with its hardware address. `<state>/dhcp-tokens` holds the
-same, with only a hash of the token:
+The DECDHCP page now lists NEWBIE in Alice's pool, with its hardware
+address, up on ETH-0. `<state>/dhcp-tokens` holds the same, and the
+token (it is mode 600):
 
 ```
-# id	name	created	hash	pool	given
-4	Alice	2026-11-28	$6$...	29.152-29.154	29.152=NEWBIE=08-00-2B-12-34-56
+# id	name	created	hash	pool	given	token
+4	Alice	2026-11-28	$6$...	29.152-29.154	29.152=NEWBIE=08-00-2B-12-34-56	4-9F3A6C21B0D4E8F2
 ```
 
-If NEWBIE asks again, under any name and from any bootstrap address, it
-gets 29.152 again:
+Run again, from any address, NEWBIE gets 29.152 again:
 
 ```
 CPPNOD: INFO: DECDHCP: 08-00-2B-12-34-56 asked again, as NEWBIE: still 29.152 NEWBIE
 ```
 
-#### The same on RSX
-
-RSX sets its address with CFE and a reboot, both for the bootstrap
-address and for the one it is given. `NCP SET EXECUTOR ADDRESS` is
-refused on a running system ("parameter not applicable").
-
-```
->PIP DB0:[5,54]CETAB.SAV=DB0:[5,54]CETAB.MAC
->RUN DB0:[5,54]CFE
-Enter filename: DB0:[5,54]CETAB.MAC
-CFE>DEFINE EXECUTOR ADDRESS 63.418
-CFE>DEFINE EXECUTOR HOST 63.418
-CFE>DEFINE NODE 29.150 NAME CPPNOD
-CFE>EXIT
->@LB:[1,2]SHUTUP
-```
-
-Boot, then on 63.418:
-
-```
->NCP SET NODE 29.150 NAME CPPNOD
->NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK
->INS DHCPRQ/TASK=...DHC
->DHCPRQ CPPNOD NEWRSX 4-9F3A6C21B0D4E8F2
-THIS SYSTEM IS AA-00-04-00-9E-74
-OK 29.153 NEWRSX
-```
-
-`DHCPRQ` reads the hardware address from NCP itself (`NCP SHOW KNOWN
-LINES CHARACTERISTICS`). Give it as a last argument to use another.
-
-A second system, NEWRSX, on Alice's token, so it gets the next free address.
-Then run CFE again with `29.153` for the address and the host, and boot.
-
-#### The same on a cppdecnet node
-
-A new cppdecnet node does it all by itself. Give it the server, its name
-and the token, but no address:
-
-```
-routing dhcp --type endnode
-node 29.150 CPPNOD
-dhcp --server 29.150 --name PIBOX --token 4-9F3A6C21B0D4E8F2
-circuit mul-0 Multinet cppnod.example:7200:connect
-```
-
-On first start, it picks a bootstrap address, asks, stores the answer
-and restarts on it:
+An RSX system does the same with its three lines from the page; a new
+cppdecnet node with its one. On first start the cppdecnet node logs:
 
 ```
 INFO: DECDHCP: no address yet; asking 29.150 from 63.632
 INFO: DECDHCP: this node is 29.154 (PIBOX); restarting on it
 ```
 
-From then on it starts on 29.154, kept in `<state>/dhcp-address`.
+and from then on starts on 29.154, kept in `<state>/dhcp-address`.
 
 #### When it says no
 

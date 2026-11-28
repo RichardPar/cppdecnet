@@ -234,6 +234,62 @@ table.list td { white-space: nowrap; }
 table.list td:first-child { font-weight: 600; }
 table.list td .none { font-family: var(--sans); font-size: 12.5px; }
 table.list td.dir { white-space: normal; }
+/* the DECDHCP page: figures, the address map, pools */
+.stats { display: grid; gap: 12px; margin-bottom: 16px;
+         grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+.stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+        box-shadow: var(--shadow); padding: 12px 16px; }
+.stat b { display: block; font: 650 26px/1.15 var(--sans);
+          font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 12.5px; }
+section.card.wide + section.card.wide { margin-top: 16px; }
+.chip { display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+        margin-right: 7px; background: hsl(var(--h, 220) 62% 52%); }
+.amap { display: grid; gap: 6px; padding: 14px 16px 10px;
+        grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+.cell { position: relative; min-height: 50px; padding: 7px 9px; border-radius: 8px;
+        border: 1px solid var(--line); background: var(--panel); }
+.cell b { display: block; font: 600 13px var(--mono); }
+.cell span { display: block; font: 12px var(--mono); color: var(--muted);
+             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell i, i.dot { position: absolute; top: 9px; right: 9px; width: 7px; height: 7px;
+                 border-radius: 50%; background: var(--ok); }
+i.dot { position: static; display: inline-block; margin-right: 6px; }
+.cell.given, .key.given { background: hsl(var(--h, 220) 70% 50% / .18);
+                          border-color: hsl(var(--h, 220) 60% 50% / .6); }
+.cell.given span { color: var(--ink); font-weight: 600; }
+.cell.free, .key.free { background: hsl(var(--h, 220) 70% 50% / .05);
+                        border: 1px dashed hsl(var(--h, 220) 60% 50% / .75); }
+.cell.spare, .key.spare { background: transparent; border-style: dotted; }
+.cell.spare b { color: var(--muted); font-weight: 500; }
+.cell.taken, .key.taken { background: var(--off-bg); }
+.cell.self, .key.self { background: var(--accent); border-color: var(--accent); }
+.cell.self b, .cell.self span { color: var(--accent-ink); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 4px 16px 14px;
+          font-size: 12.5px; color: var(--muted); }
+.legend > span { display: inline-flex; align-items: center; }
+.legend .key.given { background: hsl(0 0% 50% / .3); border-color: hsl(0 0% 50% / .65); }
+.legend .key.free { background: transparent; border: 1px dashed hsl(0 0% 50% / .8); }
+.key { display: inline-block; width: 14px; height: 14px; border-radius: 4px;
+       border: 1px solid var(--line); margin-right: 6px; }
+.meter { display: inline-block; width: 96px; height: 7px; border-radius: 99px;
+         background: var(--off-bg); overflow: hidden; margin-right: 9px;
+         vertical-align: 1px; }
+.meter > i { display: block; height: 100%; background: hsl(var(--h, 220) 62% 52%); }
+/* a selected DECDHCP pool: its token and the steps */
+tr.sel td { background: var(--head); }
+.howto h3 { font-size: 14px; font-weight: 650; margin: 18px 0 6px; }
+.howto h3:first-child { margin-top: 0; }
+.howto p { margin: 8px 0; }
+pre.code.token { font-size: 15px; font-weight: 650; display: inline-block;
+                 padding: 8px 14px; margin: 0 0 4px; user-select: all; }
+ol.steps { margin: 0; padding-left: 22px; }
+ol.steps li { margin: 6px 0 10px; }
+ol.steps pre.code { margin: 6px 0 0; overflow-x: auto; }
+a.btn { display: inline-block; font: 600 12.5px var(--sans); border-radius: 8px;
+        padding: 5px 10px; color: var(--accent); text-decoration: none;
+        box-shadow: inset 0 0 0 1px var(--line); }
+a.btn:hover { text-decoration: none; filter: brightness(1.08); }
 /* the configuration pages */
 .pad { padding: 14px 16px; }
 .narrow { max-width: 460px; margin: 0 auto; }

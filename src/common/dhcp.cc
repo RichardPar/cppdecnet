@@ -118,6 +118,7 @@ DhcpTokens::DhcpTokens (std::string path) : path_ (std::move (path))
         t.owner = field[1];
         t.created = field[2];
         t.hash = field[3];
+        if (field.size () > 6 && field[6] != "-") t.token = field[6];
         next_ = std::max (next_, t.id + 1);
         tokens_.push_back (std::move (t));
     }
@@ -127,8 +128,8 @@ std::string DhcpTokens::save ()
 {
     std::ostringstream o;
     o << "# dhcp-tokens -- DECDHCP tokens, made on the web configuration pages.\n"
-         "# decnetd writes this file.  Only a hash of each token is kept.\n"
-         "# id\tname\tcreated\thash\tpool\tgiven\n";
+         "# decnetd writes this file.  It holds the tokens: keep it private.\n"
+         "# id\tname\tcreated\thash\tpool\tgiven\ttoken\n";
     for (const Token &t : tokens_) {
         o << t.id << '\t' << clean (t.owner) << '\t' << t.created << '\t' << t.hash
           << '\t' << t.first.str () << '-' << t.last.str () << '\t';
@@ -137,7 +138,7 @@ std::string DhcpTokens::save ()
             o << (i ? "," : "") << t.given[i].address.str () << '=' << t.given[i].node;
             if (!t.given[i].hwaddr.empty ()) o << '=' << t.given[i].hwaddr;
         }
-        o << '\n';
+        o << '\t' << (t.token.empty () ? std::string ("-") : t.token) << '\n';
     }
     return write_file_atomic (path_, o.str (), 0600);
 }
@@ -179,6 +180,7 @@ std::string DhcpTokens::create (const std::string &owner_in, Nodeid first, Nodei
     t.owner = owner;
     t.created = today ();
     t.hash = dap::hash_password (secret);
+    t.token = std::to_string (t.id) + "-" + secret;
     t.first = first;
     t.last = last;
     if (t.hash.size () < 13) { why = "could not hash the token"; return {}; }

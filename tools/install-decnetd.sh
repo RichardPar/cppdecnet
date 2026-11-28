@@ -9,6 +9,13 @@
 #                                           and show what would be done
 #     tools/install-decnetd.sh --uninstall  stop and remove the service
 #
+#     tools/install-decnetd.sh --dhcp TOKEN --server 29.150 CPPNOD \
+#                              --via HOST:PORT [--name NAME]
+#         no questions: a new endnode that gets its address from that
+#         node's DECDHCP with the token, over Multinet to HOST:PORT.  The
+#         name defaults to this machine's host name.  The DECDHCP page on
+#         the server's web configuration gives this line, filled in.
+#
 # Run it as yourself; it uses sudo for the parts that need root.  Running
 # it again replaces the configuration (the old one is kept as a .bak).
 #
@@ -34,13 +41,22 @@ statedir=/var/lib/decnet
 socket=/tmp/decnetapi.sock
 action=install
 dry=
+dhcp_token=
+dhcp_server=
+dhcp_server_name=
+dhcp_via=
+dhcp_name=
 
 while [ $# -gt 0 ]; do
     case $1 in
         --uninstall) action=uninstall ;;
         --dry-run)   dry=$2; shift ;;
         --prefix)    prefix=$2; shift ;;
-        -h|--help)   sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --dhcp)      dhcp_token=$2; shift ;;
+        --server)    dhcp_server=$2; dhcp_server_name=$3; shift 2 ;;
+        --via)       dhcp_via=$2; shift ;;
+        --name)      dhcp_name=$2; shift ;;
+        -h|--help)   sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)           echo "install-decnetd.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
     esac
     shift
@@ -187,6 +203,8 @@ fi
 
 command -v systemctl >/dev/null || die "this needs systemd, and there's no systemctl here"
 [ -n "$dry" ] && mkdir -p "$dry"
+
+if [ -z "$dhcp_token" ]; then        # the questions; --dhcp asks none
 
 section "This node"
 say "  An endnode is right for a desktop: one circuit, to a router that looks"
@@ -341,6 +359,29 @@ else
     api_mode=600
 fi
 
+else
+    # --dhcp: an endnode with no address of its own.  It takes one in the
+    # bootstrap area, asks the server's DECDHCP for its real one, and
+    # restarts on that.
+    [ -n "$dhcp_server" ] && [ -n "$dhcp_server_name" ] && [ -n "$dhcp_via" ] \
+        || die "--dhcp needs --server ADDRESS NAME and --via HOST:PORT"
+    valid_address "$dhcp_server" >/dev/null || die "--server: $dhcp_server is not an address"
+    valid_name "$dhcp_server_name" >/dev/null || die "--server: $dhcp_server_name is not a node name"
+    [[ $dhcp_via =~ ^[A-Za-z0-9._-]+:[0-9]+$ ]] || die "--via is HOST:PORT, like 192.168.10.151:7200"
+    if [ -z "$dhcp_name" ]; then
+        dhcp_name=$(hostname -s | tr -cd 'A-Za-z0-9' | cut -c1-6)
+        [[ $dhcp_name =~ [A-Za-z] ]] || die "this host name won't do as a node name: give one, --name NAME"
+    fi
+    valid_name "$dhcp_name" >/dev/null || die "--name: $dhcp_name is not a node name (1 to 6 letters and digits)"
+    name=${dhcp_name^^}
+    ntype=endnode
+    address=dhcp
+    circuits=("circuit mul-0 Multinet $dhcp_via:connect --t3 15")
+    peer_nodes=("node $dhcp_server ${dhcp_server_name^^}")
+    need_raw=no need_low_port=no on_demand= hecnet=no learn=yes http=
+    runas=$me add_me=no api_mode=600
+fi
+
 # -------------------------------------------------------------- the files
 
 timestamp=$(date '+%Y-%m-%d %H:%M')
@@ -348,7 +389,13 @@ config=$(
     printf '# decnetd.conf -- written by install-decnetd.sh, %s.\n' "$timestamp"
     printf '# Edit freely, then: sudo systemctl restart decnetd\n\n'
     printf 'routing %s --type %s\n\n' "$address" "$ntype"
-    printf 'node %s %s\n' "$address" "$name"
+    if [ -n "$dhcp_token" ]; then
+        printf '# Its address comes from %s (DECDHCP), kept in %s/dhcp-address.\n' \
+            "${dhcp_server_name^^}" "$statedir"
+        printf 'dhcp --server %s --name %s --token %s\n' "$dhcp_server" "$name" "$dhcp_token"
+    else
+        printf 'node %s %s\n' "$address" "$name"
+    fi
     for l in "${peer_nodes[@]}"; do printf '%s\n' "$l"; done
     if [ "$hecnet" = yes ]; then
         printf 'node @hecnet --cache %s/hecnet.dat\n' "$statedir"
@@ -403,7 +450,9 @@ section "What will be installed"
 say "$config" | sed 's/^/    /'
 say ""
 say "  as $conf, run by systemd ($unit) as $runas."
-yes_no "Go ahead?" y || { say "Nothing done."; exit 0; }
+if [ -z "$dhcp_token" ]; then
+    yes_no "Go ahead?" y || { say "Nothing done."; exit 0; }
+fi
 
 # ------------------------------------------------------------- installing
 
