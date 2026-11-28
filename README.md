@@ -806,6 +806,195 @@ share:
 - The system must know the server's name across reboots:
   `MCR NCP DEFINE NODE 29.150 NAME CPPNOD` as well as `SET`.
 
+#### Worked example: a VMS system from start to finish
+
+A reference run, end to end. Alice is setting up a new OpenVMS VAX
+system, NEWBIE, on the same Ethernet as CPPNOD (29.150). The commands,
+answers and log lines are as VAXXY, RAXDA and CPPNOD gave them in
+testing. Only the name, address, token and hardware address are made up.
+
+**1. On CPPNOD: the server.** In `/etc/decnet/decnetd.conf`:
+
+```
+dhcp --pool 29.150-29.159
+http --http-port 8102 --https-port 8443 --state /var/lib/decnet --write-config
+```
+
+When decnetd starts, it says:
+
+```
+CPPNOD: INFO: DECDHCP: handing out addresses to nodes in area 63 that ask
+```
+
+**2. On CPPNOD's web pages: a token for Alice.** Log in as an admin, go
+to **Config**, then **DECDHCP**. Make a token with owner `Alice`, first
+address `29.152` and last address `29.154`. The page shows it once, in a
+**New token** card, with the setup lines filled in. Copy it then:
+
+```
+4-9F3A6C21B0D4E8F2
+```
+
+The log records it, without the secret:
+
+```
+CPPNOD: INFO: DECDHCP: token 4 made for Alice, pool 29.152 to 29.154
+```
+
+**3. On NEWBIE: a bootstrap address.** Pick any address from 63.1 to
+63.1023 and reboot. VMS will not change its address while running.
+
+```
+$ MCR NCP DEFINE EXECUTOR ADDRESS 63.417
+$ MCR NCP DEFINE NODE 29.150 NAME CPPNOD
+$ @SYS$SYSTEM:SHUTDOWN 0 "DECDHCP" NO NO SOON YES NONE
+```
+
+It comes back up on 63.417:
+
+```
+DECnet event 4.10, circuit up
+From node 63.417,  1-JAN-1977 00:00:53.64
+```
+
+CPPNOD lets it in, quarantined. It is never routed or advertised, and
+it may reach only DECDHCP and FAL:
+
+```
+CPPNOD: INFO: ETH-0: 63.417 is asking for an address (DECDHCP)
+CPPNOD: INFO: ETH-0 adjacency up: 63.417 (Endnode)
+```
+
+**4. On NEWBIE: fetch the helper and ask.** The guest share is open to
+a bootstrap node, so the helper can come from CPPNOD itself:
+
+```
+$ MCR NCP SET NODE 29.150 NAME CPPNOD
+$ COPY CPPNOD::"DECDHCP.COM" SYS$MANAGER:DECDHCP.COM
+$ SET DEFAULT SYS$MANAGER
+$ @DECDHCP CPPNOD NEWBIE 4-9F3A6C21B0D4E8F2
+This system is 08-00-2B-12-34-56
+OK 29.152 NEWBIE
+This system is now 29.152 (NEWBIE) in the permanent
+database.  Reboot to come up on it.
+```
+
+CPPNOD gives it the first free address in Alice's pool, names it, and
+records the system's hardware address with it:
+
+```
+CPPNOD: INFO: web configuration: node 29.152 is now NEWBIE
+CPPNOD: INFO: DECDHCP: 29.152 is now NEWBIE (token 4, for Alice), asked from 63.417, hardware 08-00-2B-12-34-56
+```
+
+**5. On NEWBIE: reboot onto the new address.**
+
+```
+$ MCR NCP LIST EXECUTOR
+Executor node = 29.152 (NEWBIE)
+$ @SYS$SYSTEM:SHUTDOWN 0 "DECDHCP done" NO NO SOON YES NONE
+...
+DECnet event 4.10, circuit up
+From node 29.152 (NEWBIE),  1-JAN-1977 00:00:53.64
+```
+
+On CPPNOD, the bootstrap adjacency times out and the real one comes up.
+NEWBIE is now an ordinary node:
+
+```
+CPPNOD: INFO: ETH-0 adjacency down: 63.417
+CPPNOD: INFO: ETH-0 adjacency up: 29.152 (Endnode)
+```
+
+**6. What CPPNOD keeps.** The DECDHCP page lists NEWBIE under Alice's
+token, with its hardware address. `<state>/dhcp-tokens` holds the
+same, with only a hash of the token:
+
+```
+# id	owner	created	hash	pool	given
+4	Alice	2026-11-28	$6$...	29.152-29.154	29.152=NEWBIE=08-00-2B-12-34-56
+```
+
+If NEWBIE asks again, under any name and from any bootstrap address, it
+gets 29.152 again:
+
+```
+CPPNOD: INFO: DECDHCP: 08-00-2B-12-34-56 asked again, as NEWBIE: still 29.152 NEWBIE
+```
+
+#### The same on RSX
+
+RSX sets its address with CFE and a reboot, both for the bootstrap
+address and for the one it is given. `NCP SET EXECUTOR ADDRESS` is
+refused on a running system ("parameter not applicable").
+
+```
+>PIP DB0:[5,54]CETAB.SAV=DB0:[5,54]CETAB.MAC
+>RUN DB0:[5,54]CFE
+Enter filename: DB0:[5,54]CETAB.MAC
+CFE>DEFINE EXECUTOR ADDRESS 63.418
+CFE>DEFINE EXECUTOR HOST 63.418
+CFE>DEFINE NODE 29.150 NAME CPPNOD
+CFE>EXIT
+>@LB:[1,2]SHUTUP
+```
+
+Boot, then on 63.418:
+
+```
+>NCP SET NODE 29.150 NAME CPPNOD
+>NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK
+>INS DHCPRQ/TASK=...DHC
+>NCP SHOW KNOWN LINES CHARACTERISTICS
+   ...
+   Hardware address = AA-00-04-00-9E-74
+>DHCPRQ CPPNOD NEWRSX 4-9F3A6C21B0D4E8F2 AA-00-04-00-9E-74
+OK 29.153 NEWRSX
+```
+
+A second system, NEWRSX, on Alice's token, so it gets the next free address.
+Then run CFE again with `29.153` for the address and the host, and boot.
+
+#### The same on a cppdecnet node
+
+A new cppdecnet node does it all by itself. Give it the server, its name
+and the token, but no address:
+
+```
+routing dhcp --type endnode
+node 29.150 CPPNOD
+dhcp --server 29.150 --name PIBOX --token 4-9F3A6C21B0D4E8F2
+circuit mul-0 Multinet cppnod.example:7200:connect
+```
+
+On first start, it picks a bootstrap address, asks, stores the answer
+and restarts on it:
+
+```
+INFO: DECDHCP: no address yet; asking 29.150 from 63.632
+INFO: DECDHCP: this node is 29.154 (PIBOX); restarting on it
+```
+
+From then on it starts on 29.154, kept in `<state>/dhcp-address`.
+
+#### When it says no
+
+A refusal is one line, `ERR` and why, except from a system that is not
+on a bootstrap address: it gets no link at all. These are the ones you
+will meet:
+
+| Answer | Why | What to do |
+|---|---|---|
+| no answer: the link is refused. `%SYSTEM-F-NOSUCHOBJ` from `DHCPRQ` on VMS (`DECDHCP.COM` says "Cannot reach CPPNOD"), or `STEP 000002 FAILED, STATUS 177666` on RSX | the system asked from its real address, and DECDHCP takes links only from area 63 | move to a 63.x address and reboot first |
+| `ERR that token is not valid` | a mistyped or revoked token, or the `4-` prefix left off | copy the whole token, `<id>-<secret>`. The case does not matter |
+| `ERR send REQUEST <name> <token> <hardware address>` | a part is missing | give all three |
+| `ERR XYZ is not a hardware address` | the last part is not six hex bytes | copy it from `NCP SHOW KNOWN LINES CHARACTERISTICS` |
+| `ERR this system (08-00-2B-...) already has 29.155, from token 5` | the system already has an address from another token | use that token, or revoke the other one |
+| `ERR NEWBIE is another system's (08-00-2B-...)` | this token gave the name to a different machine | pick another name |
+| `ERR the name NEWBIE is 29.140's` | the name belongs to a node outside the token's pool | pick another name |
+| `ERR VAXXY (29.157) is still up; try again when it has gone` | a system reclaiming its old address while the old adjacency is still up | wait a minute or two for it to time out, then ask again |
+| `ERR no address is free in this token's pool` | the pool is used up | ask for a token with a bigger pool |
+
 ## API
 
 ```
