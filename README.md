@@ -17,6 +17,7 @@ gateway between a local Ethernet segment and the rest of the network.
 - [Configuration](#configuration)
 - [Joining HECnet](#joining-hecnet)
 - [Monitoring](#monitoring)
+- [Objects](#objects)
 - [API](#api)
 - [File access](#file-access)
 - [SET HOST (CHOST)](#set-host-chost)
@@ -464,6 +465,91 @@ self-signed certificate the first time.
   change is logged.
 
 ![File-share users](doc/images/web-config-shares.png)
+
+## Objects
+
+Other nodes reach a node's services as objects: a number, a name or both.
+cppdecnet has these built in, and runs your own programs as more.
+
+| Object | What it does | How to use it |
+|---|---|---|
+| 0, `TIMESTAMP` | tells the time | `NODE::"0=TIMESTAMP"`; see below |
+| 17, `FAL` | file access, with `dnfal` (configured) | `DIRECTORY NODE::`, `COPY`, `TYPE`; see [File access](#file-access) |
+| 19, `NML` | network management, read only | `NCP> TELL NODE SHOW KNOWN CIRCUITS`; see [NCP](#ncp) |
+| 23 | RSX remote terminal (configured with `chost`) | `>RMT NODE` on RSX; see [SET HOST](#set-host-chost) |
+| 25, `MIRROR` | loopback: sends back what it gets | `NCP> LOOP NODE NODE` |
+| 26, `EVENTLOGGER` | takes event records other nodes send | a remote logging sink pointed at this node |
+| 42 | CTERM (configured with `chost`) | `$ SET HOST NODE` on VMS; see [SET HOST](#set-host-chost) |
+| any name | your own program, from an `object` line | `TYPE NODE::"TASK=NAME"`; see below |
+
+A configured object with the same number or name replaces a built-in one.
+
+### Asking for the time
+
+`TIMESTAMP` has a name but no number, so it is asked for as
+`NODE::"0=TIMESTAMP"`. Each request is two characters, and each one gets
+one answer:
+
+| Request | Answer |
+|---|---|
+| `LA` | local time as VMS text, such as `28-NOV-2026:12:04:31.27` |
+| `UA` | UTC as text |
+| `LB` | local time as a VMS binary time: 8 bytes, little endian, in 100 ns units since 17-NOV-1858 |
+| `UB` | UTC as a binary time |
+
+The first letter picks the clock: `U` for UTC, anything else for local
+time. The second picks the form: `B` for binary, anything else for text.
+A request shorter than two characters gets local time as text.
+
+From VMS DCL:
+
+```
+$ OPEN/READ/WRITE T CPPNOD::"0=TIMESTAMP"
+$ WRITE T "LA"
+$ READ T NOW
+$ CLOSE T
+$ SHOW SYMBOL NOW
+  NOW = "28-NOV-2026:12:04:31.27"
+```
+
+From RSX, `TSTIME` in [RSX/](RSX/README.md) asks for `UB` and prints the
+time the way `TIM` does. `TSTIME CPPNOD/SET` sets the RSX clock from it:
+
+```
+>TSTIME CPPNOD
+12:04:31 28-NOV-2026
+```
+
+From Linux, through the [API](#api):
+
+```python
+conn, reply = api.connect (dest = "CPPNOD", remuser = "TIMESTAMP")
+conn.data (b"UA")
+print (bytes (conn.recv ()))        # b"28-NOV-2026:12:04:31.27"
+conn.disconnect ()
+```
+
+### Your own programs
+
+An `object` line runs a program for each connection, speaking PyDECnet's
+object protocol on its standard input and output, so PyDECnet
+applications run unchanged:
+
+```
+object --name HELLO --file /usr/local/bin/hello --argument world
+object --number 17 --name FAL --file /usr/local/bin/dnfal --argument /srv/decnet
+```
+
+A program that only writes and then closes can be read with `TYPE`:
+
+```
+$ TYPE CPPNOD::"TASK=HELLO"
+```
+
+A program can also hold a conversation, reading what the caller sends
+and answering, as `TIMESTAMP` does; see the object protocol in PyDECnet's
+documentation. A program that writes sixel graphics can even play video
+on a VT340 or a sixel terminal emulator, through `TYPE`.
 
 ## API
 
