@@ -2,6 +2,7 @@
 
 #include "decnet/common/logging.h"
 #include "decnet/config.h"
+#include "decnet/liveconfig.h"
 #include "decnet/node.h"
 #include "decnet/nodefetch.h"
 #include "decnet/version.h"
@@ -194,7 +195,10 @@ int main (int argc, char **argv)
         int sig = 0;
         while (sigwait (&stopset, &sig) == EINTR)
             ;
-        DN_INFO ("caught signal {}, shutting down", sig);
+        if (decnet::restart_requested ())
+            DN_INFO ("restart requested from the web, shutting down");
+        else
+            DN_INFO ("caught signal {}, shutting down", sig);
         node.stop ();
 #endif
     } catch (const std::exception &e) {
@@ -203,6 +207,12 @@ int main (int argc, char **argv)
         return 1;
     }
 
+    if (decnet::restart_requested ()) {
+        // Asked for from the web configuration: an exit the service
+        // manager restarts on, which applies the saved changes.
+        DN_INFO ("shut down to restart");
+        return decnet::restart_exit_code;
+    }
     DN_INFO ("shut down");
     return 0;
 }

@@ -470,6 +470,12 @@ void ListenMultinet::connect ()
     DN_TRACE ("Multinet {} listening on {}", name_, source_.str ());
 }
 
+void ListenMultinet::disconnect ()
+{
+    TcpMultinet::disconnect ();
+    listener_.close ();
+}
+
 bool ListenMultinet::check_connection ()
 {
     if (!listener_) return false;

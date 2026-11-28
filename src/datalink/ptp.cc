@@ -43,6 +43,16 @@ Port *PtpDatalink::create_port (Element *owner)
     return port_;
 }
 
+void PtpDatalink::retire_link ()
+{
+    if (link_retired_) return;
+    link_retired_ = true;
+    stop_thread (true);
+    disconnect ();
+    if (node ()) node ()->timers ().stop (this);
+    is_up_ = false;
+}
+
 void PtpDatalink::reconnect (bool now)
 {
     if (node ()) node ()->add_work (std::make_unique<Reconnect> (this, now));

@@ -1,0 +1,63 @@
+// decnet/http/tls.h -- HTTPS for the monitoring and configuration pages.
+//
+// A connection is a Stream, plain or TLS, so the request handling does not
+// care which.  TLS needs OpenSSL at build time (DN_HAVE_OPENSSL); without
+// it Tls::init says so and no HTTPS is offered.
+//
+// With no certificate configured, a self-signed one is made on first start
+// and kept in the state directory (https-cert.pem, https-key.pem), so the
+// browser's warning about it is the same one each time and can be
+// accepted once.
+
+#ifndef DECNET_HTTP_TLS_H
+#define DECNET_HTTP_TLS_H
+
+#include <memory>
+#include <string>
+
+namespace decnet::http {
+
+class Stream {
+public:
+    virtual ~Stream () = default;
+    // As recv and send: bytes moved, zero at the end, negative on error.
+    virtual long read (char *buf, std::size_t len) = 0;
+    virtual long write (const char *buf, std::size_t len) = 0;
+};
+
+std::unique_ptr<Stream> plain_stream (int fd);
+
+class Tls {
+public:
+    Tls ();
+    ~Tls ();
+    Tls (const Tls &) = delete;
+    Tls &operator= (const Tls &) = delete;
+
+    // Load cert and key, or with both empty, the self-signed pair in
+    // state_dir, made now (for common_name) if it is not there.  Returns
+    // why not, or empty.
+    std::string init (const std::string &cert, const std::string &key,
+                      const std::string &state_dir,
+                      const std::string &common_name);
+
+    bool ready () const noexcept { return ctx_ != nullptr; }
+
+    // The certificate in use, for the log.
+    const std::string &cert_path () const noexcept { return cert_; }
+
+    // Do the TLS handshake on an accepted socket.  Null if it fails (a
+    // browser that gave up, or something that is not TLS at all).
+    std::unique_ptr<Stream> accept (int fd);
+
+private:
+    void       *ctx_ = nullptr;         // SSL_CTX
+    std::string cert_;
+};
+
+// Is HTTPS available in this build?
+bool tls_available () noexcept;
+
+}   // namespace decnet::http
+
+#endif  // DECNET_HTTP_TLS_H

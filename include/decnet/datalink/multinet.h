@@ -137,6 +137,9 @@ public:
 protected:
     void connect () override;
     bool check_connection () override;
+    // The listening socket goes too: connect () makes a new one, and a
+    // circuit being removed must give its port back.
+    void disconnect () override;
 
 private:
     // The listening socket, distinct from the data socket the base class

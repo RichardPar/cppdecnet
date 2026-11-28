@@ -175,7 +175,9 @@ public:
     // Node database.  Port of Node.nodeinfo and friends.
     Nodeinfo *find_node (Nodeid id, bool add = true);
     Nodeinfo *find_node (const std::string &name);
-    void add_node (Nodeinfo info);
+    // Add or replace the entry for info.id.  from_source marks one from a
+    // fetched list, which never replaces a name the operator wrote.
+    void add_node (Nodeinfo info, bool from_source = false);
 
     // Set a node's name, creating the entry if it is new and keeping
     // everything else about an existing one -- its counters and its round
@@ -185,6 +187,14 @@ public:
     // does not get to rename what the operator named.  Returns true if
     // anything changed.  Node thread only.
     bool set_node_name (Nodeid id, const std::string &name);
+
+    // The operator's word, from the web configuration: give id this name,
+    // taking it from any node that had it, or take id's name away.  Unlike
+    // set_node_name these override the configuration, and a name set here
+    // is never replaced by a fetched list.  An empty string means done;
+    // otherwise it says why not.
+    std::string set_operator_name (Nodeid id, const std::string &name);
+    std::string clear_operator_name (Nodeid id);
 
     // A name learned from the network (node @neighbours).  Only fills a
     // gap: a node that has a name keeps it, and a name another address

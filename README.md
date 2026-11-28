@@ -394,8 +394,76 @@ adjacencies, the datalink traffic counters, and DDCMP's NAK and reply
 timeout counters. `NOTDONE.md` lists the architected counters that are
 still not kept and why.
 
-The server listens on all interfaces with no authentication. HTTPS is not
-supported; `--https-port` is ignored.
+The monitoring pages need no login. Over plain HTTP they are read only.
+
+### Web configuration
+
+With an HTTPS port, the pages gain a **Config** tab that changes the
+running node and keeps the changes:
+
+```
+http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
+     [--cert FILE --key FILE] [--setup-from 192.168.10.0/24]
+```
+
+![The configuration overview](doc/images/web-config.png)
+
+**What it can change:**
+
+| Page | Changes | Takes effect |
+|---|---|---|
+| Nodes | set or remove a node's name | at once |
+| Circuits | add or remove a circuit | at once for Multinet connect, listen and UDP; on restart for Ethernet, DDCMP and Multinet `:server` lines |
+| Shares | add or remove users of a file share that has a users file | at the next connection |
+| Accounts | web accounts and their roles (admin only) | at once |
+| Password | your own password | at once |
+
+Anything that waits for a restart is listed on the overview, with a
+**Restart decnetd** button. decnetd then exits with status 75, so a
+service manager that restarts it on failure (as the installer's unit
+does) starts it again with the changes applied. Every circuit drops for a
+few seconds while it does.
+
+![Adding and removing circuits](doc/images/web-config-circuits.png)
+
+**Where changes are kept.** The main configuration file is never
+written. Changes go in the state directory, `/var/lib/decnet` unless
+`--state` says otherwise:
+
+| File | Holds |
+|---|---|
+| `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
+| `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
+| `web-users` | web accounts: name, role, password hash (mode 600) |
+| `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
+
+A name set on the web keeps the node's other settings (verification
+strings, for instance), wins over the main file and the HECnet list,
+and moves from any node that had it. Removing a name lets a fetched or
+learned one apply again.
+
+**Signing in.** The configuration pages are served only over HTTPS; a
+plain HTTP request for them is redirected. Browsers will warn about the
+self-signed certificate the first time.
+
+- **The first admin.** While there is no account, `/config` offers a
+  form to make the first admin account. It is offered only to a browser
+  on the node's home network: the loopback, the networks of the node's
+  own interfaces, or the `--setup-from` networks if given.
+- **Roles.** An admin may change everything, including accounts. A
+  viewer may look at the configuration pages but change only their own
+  password. The last admin account cannot be removed or demoted.
+- **Sessions.** A session ends on **Sign out**, after two hours unused,
+  or after twelve hours. Its cookie is `HttpOnly`, `Secure` and
+  `SameSite=Strict`.
+- **Forms.** Every form carries a per-session token, and a post from
+  another site is refused, so a page elsewhere cannot make a signed-in
+  browser change the node.
+- **Failed logins.** After five failures within ten minutes, that
+  address may not try again for five minutes. Every login, failure and
+  change is logged.
+
+![File-share users](doc/images/web-config-shares.png)
 
 ## API
 

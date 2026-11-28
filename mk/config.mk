@@ -77,12 +77,17 @@ $(shell printf '#include <%s>\nint main(void){return 0;}\n' $(2) > /tmp/dnprobe$
 endef
 
 HAVE_PCAP  ?= $(call probe-header,HAVE_PCAP,pcap.h,-lpcap)
+HAVE_OPENSSL ?= $(call probe-header,HAVE_OPENSSL,openssl/ssl.h,-lssl -lcrypto)
 HAVE_EPOLL ?= $(call probe-header,HAVE_EPOLL,sys/epoll.h,)
 HAVE_KQUEUE?= $(call probe-header,HAVE_KQUEUE,sys/event.h,)
 
 ifeq ($(HAVE_PCAP),yes)
   FEATURE_FLAGS += -DDN_HAVE_PCAP=1
   FEATURE_LIBS  += -lpcap
+endif
+ifeq ($(HAVE_OPENSSL),yes)
+  FEATURE_FLAGS += -DDN_HAVE_OPENSSL=1
+  FEATURE_LIBS  += -lssl -lcrypto
 endif
 ifeq ($(HAVE_EPOLL),yes)
   FEATURE_FLAGS += -DDN_HAVE_EPOLL=1

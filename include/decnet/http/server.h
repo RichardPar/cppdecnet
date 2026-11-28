@@ -15,6 +15,8 @@
 #include "decnet/common/types.h"
 
 #include <atomic>
+#include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,32 +24,58 @@
 namespace decnet {
 
 class Node;
+class LiveConfig;
 
 namespace http {
 
-// One parsed request line.  Enough of HTTP/1.1 to serve a browser: a
-// method, a path, and the query string that follows a "?".
+// One parsed request.  Enough of HTTP/1.1 to serve a browser: a method, a
+// path, the query string that follows a "?", the headers, and a form body.
 struct Request {
     std::string method;
     std::string path;
     std::string query;
+    std::map<std::string, std::string> headers;    // names in lower case
+    std::string body;
+    std::string peer;           // the client, "address:port"
+    bool        secure = false; // came over HTTPS
 
     // The value of one query parameter, empty if it is not there.
     std::string param (const std::string &name) const;
+    // A field of a form posted as application/x-www-form-urlencoded.
+    std::string form (const std::string &name) const;
+    std::string header (const std::string &name) const;
+    std::string cookie (const std::string &name) const;
 };
+
+// Undo a URL's %xx escapes and, in form data, '+' for space.
+std::string url_decode (const std::string &s, bool plus_is_space = true);
 
 // A response, ready to write.
 struct Response {
     int         status = 200;
     std::string content_type = "text/html; charset=utf-8";
     std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;   // extra
+
+    // 303 See Other to location.
+    static Response redirect (const std::string &location);
 
     Bytes encode () const;
 };
 
+class Tls;
+class WebAccounts;
+class Sessions;
+class LoginThrottle;
+struct Session;
+
 class Server : public Element {
 public:
-    Server (Node *node, unsigned port);
+    // port is the plain HTTP port (0 for any free one, as the tests use);
+    // with want_http false there is none.  https_port, if not zero, serves
+    // the same pages over TLS, and the configuration pages only there.
+    Server (Node *node, unsigned port, unsigned https_port = 0,
+            bool want_http = true);
     ~Server () override;
 
     void start ();
@@ -57,27 +85,49 @@ public:
     // CallbackWork, which dispatches itself.  Required by Element.
     void dispatch (Work &) override {}
 
-    // The port actually bound, which is what a test needs when it asks for
-    // port 0 and lets the system choose.
+    // The ports actually bound, which is what a test needs when it asks
+    // for port 0 and lets the system choose.
     unsigned port () const noexcept { return port_; }
+    unsigned https_port () const noexcept { return https_port_; }
 
-    // Turn a request into a response without a socket.  For tests.
+    // Turn a request into a response without a socket.  Node thread; for
+    // tests, and what the connection threads call there.
     Response serve (const Request &req);
 
 private:
-    void run ();                        // the accept loop
-    void handle (Socket conn);
+    void run (Socket &listener, bool secure);   // an accept loop
+    void handle (Socket conn, bool secure);
 
     // Page builders.  Each returns the body of a page.
     std::string index_page () const;
     std::string entity_page (std::uint8_t kind, unsigned info, bool all) const;
     std::string files_page () const;
 
+    // The web configuration (webconfig.cc).  Every path under /config, and
+    // /login and /logout.
+    Response config (const Request &req);
+    Response config_page (const Request &req, Session *s,
+                          const std::string &note = {},
+                          const std::string &error = {});
+    Response config_post (const Request &req, Session *s);
+    Response login_page (const Request &req, const std::string &error = {});
+    Response setup_page (const Request &req, const std::string &error = {});
+    bool can_set_up (const Request &req) const;
+
     Node             *node_;
     unsigned          port_;
-    Socket            listener_;
-    std::thread       thread_;
+    unsigned          https_port_;
+    bool              want_http_;
+    Socket            listener_, tls_listener_;
+    std::thread       thread_, tls_thread_;
     std::atomic<bool> stopping_ { false };
+
+    // Web configuration: only with HTTPS.
+    std::unique_ptr<Tls>           tls_;
+    std::unique_ptr<LiveConfig>    live_;
+    std::unique_ptr<WebAccounts>   accounts_;
+    std::unique_ptr<Sessions>      sessions_;
+    std::unique_ptr<LoginThrottle> throttle_;
 };
 
 }   // namespace decnet::http
