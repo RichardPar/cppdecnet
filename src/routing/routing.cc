@@ -119,6 +119,21 @@ const char *BaseRouter::claim_conflict (Nodeid id, const Circuit *asking,
     return nullptr;
 }
 
+bool BaseRouter::bootstrap_peer (Nodeid id, std::uint8_t ntype,
+                                 bool server_circuit) const
+{
+    if (!node () || !server_circuit || ntype != ENDNODE) return false;
+    const Config &cfg = node ()->config ();
+    return cfg.dhcp_server () && id.area () == cfg.dhcp_bootstrap_area ()
+        && id.area () != homearea ();
+}
+
+AdjacencyPtr BaseRouter::quarantined (Nodeid id) const
+{
+    AdjacencyPtr a = find_adjacency (id);
+    return (a && a->quarantined ()) ? a : nullptr;
+}
+
 bool BaseRouter::add_dynamic_circuit (const CircuitConfig &c,
                                       datalink::Datalink *dl)
 {

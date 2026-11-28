@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #ifdef _WIN32
 #include <chrono>
 #include <condition_variable>
@@ -208,8 +212,15 @@ int main (int argc, char **argv)
     }
 
     if (decnet::restart_requested ()) {
-        // Asked for from the web configuration: an exit the service
-        // manager restarts on, which applies the saved changes.
+        // Asked for from the web configuration, or by DECDHCP once this
+        // node has its address.  The node is gone and its sockets closed:
+        // start again in place, same process, same arguments.  Failing
+        // that, an exit a service manager restarts on.
+#ifdef __linux__
+        DN_INFO ("restarting");
+        ::execv ("/proc/self/exe", argv);
+        DN_ERROR ("cannot restart in place: {}", std::strerror (errno));
+#endif
         DN_INFO ("shut down to restart");
         return decnet::restart_exit_code;
     }

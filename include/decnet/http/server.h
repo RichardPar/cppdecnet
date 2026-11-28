@@ -25,6 +25,8 @@ namespace decnet {
 
 class Node;
 class LiveConfig;
+class DhcpTokens;
+class DhcpServer;
 
 namespace http {
 
@@ -128,6 +130,8 @@ private:
     std::unique_ptr<WebAccounts>   accounts_;
     std::unique_ptr<Sessions>      sessions_;
     std::unique_ptr<LoginThrottle> throttle_;
+    std::unique_ptr<DhcpTokens>    dhcp_tokens_;
+    std::unique_ptr<DhcpServer>    dhcp_;
 };
 
 }   // namespace decnet::http

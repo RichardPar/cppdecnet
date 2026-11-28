@@ -285,9 +285,17 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
                     && parent_->ntype () == L2ROUTER;
         bool router = parent_->ntype () == L1ROUTER
                    || parent_->ntype () == L2ROUTER;
-        if ((router && tid > parent_->maxnodes ())
-            || (both_l2 && !(area >= 1 && area <= parent_->maxarea ()))
-            || (!both_l2 && area != parent_->homearea ())) {
+        // A DECDHCP bootstrap node, on a temporary address in another
+        // area: let it in, quarantined, to ask for an address.  And while
+        // this node is itself bootstrapping, the server it asks is in
+        // another area.
+        const bool bootstrap = parent_->bootstrap_peer (init->srcnode, init->ntype,
+                                                        wait_for_init_);
+        const bool asking = node () && node ()->config ().dhcp_bootstrapping ();
+        if (!bootstrap && !asking
+            && ((router && tid > parent_->maxnodes ())
+                || (both_l2 && !(area >= 1 && area <= parent_->maxarea ()))
+                || (!both_l2 && area != parent_->homearea ()))) {
             return restart ("node id out of range", { 4, 12 },
                             events::reason::address_out_of_range);
         }
@@ -333,6 +341,10 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
 
         info_.rphase  = 4;
         info_.id      = init->srcnode;
+        info_.quarantine = bootstrap;
+        if (bootstrap)
+            DN_INFO ("{}: {} is asking for an address (DECDHCP)", name_,
+                     init->srcnode.str ());
         info_.timer   = init->timer;
         info_.ntype   = init->ntype;
         // Obey the smaller of the two block sizes: some implementations

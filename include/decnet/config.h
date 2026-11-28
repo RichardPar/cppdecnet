@@ -237,6 +237,35 @@ public:
     // The file this configuration was read from, if it was (from_file).
     const std::string &main_path () const noexcept { return main_path_; }
 
+    // ------------------------------------------------------------ DECDHCP
+    //
+    // Server: dhcp --pool FIRST-LAST [--pool ...] [--bootstrap-area 63]
+    // Hands out addresses from the pools to nodes that ask the DECDHCP
+    // object with a token made on the web configuration pages.  A node
+    // asking has no address yet, so it comes in on a temporary one in the
+    // bootstrap area, which may reach only DECDHCP.
+    //
+    // Client: routing dhcp --type endnode
+    //         dhcp --server ADDR --name NAME --token TOKEN
+    // Without a stored address, start on a bootstrap address, ask the
+    // server, store what it gives (<state>/dhcp-address) and restart.
+    struct DhcpPool { Nodeid first, last; };
+    const std::vector<DhcpPool> &dhcp_pools () const noexcept { return dhcp_pools_; }
+    bool dhcp_server () const noexcept { return !dhcp_pools_.empty (); }
+    unsigned dhcp_bootstrap_area () const noexcept { return dhcp_area_; }
+
+    bool dhcp_client () const noexcept { return dhcp_client_; }
+    // Starting on a bootstrap address, to ask for a real one.
+    bool dhcp_bootstrapping () const noexcept { return dhcp_bootstrapping_; }
+    Nodeid dhcp_server_address () const noexcept { return dhcp_server_addr_; }
+    const std::string &dhcp_name () const noexcept { return dhcp_name_; }
+    const std::string &dhcp_token () const noexcept { return dhcp_token_; }
+    std::string dhcp_address_path () const { return state_dir_ + "/dhcp-address"; }
+
+    // For a DECDHCP client: take the stored address, or a bootstrap one.
+    // from_file does this; tests may call it after from_string.
+    void finish_dhcp_client ();
+
     // Apply an overlay file over what is already loaded: the web
     // configuration's changes.  A node line replaces any entry for the
     // same address or name, a circuit line any circuit of the same name,
@@ -303,6 +332,12 @@ private:
     bool                         in_overlay_ = false;
     bool                         write_config_ = false;
     std::string                  main_path_;
+    std::vector<DhcpPool>        dhcp_pools_;
+    unsigned                     dhcp_area_ = 63;
+    bool                         dhcp_client_ = false;
+    bool                         dhcp_bootstrapping_ = false;
+    Nodeid                       dhcp_server_addr_;
+    std::string                  dhcp_name_, dhcp_token_;
     std::string                  api_socket_;
     unsigned                     api_mode_ = 0666;
     bool                         api_on_demand_ = false;

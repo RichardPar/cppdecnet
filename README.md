@@ -50,6 +50,8 @@ Implemented:
   and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
   file-share users that apply to the running node at once and are saved
   into the configuration file
+- DECDHCP: new cppdecnet nodes ask for their address, with a token made
+  on the web configuration pages
 - PyDECnet's JSON API over a Unix socket: the session API, for programs
   that open or accept logical links, and the mop API, for system ids,
   counters and loop tests from a program
@@ -435,9 +437,11 @@ being added or removed is touched: the others, HECnet included, carry on.
 Removing a Multinet server line closes the connections it accepted.
 
 The one change that still needs a restart is this node's own name. It is
-listed on the overview, with a **Restart decnetd** button. decnetd then
-exits with status 75, so a service manager that restarts it on failure
-(as the installer's unit does) starts it again.
+listed on the overview, with a **Restart decnetd** button. decnetd stops
+the node cleanly and starts itself again in place, as the same process.
+If it cannot (on a system other than Linux), it exits with status 75,
+so a service manager that restarts it on failure (as the installer's
+unit does) starts it again.
 
 ![Adding and removing circuits](doc/images/web-config-circuits.png)
 
@@ -519,6 +523,7 @@ cppdecnet has these built in, and runs your own programs as more.
 | 25, `MIRROR` | loopback: sends back what it gets | `NCP> LOOP NODE NODE` |
 | 26, `EVENTLOGGER` | takes event records other nodes send | a remote logging sink pointed at this node |
 | 42 | CTERM (configured with `chost`) | `$ SET HOST NODE` on VMS; see [SET HOST](#set-host-chost) |
+| 0, `DECDHCP` | hands out node addresses (with `dhcp --pool`) | a new cppdecnet node asks it; see [DECDHCP](#decdhcp-handing-out-addresses) |
 | any name | your own program, from an `object` line | `TYPE NODE::"TASK=NAME"`; see below |
 
 A configured object with the same number or name replaces a built-in one.
@@ -589,6 +594,82 @@ A program can also hold a conversation, reading what the caller sends
 and answering, as `TIMESTAMP` does; see the object protocol in PyDECnet's
 documentation. A program that writes sixel graphics can even play video
 on a VT340 or a sixel terminal emulator, through `TYPE`.
+
+### DECDHCP: handing out addresses
+
+Every DECnet Phase IV node must know its own address before it starts:
+its first message on a link says who it is, and on Ethernet its hardware
+address is made from it. So there is nothing in the architecture for a
+node to ask for one. DECDHCP adds that for cppdecnet nodes, using a
+temporary address in an area nobody uses.
+
+**The server** hands out addresses from a range you own, given by
+`dhcp --pool`. It needs the web configuration (an HTTPS port), where the
+tokens are made, and a Multinet server line for new nodes to dial:
+
+```
+dhcp --pool 29.150-29.159 [--bootstrap-area 63]
+circuit mul Multinet :7200:server --cost 3
+http --http-port 8102 --https-port 8443 --write-config
+```
+
+An address counts as free if no node has its name, it is not reachable,
+and no token has given it out.
+
+**Tokens.** On the **DECDHCP** page of the Config tab, an admin makes a
+token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
+
+- **Its own pool.** Each token has a block of addresses inside the
+  range, chosen when it is made: say 29.152 to 29.154 for Alice and
+  29.155 to 29.156 for Bob. Pools of different tokens may not overlap.
+- **One address per node name.** A token gives one address per node
+  name from its pool, so one person can set up several nodes. Asking
+  again with a name it already gave gets the same address.
+- **Shown once.** The token is shown once, when it is made, and only a
+  hash of it is kept.
+- **Managing them.** The page lists each token's owner, pool, how many
+  addresses are left in it, and the nodes it has given addresses to. A
+  token can be revoked; the addresses it gave keep their names until you
+  remove them.
+
+**The new node** is told the server, its name and the token, instead of
+an address:
+
+```
+routing dhcp --type endnode
+node 29.150 CPPNOD
+dhcp --server 29.150 --name NEWBIE --token 4-9F3A6C21B0D4E8F2
+circuit mul-0 Multinet 192.168.10.151:7200:connect
+```
+
+The first time it starts, it has no address. What happens then:
+
+1. It takes a temporary address in the bootstrap area at random, such
+   as `63.632`, and dials the Multinet server.
+2. It connects to `DECDHCP` and sends `REQUEST NEWBIE <token>`.
+3. The server picks the first free address in that token's pool, names
+   it, saves that like any web change, and answers `OK 29.152 NEWBIE`
+   (or `ERR` and why).
+4. The new node stores the address in `<state>/dhcp-address`, restarts
+   on it, and is an ordinary node from then on.
+
+If it has no link within 30 seconds, perhaps because another new node
+picked the same temporary address, it starts again on another.
+
+**Kept in quarantine.** While a node is on a temporary address:
+
+- the server talks to it only on circuits a Multinet server made, and
+  only if it is an endnode in the bootstrap area;
+- it may connect only to `DECDHCP`, and anything else (`MIRROR`, `FAL`,
+  ...) is refused;
+- nothing is routed to it or from it except between it and this node;
+- it is in no routing table, so neither its address nor area 63 is ever
+  advertised to the area router or anywhere downstream on HECnet;
+- `DECDHCP` itself refuses any request from outside the bootstrap area.
+
+Area 63 is not used on HECnet; `--bootstrap-area` picks another if that
+ever changes. VMS and RSX nodes still have their addresses set by hand,
+as always.
 
 ## API
 
@@ -979,10 +1060,11 @@ ssh.
 
 For the [web configuration](#web-configuration) under systemd:
 
-- **Restarting.** The unit should restart decnetd when it exits with a
-  failure status (`Restart=on-failure` or `Restart=always`). The web
-  page's **Restart decnetd** button exits with status 75 and relies on
-  this.
+- **Restarting.** On Linux decnetd restarts itself in place, for the web
+  page's **Restart decnetd** button and for a DECDHCP node that has just
+  been given its address. Elsewhere it exits with status 75 instead, so
+  the unit should restart it on failure (`Restart=on-failure` or
+  `Restart=always`).
 - **The state directory.** decnetd must be able to write it.
   `StateDirectory=decnet` in the unit provides `/var/lib/decnet` owned by
   the service's user; without it, make the directory and give it to that
