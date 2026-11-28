@@ -398,7 +398,7 @@ DN_TEST (dhcp, tokens_are_made_on_the_config_page)
                   "action=create&owner=Alice&first=1.152&last=1.154&csrf=" + csrf, cookie));
     std::string shown = s.serve (req ("GET", "/config/dhcp", {}, cookie)).body;
     // Shown in a card of its own, with the setup lines filled in.
-    DN_ASSERT (contains (shown, "New token</span>For Alice"));
+    DN_ASSERT (contains (shown, "New token</span>Alice's pool"));
     DN_ASSERT (contains (shown, "--name NAME --token 1-"));
     DN_ASSERT (contains (shown, "DHCPRQ.TSK/CO="));
     DN_ASSERT (!contains (shown, "HW-ADDR"));

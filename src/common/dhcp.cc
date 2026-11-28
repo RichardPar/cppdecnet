@@ -128,7 +128,7 @@ std::string DhcpTokens::save ()
     std::ostringstream o;
     o << "# dhcp-tokens -- DECDHCP tokens, made on the web configuration pages.\n"
          "# decnetd writes this file.  Only a hash of each token is kept.\n"
-         "# id\towner\tcreated\thash\tpool\tgiven\n";
+         "# id\tname\tcreated\thash\tpool\tgiven\n";
     for (const Token &t : tokens_) {
         o << t.id << '\t' << clean (t.owner) << '\t' << t.created << '\t' << t.hash
           << '\t' << t.first.str () << '-' << t.last.str () << '\t';

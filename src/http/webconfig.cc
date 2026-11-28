@@ -616,7 +616,7 @@ Response Server::config_page (const Request &req, Session *s,
                 }
                 const std::string area = std::to_string (cfg.dhcp_bootstrap_area ());
                 b += "<section class=\"card wide pad\"><h2 class=\"entity\">"
-                     "<span class=\"kind\">New token</span>For " + escape (owner) + "</h2>"
+                     "<span class=\"kind\">New token</span>" + escape (owner) + "'s pool</h2>"
                      "<p>Copy it now: it is not shown again.</p>"
                      "<pre class=\"code\">" + escape (tok) + "</pre>"
                      "<p class=\"small\">Send them this, with NAME the new node's name.</p>"
@@ -656,7 +656,7 @@ Response Server::config_page (const Request &req, Session *s,
             if (dhcp_->tokens ().all ().empty ()) {
                 b += "<p class=\"none pad\">none yet</p>";
             } else {
-                b += "<table class=\"list\"><thead><tr><th>Token</th><th>For</th>"
+                b += "<table class=\"list\"><thead><tr><th>Token</th><th>Name</th>"
                      "<th>Pool</th><th>Made</th><th>Gave</th><th></th></tr></thead><tbody>";
                 for (const auto &t : dhcp_->tokens ().all ()) {
                     std::string gave;
@@ -685,12 +685,13 @@ Response Server::config_page (const Request &req, Session *s,
             if (admin)
                 b += "<div class=\"pad\"><h2 class=\"entity\">Make a token</h2>"
                    + form_open (here, "create", s)
-                   + input ("owner", "For", "text", {}, "maxlength=\"40\" "
-                            "placeholder=\"who is setting the node up\" required")
+                   + input ("owner", "Name", "text", {}, "maxlength=\"40\" "
+                            "placeholder=\"whose pool it is: Fred, Paul...\" required")
                    + input ("first", "Pool from", "text", {}, "placeholder=\"29.152\" required")
                    + input ("last", "Pool to", "text", {}, "placeholder=\"29.154\" required")
                    + "<button class=\"btn\">Make</button></form>"
-                     "<p class=\"none small\">Each token has a pool of its own, inside the "
+                     "<p class=\"none small\">Each token is for one person, named here, "
+                     "and has a pool of its own, inside the "
                      "range above, not overlapping another token's.  It gives one address "
                      "per node name from it.  The token is shown once, above, when it is "
                      "made, with the lines to send whoever sets the node up.  Revoking it does not take addresses back; remove the nodes' "

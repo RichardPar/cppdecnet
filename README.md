@@ -480,7 +480,7 @@ working, they are moved into the main file once. The state directory is
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
 | `web-users` | web accounts: name, role, password hash (mode 600) |
-| `dhcp-tokens` | DECDHCP tokens: who each is for, its pool, what it has given out and to which system (hardware address), and a hash of it (mode 600) |
+| `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and a hash of it (mode 600) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
@@ -629,6 +629,9 @@ and no token has given it out.
 **Tokens.** On the **DECDHCP** page of the Config tab, an admin makes a
 token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
 
+- **A name.** The admin types the name of the person the token and its
+  pool belong to: Fred, Paul, John. It is only a label, shown on the
+  page and in the log, and plays no part in checking a token.
 - **Its own pool.** Each token has a block of addresses inside the
   range, chosen when it is made: say 29.152 to 29.154 for Alice and
   29.155 to 29.156 for Bob. Pools of different tokens may not overlap.
@@ -637,7 +640,7 @@ token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
   from the same system gets the same address; see below.
 - **Shown once.** The token is shown once, when it is made, and only a
   hash of it is kept.
-- **Managing them.** The page lists each token's owner, pool, how many
+- **Managing them.** The page lists each token's name, pool, how many
   addresses are left in it, and the nodes it has given addresses to. A
   token can be revoked; the addresses it gave keep their names until you
   remove them.
@@ -828,9 +831,9 @@ CPPNOD: INFO: DECDHCP: handing out addresses to nodes in area 63 that ask
 ```
 
 **2. On CPPNOD's web pages: a token for Alice.** Log in as an admin, go
-to **Config**, then **DECDHCP**. Make a token with owner `Alice`, first
+to **Config**, then **DECDHCP**. Make a token with name `Alice`, first
 address `29.152` and last address `29.154`. The page shows it once, in a
-**New token** card, with the setup lines filled in. Copy it then:
+**New token** card ("Alice's pool"), with the setup lines filled in. Copy it then:
 
 ```
 4-9F3A6C21B0D4E8F2
@@ -912,7 +915,7 @@ token, with its hardware address. `<state>/dhcp-tokens` holds the
 same, with only a hash of the token:
 
 ```
-# id	owner	created	hash	pool	given
+# id	name	created	hash	pool	given
 4	Alice	2026-11-28	$6$...	29.152-29.154	29.152=NEWBIE=08-00-2B-12-34-56
 ```
 
