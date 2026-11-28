@@ -201,7 +201,11 @@ Config Config::from_file (const std::string &path)
     std::ostringstream buf;
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
-    cfg.main_path_ = path;
+    {
+        std::error_code ec;
+        auto abs = std::filesystem::absolute (path, ec);
+        cfg.main_path_ = ec ? path : abs.string ();
+    }
     // What the web configuration has changed goes over the top.
     if (cfg.web_config ()) {
         cfg.load_overlay (cfg.overlay_path ());

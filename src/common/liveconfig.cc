@@ -252,6 +252,15 @@ LiveConfig::LiveConfig (Node *node)
     for (const CircuitConfig &c : cfg.circuits ())
         if (!circuits_.count (c.name)) main_circuits_.insert (c.name);
     for (const std::string &n : removed_circuits_) main_circuits_.insert (n);
+    for (const CircuitConfig &c : cfg.circuits ()) {
+        // Type, device and the options as the line gave them.
+        std::string d = c.type + " " + c.device;
+        for (const auto &[opt, values] : c.raw.options) {
+            if (values.empty ()) { d += " --" + opt; continue; }
+            for (const std::string &v : values) d += " --" + opt + " " + v;
+        }
+        described_[c.name] = d;
+    }
 
     // Write into the main file, if asked and allowed.
     if (cfg.write_config ()) {
@@ -458,6 +467,12 @@ bool LiveConfig::live_capable (const std::string &type,
     return type == "Multinet" || type == "Ethernet" || type == "DDCMP";
 }
 
+std::string LiveConfig::describe (const std::string &name) const
+{
+    auto it = described_.find (name);
+    return it == described_.end () ? std::string () : it->second;
+}
+
 std::string LiveConfig::circuit_origin (const std::string &name) const
 {
     if (circuits_.count (name)) return "web";
@@ -583,6 +598,7 @@ std::string LiveConfig::add_circuit (const std::string &text)
     // Normalise the name in the saved line.
     std::size_t sp = line.find_first_of (" \t");
     std::string saved = c.name + (sp == std::string::npos ? "" : line.substr (sp));
+    described_[c.name] = trim (sp == std::string::npos ? std::string () : line.substr (sp));
     std::string err;
     if (main_mode_) {
         MainFile f (main_path_);
@@ -641,6 +657,7 @@ std::string LiveConfig::remove_circuit (const std::string &raw_name)
         err = save_overlay ();
     }
     if (!err.empty ()) return err;
+    described_.erase (name);
     if (!pend.empty ()) pending_.push_back (pend);
     DN_INFO ("web configuration: circuit {} removed{}", name,
              pend.empty () ? "" : " (on restart)");

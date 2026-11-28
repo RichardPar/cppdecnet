@@ -372,14 +372,20 @@ Response Server::config_page (const Request &req, Session *s,
            + "</h2></div><table><tr><th>Changes</th><td>" + escape (live_->saved_in ())
            + (live_->why_not_main ().empty () ? std::string ()
               : "<br><span class=\"none\">" + escape (live_->why_not_main ()) + "</span>")
-           + "</td></tr><tr><th>Share users</th><td>" + escape (live_->users_path ())
-           + "</td></tr><tr><th>Node names</th><td>"
-           + std::to_string (live_->node_names ().size ()) + " set, "
-           + std::to_string (live_->removed_names ().size ()) + " removed</td></tr>"
-             "<tr><th>Circuits</th><td>"
-           + std::to_string (live_->circuits ().size ()) + " added, "
-           + std::to_string (live_->removed_circuits ().size ()) + " removed</td></tr>"
-             "<tr><th>Accounts</th><td>" + std::to_string (accounts_->all ().size ())
+           + "</td></tr>";
+        if (live_->writes_main ()) {
+            b += "<tr><th>Before the last change</th><td>" + escape (live_->previous_path ())
+               + "</td></tr>";
+        } else {
+            b += "<tr><th>Node names</th><td>"
+               + std::to_string (live_->node_names ().size ()) + " set, "
+               + std::to_string (live_->removed_names ().size ()) + " removed</td></tr>"
+                 "<tr><th>Circuits</th><td>"
+               + std::to_string (live_->circuits ().size ()) + " added, "
+               + std::to_string (live_->removed_circuits ().size ()) + " removed</td></tr>";
+        }
+        b += "<tr><th>Share users</th><td>" + escape (live_->users_path ())
+           + "</td></tr><tr><th>Accounts</th><td>" + std::to_string (accounts_->all ().size ())
            + "</td></tr></table></section>\n";
         b += "<section class=\"card\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Waiting for</span>Restart</h2>";
@@ -451,13 +457,7 @@ Response Server::config_page (const Request &req, Session *s,
              "<th>From</th><th>State</th><th></th></tr></thead><tbody>";
         for (const std::string &n : names) {
             std::string origin = live_->circuit_origin (n);
-            std::string how;
-            if (auto it = live_->circuits ().find (n); it != live_->circuits ().end ()) {
-                how = it->second.substr (std::min (it->second.size (), n.size ()));
-            } else {
-                for (const CircuitConfig &c : node_->config ().circuits ())
-                    if (c.name == n) how = c.type + " " + c.device;
-            }
+            std::string how = live_->describe (n);
             bool running = node_->datalink () && node_->datalink ()->circuit (n);
             bool removed = live_->removed_circuits ().count (n) > 0;
             b += "<tr><td>" + escape (n) + "</td><td class=\"dir\">"

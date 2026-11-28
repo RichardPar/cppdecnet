@@ -397,7 +397,8 @@ std::string page (const std::string &title, const std::string &head,
 // are off grey, things on their way amber.
 const char *badge_class (const std::string &v)
 {
-    if (v == "On" || v == "Reachable" || v == "Running") return "ok";
+    if (v == "On" || v == "Reachable" || v == "Running" || v == "Up to date")
+        return "ok";
     if (v == "Unreachable" || v == "Off") return "off";
     if (v == "Failed") return "bad";
     return "warn";

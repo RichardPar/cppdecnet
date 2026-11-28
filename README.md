@@ -17,6 +17,7 @@ gateway between a local Ethernet segment and the rest of the network.
 - [Configuration](#configuration)
 - [Joining HECnet](#joining-hecnet)
 - [Monitoring](#monitoring)
+  - [Web configuration](#web-configuration)
 - [Objects](#objects)
 - [API](#api)
 - [File access](#file-access)
@@ -45,6 +46,10 @@ Implemented:
 - Event logging: filters, console/file/monitor sinks, remote sinks
 - Network management: NICE listener (object 19), read only
 - Monitoring pages over HTTP, including a view of file sharing
+- Web configuration over HTTPS: sign-in with admin and viewer accounts,
+  and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
+  file-share users that apply to the running node at once and are saved
+  into the configuration file
 - PyDECnet's JSON API over a Unix socket: the session API, for programs
   that open or accept logical links, and the mop API, for system ids,
   counters and loop tests from a program
@@ -65,10 +70,16 @@ node, nsp and routing requests, and the bridge. See [TASKS.md](TASKS.md),
 ## Quick start
 
 Requires a C++20 compiler (GCC 13+ or Clang 16+), GNU Make and libcrypt
-(`libcrypt-dev`, for dnfal's password hashes). libpcap (`libpcap-dev`) is
-optional and needed only for pcap circuits. The build looks for it every
-time but doesn't rebuild what's already built, so after installing it run
-`make clean` and then `make`.
+(`libcrypt-dev`, for dnfal's password hashes). Two libraries are
+optional:
+
+- libpcap (`libpcap-dev`), needed only for pcap circuits;
+- OpenSSL (`libssl-dev`), needed only for HTTPS and the web
+  configuration.
+
+The build looks for them every time but doesn't rebuild what's already
+built, so after installing one run `make clean` and then `make`. `make
+features` shows what was found.
 
 ```sh
 make
@@ -965,6 +976,23 @@ sudo systemctl daemon-reload && sudo systemctl enable --now decnetd
 Edit `User=`, `Group=` and the configuration path in the unit to suit.
 `tools/deploy-arm.sh` copies, builds and installs on a remote host over
 ssh.
+
+For the [web configuration](#web-configuration) under systemd:
+
+- **Restarting.** The unit should restart decnetd when it exits with a
+  failure status (`Restart=on-failure` or `Restart=always`). The web
+  page's **Restart decnetd** button exits with status 75 and relies on
+  this.
+- **The state directory.** decnetd must be able to write it.
+  `StateDirectory=decnet` in the unit provides `/var/lib/decnet` owned by
+  the service's user; without it, make the directory and give it to that
+  user.
+- **`--write-config`.** decnetd must be able to write the configuration
+  file, so give the file to the service's user. `ProtectSystem=full`
+  (which the installer's unit has) makes `/etc` read-only, so either
+  keep the configuration elsewhere or remove that line.
+- **OpenSSL.** HTTPS needs decnetd built with OpenSSL (`libssl-dev` on
+  Debian and Ubuntu). `make features` shows whether it was found.
 
 ## Development
 

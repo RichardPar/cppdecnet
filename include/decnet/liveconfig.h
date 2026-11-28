@@ -70,6 +70,10 @@ public:
     // the node made itself (a Multinet server's connection).
     std::string circuit_origin (const std::string &name) const;
 
+    // A circuit's type, device and options as configured, or empty if the
+    // configuration has no line for it.
+    std::string describe (const std::string &name) const;
+
     // ----------------------------------------------- file-share users
 
     struct ShareUser {
@@ -107,6 +111,8 @@ public:
     // decnetd may write it) or the overlay.  why_not_main says why the
     // main file was asked for but is not used.
     bool writes_main () const noexcept { return main_mode_; }
+    // The main file as it was before the last change, in main mode.
+    std::string previous_path () const { return main_mode_ ? backup_path () : std::string (); }
     std::string saved_in () const;
     const std::string &why_not_main () const noexcept { return main_why_; }
 
@@ -127,6 +133,7 @@ private:
     std::map<std::string, std::string>   circuits_;
     std::set<std::string>                removed_circuits_;
     std::set<std::string>                main_circuits_;    // from the main file
+    std::map<std::string, std::string>   described_;        // name -> type, device...
     std::vector<ShareUser>               share_users_;
     std::vector<std::string>             pending_;
     bool                                 main_mode_ = false;
