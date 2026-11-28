@@ -184,6 +184,26 @@ constexpr std::size_t blksize = 512;
 
 // The VBN a block mode Control names in its key: an unsigned integer, low
 // byte first.
+// A file that is not text: its first block has a byte no text file has,
+// a NUL or a control character other than tab, the line and page ends,
+// backspace and escape.  An image (.EXE, .TSK, .OBJ) always does.  Such a
+// file is described and sent as fixed 512 byte records, whatever text
+// format the requester asks for: VMS COPY asks for variable length
+// records, and an image cut at each LF byte will not run.
+bool looks_binary (const std::string &path)
+{
+    std::unique_ptr<std::FILE, int (*) (std::FILE *)> fp (
+        std::fopen (path.c_str (), "rb"), std::fclose);
+    if (!fp) return false;
+    unsigned char b[512];
+    std::size_t n = std::fread (b, 1, sizeof b, fp.get ());
+    for (std::size_t i = 0; i < n; ++i)
+        if (b[i] < 32 && b[i] != '\t' && b[i] != '\n' && b[i] != '\r'
+            && b[i] != '\f' && b[i] != '\v' && b[i] != '\b' && b[i] != 27)
+            return true;
+    return false;
+}
+
 std::uint64_t key_vbn (const Bytes &key)
 {
     std::uint64_t v = 0;
@@ -666,8 +686,9 @@ std::vector<Message> FalServer::describe (const Found &f, const Access &a,
                .set (Attributes::m_alq).set (Attributes::m_hbk)
                .set (Attributes::m_ebk).set (Attributes::m_ffb);
         auto size = static_cast<std::uint64_t> (st.st_size);
+        const bool binary = !f.is_dir && looks_binary (f.path);
         at.bls = 512;
-        at.rfm = v7_ ? Attributes::fb_slf : Attributes::fb_fix;
+        at.rfm = v7_ && !binary ? Attributes::fb_slf : Attributes::fb_fix;
 #ifdef _WIN32
         at.alq = (size + 511) / 512;    // no st_blocks: what the data needs
 #else
@@ -675,9 +696,10 @@ std::vector<Message> FalServer::describe (const Found &f, const Access &a,
 #endif
         at.hbk = at.ebk = size / 512 + 1;
         at.ffb = static_cast<std::uint16_t> (size % 512);
-        if (attr_) {
+        if (attr_ && !binary) {
             // Requested format, as fal.py applies it: stream becomes
-            // Stream_LF for a DAP 7 requester.
+            // Stream_LF for a DAP 7 requester.  Not for a binary file,
+            // which stays fixed 512 byte records.
             if (attr_->has (Attributes::m_rfm)
                 && (attr_->rfm != Attributes::fb_stm || !v7_))
                 at.rfm = attr_->rfm;
@@ -820,6 +842,8 @@ void FalServer::get (const Access &a)
                 && c->rac != Control::rb_blk))
             return status (Status::unsupported, 0422);
 
+        // A binary file goes as fixed records, as describe() said.
+        const bool as_text = text && !looks_binary (f.path);
         std::unique_ptr<std::FILE, int (*) (std::FILE *)> fp (
             std::fopen (f.path.c_str (), "rb"), std::fclose);
         if (!fp) return status (Status::open_error, rms_prv);
@@ -857,7 +881,7 @@ void FalServer::get (const Access &a)
             Bytes block;
             for (std::uint64_t vbn = 1; read_block (vbn, block); ++vbn)
                 send (Data { vbn, block });
-        } else if (text) {
+        } else if (as_text) {
             std::string line;
             int ch;
             bool any = false;

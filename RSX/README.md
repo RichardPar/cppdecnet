@@ -105,6 +105,17 @@ ones:
 >NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC
 ```
 
+`DHCPRQ.TSK` here, and in CPPNOD's guest share, is the image built on
+RAXDA, so you can skip building it. Fetch it contiguous, since INS will
+not install a task file that is not:
+
+```
+>NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK
+>INS DHCPRQ/TASK=...DHC
+```
+
+Run with nothing after it, it says how to use it.
+
 Under SIMH the "Hardware address" NCP shows is the one set in the
 emulator's configuration (`set xu mac=...`), often the DECnet address
 itself, such as `AA-00-04-00-9E-74` for 29.158. It stays the same

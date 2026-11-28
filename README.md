@@ -777,12 +777,31 @@ since NCP will not change it on a running system (see
 [RSX/README.md](RSX/README.md#dhcprq)).
 The server side is tested over Ethernet as well as Multinet.
 
-To fetch either file from a cppdecnet node's file share:
+Built programs are there too, so neither system needs to assemble
+anything: `DHCPRQ.TSK` for RSX-11M-PLUS and
+[`VMS/DHCPRQ.EXE`](VMS/DHCPRQ.MAR) for OpenVMS VAX. The VMS one is
+the same command as RSX's `DHCPRQ`, in MACRO-32: it asks and prints
+the answer, and leaves the NCP part to you (`DECDHCP.COM` does it all).
 
-- **RSX NFT** needs `/AS` for a text file:
-  `NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC`.
+| File | For | What |
+|---|---|---|
+| `DECDHCP.TXT` | both | how to copy, build and use them |
+| `DECDHCP.COM` | VMS | asks, and defines the address it gets |
+| `DHCPRQ.EXE`, `DHCPRQ.MAR` | VMS | asks and prints the answer; built on VAXXY |
+| `DHCPRQ.TSK`, `DHCPRQ.MAC` | RSX | the same; built on RAXDA |
+
+A bootstrap node on 63.x may use FAL, so a new system can fetch them
+before it has an address. To fetch them from a cppdecnet node's file
+share:
+
+- **RSX NFT** needs `/AS` for a text file, and `/CO` for a task, since
+  INS takes only a contiguous file:
+  `NFT DHCPRQ.MAC/AS=CPPNOD::DHCPRQ.MAC`,
+  `NFT DHCPRQ.TSK/CO=CPPNOD::DHCPRQ.TSK`, then
+  `INS DHCPRQ/TASK=...DHC`.
 - **VMS `COPY`** needs the name in quotes for now:
-  `COPY CPPNOD::"DECDHCP.COM" []`. dnfal sends file names back in Unix
+  `COPY CPPNOD::"DHCPRQ.EXE" SYS$MANAGER:`, then
+  `DHCPRQ :== $SYS$MANAGER:DHCPRQ`. dnfal sends file names back in Unix
   form (`/DECDHCP.COM`), which VMS cannot parse.
 - The system must know the server's name across reboots:
   `MCR NCP DEFINE NODE 29.150 NAME CPPNOD` as well as `SET`.
@@ -1111,7 +1130,14 @@ format the requester asked for. Writing, the blocks are cut to the size the
 requester's attributes give, and RMS variable length (and VFC) records are
 unpacked as record mode would have stored them: a line each for text, the
 bare records otherwise. VMS `COPY` still asks for records;
-`EXCHANGE/NETWORK/TRANSFER_MODE=BLOCK` asks for blocks. Tested with
+`EXCHANGE/NETWORK/TRANSFER_MODE=BLOCK` asks for blocks.
+
+A binary file (its first block has a NUL, or a control character no text
+has) is always described and sent as fixed 512 byte records, whatever
+record format the requester asks for. VMS `COPY` asks for variable
+length records, and would otherwise get an image (`.EXE`, `.TSK`) cut
+into lines at each LF byte, which will not run. A text file goes as
+records, a line each, as before. Tested with
 OpenVMS VAX 6.2 both ways: text, a fixed 512 binary and Stream_LF, all
 byte for byte.
 
