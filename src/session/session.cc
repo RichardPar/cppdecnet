@@ -248,10 +248,14 @@ void Session::connect_received (nsp::Connection &c, ByteView payload)
     }
 
     // A DECDHCP bootstrap node, on a temporary address, may ask for an
-    // address and do nothing else.
+    // address, and fetch files from FAL (the DECDHCP helpers are kept in
+    // a file share here, so a new system can copy them before it has an
+    // address; FAL's own accounts and shares still decide what it may
+    // see).  Nothing else.
     if (routing::BaseRouter *r = node () ? node ()->routing () : nullptr;
-        r && r->quarantined (c.dest ()) && obj->name != "DECDHCP") {
-        DN_INFO ("bootstrap node {} may only ask DECDHCP, not {}",
+        r && r->quarantined (c.dest ()) && obj->name != "DECDHCP"
+        && obj->number != 17 && obj->name != "FAL") {
+        DN_INFO ("bootstrap node {} may only reach DECDHCP and FAL, not {}",
                  c.dest ().str (), cd.dstname.str ());
         c.reject (NO_OBJ);
         return;

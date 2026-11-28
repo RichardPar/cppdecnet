@@ -521,7 +521,7 @@ void RoutingLanCircuit::handle (RoutingPacketBase &pkt, Macaddr src)
     if (auto *eh = dynamic_cast<EndnodeHello *> (&pkt)) {
         // From another area, an endnode is ignored, unless it is on a
         // DECDHCP bootstrap address: then it comes in quarantined, to ask
-        // for an address and do nothing else.
+        // for an address (and fetch files from FAL) and do nothing else.
         const bool bootstrap = eh->id.area () != parent_->homearea ()
                             && parent_->bootstrap_peer (eh->id, ENDNODE, true);
         if (eh->id.area () != parent_->homearea () && !bootstrap) return;

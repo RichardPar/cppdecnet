@@ -66,6 +66,23 @@ start DECnet on it. RSX also has to know the server's name
 address as the system's, the same way it was set in the first place,
 and restart DECnet.
 
+RSX will not change the address of a running system (`NCP SET EXECUTOR
+ADDRESS` answers "parameter not applicable"). Change it in the permanent
+database with CFE, then shut down and boot:
+
+```
+>PIP DB0:[5,54]CETAB.SAV=DB0:[5,54]CETAB.MAC   ; a copy, to be safe
+>RUN DB0:[5,54]CFE
+Enter filename: DB0:[5,54]CETAB.MAC
+CFE>DEFINE EXECUTOR ADDRESS 63.418
+CFE>DEFINE EXECUTOR HOST 63.418
+CFE>DEFINE NODE 29.150 NAME CPPNOD             ; known after reboots too
+CFE>EXIT
+>@LB:[1,2]SHUTUP
+```
+
+Boot, run `DHCPRQ`, then do the same with the address it gave.
+
 A refusal comes back as `ERR` and the reason, such as a token that is
 not valid or a pool with nothing left. A failure on the way gives a step
 number (1 open, 2 connect, 3 send, 4 receive) and the status, as TSTIME
@@ -73,8 +90,12 @@ does.
 
 Built and run on RAXDA (RSX-11M-PLUS V4.6 BL87, under SIMH). From 29.158
 it connects to DECDHCP, which refuses it as not on a bootstrap address,
-and reports `STEP 000002 FAILED, STATUS 177666`, as it should. Asking
-from a 63.x address and getting an address has not been tried yet.
+and reports `STEP 000002 FAILED, STATUS 177666`, as it should.
+
+It has also been run all the way through. RAXDA was moved to 63.418 with
+CFE and rebooted. `DHCPRQ CPPNOD RAXDA <token> AA-00-04-00-9E-74` got
+`OK 29.158 RAXDA`, its old address back by the reclaim rule. CFE put
+29.158 back, and after a reboot RAXDA was adjacent to CPPNOD on 29.158.
 
 To fetch the source from a cppdecnet node's file share, use NFT's `/AS`
 switch, or the lines arrive joined together and MAC sees a few enormous

@@ -140,22 +140,6 @@ std::vector<std::string> share_dirs (const std::string &root)
     return out;
 }
 
-// Addresses in the configured range that no token's pool covers, free.
-std::string unpooled (DhcpServer *d, const Config &cfg)
-{
-    std::string out;
-    for (Nodeid a : d->free_addresses ()) {
-        bool covered = false;
-        for (const auto &t : d->tokens ().all ())
-            if (a.area () == t.first.area () && a.tid () >= t.first.tid ()
-                && a.tid () <= t.last.tid ())
-                covered = true;
-        if (!covered) out += (out.empty () ? "" : ", ") + a.str ();
-    }
-    (void) cfg;
-    return out.empty () ? std::string ("none") : out;
-}
-
 }   // namespace
 
 // --------------------------------------------------------------- gating
@@ -606,19 +590,57 @@ Response Server::config_page (const Request &req, Session *s,
                  "<tr><th>Range</th><td>" + escape (pools) + "</td></tr>"
                  "<tr><th>Free now</th><td>"
                + (free.empty () ? std::string ("<span class=\"none\">none</span>") : escape (free))
-               + "</td></tr><tr><th>Not in a token's pool</th><td>"
-               + escape (unpooled (dhcp_.get (), cfg)) + "</td></tr>"
-               + "<tr><th>Asked from</th><td>area "
+               + "</td></tr><tr><th>Asked from</th><td>area "
                + std::to_string (cfg.dhcp_bootstrap_area ()) + "</td></tr></table></section>\n"
-                 "<section class=\"card pad\"><h2 class=\"entity\">A new node</h2>"
-                 "<p class=\"small\">Give it a token, and this in its configuration:</p>"
-                 "<pre class=\"code\">routing dhcp --type endnode\n"
-                 "dhcp --server " + escape (node_->nicenode ().id.str ())
-               + " --name NAME --token TOKEN\n"
-                 "circuit mul-0 Multinet THIS-HOST:PORT:connect</pre>"
-                 "<p class=\"none small\">It starts on a temporary address in area "
-               + std::to_string (cfg.dhcp_bootstrap_area ())
-               + ", asks for one here, stores it and restarts on it.</p></section>\n</div>\n";
+                 "</div>\n";
+
+            // A token just made: shown this once, with what the person it is
+            // for puts on the new node, filled in.
+            if (!s->new_token.empty ()) {
+                const std::string tok = std::move (s->new_token);
+                const std::string owner = std::move (s->new_token_owner);
+                s->new_token.clear ();
+                s->new_token_owner.clear ();
+                const std::string me = node_->name ();
+                const std::string addr = node_->nicenode ().id.str ();
+                // This node's Multinet server port, for a new node to dial.
+                std::string port;
+                for (const auto &c : cfg.circuits ()) {
+                    const std::string &d = c.device;
+                    if (c.type != "Multinet" || d.size () < 7
+                        || d.compare (d.size () - 7, 7, ":server") != 0)
+                        continue;
+                    const std::string rest = d.substr (0, d.size () - 7);
+                    port = rest.substr (rest.rfind (':') + 1);
+                    break;
+                }
+                const std::string area = std::to_string (cfg.dhcp_bootstrap_area ());
+                b += "<section class=\"card wide pad\"><h2 class=\"entity\">"
+                     "<span class=\"kind\">New token</span>For " + escape (owner) + "</h2>"
+                     "<p>Copy it now: it is not shown again.</p>"
+                     "<pre class=\"code\">" + escape (tok) + "</pre>"
+                     "<p class=\"small\">Send them this, with NAME the new node's name.</p>"
+                     "<h3>cppdecnet</h3><pre class=\"code\">routing dhcp --type endnode\n"
+                     "node " + escape (addr + " " + me) + "\n"
+                     "dhcp --server " + escape (addr) + " --name NAME --token "
+                   + escape (tok) + "\n"
+                   + (port.empty ()
+                        ? std::string ("circuit eth-0 Ethernet INTERFACE")
+                        : "circuit mul-0 Multinet " + escape (host_of (req)) + ":"
+                          + escape (port) + ":connect")
+                   + "</pre>"
+                     "<h3>VMS, on the same Ethernet</h3><pre class=\"code\">"
+                     "$ MCR NCP DEFINE EXECUTOR ADDRESS " + area + ".NNN   ! then reboot\n"
+                     "$ MCR NCP DEFINE NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "$ MCR NCP SET NODE " + escape (addr) + " NAME " + escape (me) + "\n"
+                     "$ @DECDHCP " + escape (me) + " NAME " + escape (tok)
+                   + "   ! then reboot</pre>"
+                     "<h3>RSX, on the same Ethernet</h3><pre class=\"code\">"
+                     "&gt;DHCPRQ " + escape (me) + " NAME " + escape (tok) + " HW-ADDR</pre>"
+                     "<p class=\"none small\">VMS and RSX start on any address in area "
+                   + area + "; cppdecnet picks one itself.  DECDHCP.COM and DHCPRQ.MAC "
+                     "are in cppdecnet's VMS and RSX folders.</p></section>\n";
+            }
 
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
                  "<span class=\"kind\">DECDHCP</span>Tokens</h2></div>";
@@ -661,8 +683,8 @@ Response Server::config_page (const Request &req, Session *s,
                    + "<button class=\"btn\">Make</button></form>"
                      "<p class=\"none small\">Each token has a pool of its own, inside the "
                      "range above, not overlapping another token's.  It gives one address "
-                     "per node name from it.  The token is shown once, here, when it is "
-                     "made.  Revoking it does not take addresses back; remove the nodes' "
+                     "per node name from it.  The token is shown once, above, when it is "
+                     "made, with the lines to send whoever sets the node up.  Revoking it does not take addresses back; remove the nodes' "
                      "names for that.</p></div>";
             b += "</section>\n";
         }
@@ -809,9 +831,11 @@ Response Server::config_post (const Request &req, Session *s)
             if (error.empty ())
                 token = dhcp_->tokens ().create (req.form ("owner"), first, last,
                                                  dhcp_->allowed (), error);
-            if (error.empty ())
-                note = "Token for " + req.form ("owner") + ": " + token
-                     + "  -- copy it now: it is not shown again.";
+            if (error.empty ()) {
+                note = "Token made for " + req.form ("owner") + ".";
+                s->new_token = token;
+                s->new_token_owner = req.form ("owner");
+            }
         } else if (action == "revoke") {
             unsigned id = 0;
             try { id = static_cast<unsigned> (std::stoul (req.form ("id"))); } catch (...) {}

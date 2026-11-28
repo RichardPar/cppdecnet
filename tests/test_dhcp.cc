@@ -296,9 +296,10 @@ DN_TEST (dhcp, a_new_node_gets_its_address)
 
 DN_TEST (dhcp, a_bootstrap_node_may_only_ask)
 {
-    // A node on a bootstrap address may reach DECDHCP and nothing else.
-    // This one has a bad token, so it stays on its bootstrap address; it
-    // then tries MIRROR, which must be refused.
+    // A node on a bootstrap address may reach DECDHCP and FAL (to copy the
+    // helpers) and nothing else.  This one has a bad token, so it stays on
+    // its bootstrap address; it then tries MIRROR, which must be refused,
+    // and FAL, which must not.
     TempDir sd, cd;
     std::uint16_t port = free_port ();
     Config sc = Config::from_string (server_conf (sd.str (),
@@ -339,6 +340,26 @@ DN_TEST (dhcp, a_bootstrap_node_may_only_ask)
     });
     DN_ASSERT (wait_until ([&] { return res->state.load () != 0; }));
     DN_ASSERT_EQ (res->state.load (), 2);
+
+    // FAL, object 17: let through.  (A stand-in that accepts.)
+    class Accept : public session::Application {
+    public:
+        void connect_received (session::SessionConnection &c, ByteView) override { c.accept (); }
+        void data_received (session::SessionConnection &, ByteView) override {}
+    };
+    on_node (server, [&] {
+        server.session ()->add_object (17, "FAL", [] { return std::make_unique<Accept> (); });
+        return 0;
+    });
+    auto fal = std::make_shared<Result> ();
+    on_node (probe, [&] {
+        probe.session ()->connect (Nodeid::parse ("1.1"), session::EndUser::number (17),
+                                   session::EndUser::named ("PROBE"), {},
+                                   std::make_unique<Try> (fal));
+        return 0;
+    });
+    DN_ASSERT (wait_until ([&] { return fal->state.load () != 0; }));
+    DN_ASSERT_EQ (fal->state.load (), 1);
     // And it got no address.
     DN_ASSERT (!fs::exists (cd.path / "dhcp-address"));
     probe.stop ();
@@ -376,10 +397,12 @@ DN_TEST (dhcp, tokens_are_made_on_the_config_page)
     s.serve (req ("POST", "/config/dhcp",
                   "action=create&owner=Alice&first=1.152&last=1.154&csrf=" + csrf, cookie));
     std::string shown = s.serve (req ("GET", "/config/dhcp", {}, cookie)).body;
-    DN_ASSERT (contains (shown, "Token for Alice: 1-"));
+    // Shown in a card of its own, with the setup lines filled in.
+    DN_ASSERT (contains (shown, "New token</span>For Alice"));
+    DN_ASSERT (contains (shown, "--name NAME --token 1-"));
     DN_ASSERT (contains (shown, "not used yet"));
     // Once only.
-    DN_ASSERT (!contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "Token for Alice"));
+    DN_ASSERT (!contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "New token</span>"));
 
     s.serve (req ("POST", "/config/dhcp", "action=revoke&id=1&csrf=" + csrf, cookie));
     DN_ASSERT (contains (s.serve (req ("GET", "/config/dhcp", {}, cookie)).body, "none yet"));

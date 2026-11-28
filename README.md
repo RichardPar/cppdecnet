@@ -706,8 +706,11 @@ one. Give each its own (`set xq mac=...`).
 
 - the server lets it in only as an endnode in the bootstrap area, on an
   Ethernet circuit or a circuit a Multinet server made;
-- it may connect only to `DECDHCP`, and anything else (`MIRROR`, `FAL`,
-  ...) is refused;
+- it may connect only to `DECDHCP` and `FAL`, and anything else
+  (`MIRROR`, `NML`, ...) is refused. FAL is there so a new system can
+  copy the helpers (`DECDHCP.COM`, `DHCPRQ.MAC`) from this node's file
+  share before it has an address. FAL's own accounts still decide what
+  it may see: with no account it gets the read-only guest share;
 - nothing is routed to it or from it except between it and this node;
 - it is in no routing table, so neither its address nor area 63 is ever
   advertised to the area router or anywhere downstream on HECnet;
@@ -768,7 +771,10 @@ answer. From their real addresses the server refuses them, as it should.
 63.417 and rebooted. It asked CPPNOD as VAXXY, with its hardware address
 08-00-2B-46-00-62, and got `OK 29.157 VAXXY`: its old address back, by
 the reclaim rule above. After a second reboot it was on 29.157 again,
-adjacent on ETH-0. `DHCPRQ` has not yet been run from a 63.x address.
+adjacent on ETH-0. `DHCPRQ` was run the same way on RAXDA: from 63.418
+it got `OK 29.158 RAXDA`. RSX changes its address with CFE and a reboot,
+since NCP will not change it on a running system (see
+[RSX/README.md](RSX/README.md#dhcprq)).
 The server side is tested over Ethernet as well as Multinet.
 
 To fetch either file from a cppdecnet node's file share:

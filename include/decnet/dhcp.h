@@ -7,7 +7,8 @@
 //   1. A new node (routing dhcp) starts on a temporary address in the
 //      bootstrap area, 63.<random>, and dials a Multinet server.  The
 //      server lets it in quarantined: it is never routed to or advertised,
-//      and it may reach only the DECDHCP object here.
+//      and it may reach only the DECDHCP object here, and FAL (to copy
+//      the helpers from the file share).
 //
 //   2. It connects to DECDHCP (a named object, "0=DECDHCP") and sends
 //
