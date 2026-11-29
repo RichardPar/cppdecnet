@@ -385,8 +385,17 @@ void Config::apply (ConfigLine line)
     if (line.command == "http") {
         if (has (line, "http-port"))
             http_port_ = to_uint (opt (line, "http-port", empty), "http-port");
-        if (has (line, "https-port"))
+        // Every page needs a signed-in account, and signing in needs HTTPS,
+        // so pages asked for without --https-port get the usual HTTPS port.
+        // --https-port 0 turns HTTPS off, and with it the sign-in: the
+        // pages are then open to anyone, over plain HTTP.  There may be
+        // more than one http line; one that gives --https-port wins.
+        if (has (line, "https-port")) {
             https_port_ = to_uint (opt (line, "https-port", empty), "https-port");
+            https_port_given_ = true;
+        } else if (has (line, "http-port") && !https_port_given_) {
+            https_port_ = default_https_port;
+        }
         if (has (line, "cert")) https_cert_ = opt (line, "cert", empty);
         if (has (line, "key"))  https_key_  = opt (line, "key", empty);
         if ((https_cert_.empty ()) != (https_key_.empty ()))

@@ -1,10 +1,11 @@
-// src/http/webconfig.cc -- the web configuration pages.
+// src/http/webconfig.cc -- the web configuration pages, and the sign-in
+// in front of every page.
 //
 // /login, /logout, and everything under /config.  Served only over HTTPS;
-// a plain HTTP request is sent there.  Every page needs a signed-in
-// account, except the login page and, while there is no account at all,
-// the page that makes the first admin, which only a browser on the home
-// network gets.
+// a plain HTTP request is sent there.  Every page, the monitoring pages
+// too (sign_in_gate), needs a signed-in account, except the login page
+// and, while there is no account at all, the page that makes the first
+// admin, which only a browser on the home network gets.
 //
 // Forms are plain HTML posts, no scripts.  Each carries the session's form
 // token, and a post whose Origin is another site is refused, so a page
@@ -124,6 +125,47 @@ std::string notice (const std::string &note, const std::string &error)
     return h;
 }
 
+// Where to go after signing in: a page of this site, from the login
+// form's "next" field.  Anything else (another site, "//host", a header
+// smuggled in) goes to the overview.
+std::string after_login (const std::string &next)
+{
+    if (next.size () < 2 || next[0] != '/' || next[1] == '/'
+        || next[1] == '\\')
+        return "/";
+    for (char c : next)
+        if (static_cast<unsigned char> (c) < 0x20 || c == 0x7f || c == '\\')
+            return "/";
+    if (next == "/login" || next == "/logout" || next.rfind ("/login?", 0) == 0)
+        return "/";
+    return next;
+}
+
+// Escape s for a query string.
+std::string url_encode (const std::string &s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (char ch : s) {
+        auto c = static_cast<unsigned char> (ch);
+        if (std::isalnum (c) || c == '-' || c == '_' || c == '.' || c == '~'
+            || c == '/') {
+            out += static_cast<char> (c);
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+// The path and query the request asked for.
+std::string target_of (const Request &req)
+{
+    return req.query.empty () ? req.path : req.path + "?" + req.query;
+}
+
 // Subdirectories of root, one level down, for the share user form.
 std::vector<std::string> share_dirs (const std::string &root)
 {
@@ -150,6 +192,51 @@ bool Server::can_set_up (const Request &req) const
         && on_home_network (req.peer, node_->config ().setup_from ());
 }
 
+Session *Server::signed_in (const Request &req)
+{
+    if (!sessions_ || !accounts_) return nullptr;
+    Session *s = sessions_->find (req.cookie (cookie_name));
+    // An account that has gone, or changed role, takes its session with it.
+    if (s) {
+        const WebAccount *a = accounts_->find (s->user);
+        if (!a) { sessions_->close (s->token); s = nullptr; }
+        else s->role = a->role;
+    }
+    return s;
+}
+
+std::optional<Response> Server::sign_in_gate (const Request &req, Session *&who)
+{
+    who = nullptr;
+    // No HTTPS configured: nowhere to sign in safely, so the pages are
+    // open, as --https-port 0 asks.
+    if (!https_port_) return std::nullopt;
+
+    const std::string head = site_head (node_, nullptr, false);
+    if (!tls_ || !accounts_ || !sessions_) {
+        // HTTPS was asked for and is not working: show nothing rather than
+        // fall back to pages anyone could read.
+        Response r;
+        r.status = 503;
+        r.body = message_page ("Unavailable", tls_available ()
+            ? "HTTPS could not be started, so the pages, which need a "
+              "sign-in, are not served; see the log"
+            : "this decnetd was built without OpenSSL, so it cannot offer "
+              "the sign-in the pages need; build it with OpenSSL, or give "
+              "the http line --https-port 0 to serve them to anyone", head);
+        return r;
+    }
+    if (!req.secure)
+        return Response::redirect ("https://" + host_of (req) + ":"
+                                   + std::to_string (https_port_)
+                                   + target_of (req));
+    if (accounts_->empty ()) return Response::redirect ("/config/setup");
+    if ((who = signed_in (req))) return std::nullopt;
+    std::string to = "/login";
+    if (target_of (req) != "/") to += "?next=" + url_encode (target_of (req));
+    return Response::redirect (to);
+}
+
 Response Server::config (const Request &req)
 {
     const std::string head = site_head (node_, "config");
@@ -171,7 +258,7 @@ Response Server::config (const Request &req)
         // Never over plain HTTP: the password and the session would cross
         // the network in the clear.
         std::string to = "https://" + host_of (req) + ":"
-                       + std::to_string (https_port_) + req.path;
+                       + std::to_string (https_port_) + target_of (req);
         return Response::redirect (to);
     }
 
@@ -219,16 +306,12 @@ Response Server::config (const Request &req)
         return r;
     }
 
-    Session *s = sessions_->find (req.cookie (cookie_name));
-    // An account that has gone, or changed role, takes its session with it.
-    if (s) {
-        const WebAccount *a = accounts_->find (s->user);
-        if (!a) { sessions_->close (s->token); s = nullptr; }
-        else s->role = a->role;
-    }
+    Session *s = signed_in (req);
 
     if (req.path == "/login") {
-        if (s) return Response::redirect ("/config");
+        const std::string next = after_login (post ? req.form ("next")
+                                                   : req.param ("next"));
+        if (s) return Response::redirect (next);
         if (!post) return login_page (req);
         // By address: a browser uses a new port for every connection.
         std::string addr = req.peer;
@@ -249,12 +332,12 @@ Response Server::config (const Request &req)
         throttle_->succeeded (addr);
         DN_INFO ("web configuration: {} signed in from {}", who->name, req.peer);
         const Session &ns = sessions_->open (*who);
-        Response r = Response::redirect ("/config");
+        Response r = Response::redirect (next);
         r.headers.push_back ({ "Set-Cookie", session_cookie (ns.token) });
         return r;
     }
 
-    if (!s) return Response::redirect ("/login");
+    if (!s) return Response::redirect ("/login?next=" + url_encode (target_of (req)));
 
     if (post && !same_secret (req.form ("csrf"), s->csrf)) {
         Response r;
@@ -268,7 +351,7 @@ Response Server::config (const Request &req)
         if (!post) return Response::redirect ("/config");
         DN_INFO ("web configuration: {} signed out", s->user);
         sessions_->close (s->token);
-        Response r = Response::redirect ("/");
+        Response r = Response::redirect ("/login");
         r.headers.push_back ({ "Set-Cookie", session_cookie ({}, true) });
         return r;
     }
@@ -286,17 +369,20 @@ Response Server::config (const Request &req)
 
 Response Server::login_page (const Request &req, const std::string &error)
 {
+    const std::string next = after_login (req.method == "POST" ? req.form ("next")
+                                                             : req.param ("next"));
     std::string b = "<div class=\"narrow\"><h1>Sign in</h1>\n" + notice ({}, error)
         + "<div class=\"card pad\"><form method=\"post\" action=\"/login\" "
           "class=\"stack\">"
+        + "<input type=\"hidden\" name=\"next\" value=\"" + escape (next) + "\">"
         + input ("name", "Account", "text", req.form ("name"),
                  "autocomplete=\"username\" autofocus required")
         + input ("password", "Password", "password", {},
                  "autocomplete=\"current-password\" required")
-        + "<button class=\"btn\">Sign in</button></form></div>"
-          "<p class=\"none small\">The monitoring pages need no account.</p></div>\n";
+        + "<button class=\"btn\">Sign in</button></form></div></div>\n";
     Response r;
-    r.body = page (node_->name () + " \xc2\xb7 Sign in", site_head (node_, "config"), b);
+    r.body = page (node_->name () + " \xc2\xb7 Sign in",
+                   site_head (node_, nullptr, false), b);
     return r;
 }
 
@@ -317,7 +403,8 @@ Response Server::setup_page (const Request &req, const std::string &error)
                  "autocomplete=\"new-password\" required")
         + "<button class=\"btn\">Make the account</button></form></div></div>\n";
     Response r;
-    r.body = page (node_->name () + " \xc2\xb7 Setup", site_head (node_, "config"), b);
+    r.body = page (node_->name () + " \xc2\xb7 Setup",
+                   site_head (node_, nullptr, false), b);
     return r;
 }
 
@@ -329,7 +416,7 @@ Response Server::config_page (const Request &req, Session *s,
     std::string slug = req.path == "/config" ? "" : req.path.substr (8);
     const Section *sec = nullptr;
     for (const Section &x : sections) if (slug == x.slug) sec = &x;
-    const std::string head = site_head (node_, "config");
+    const std::string head = site_head (node_, "config", true, s);
     if (!sec) {
         Response r;
         r.status = 404;
@@ -343,12 +430,9 @@ Response Server::config_page (const Request &req, Session *s,
         return Response::redirect ("/config");
     }
 
-    // The toolbar: the title, who is signed in, and the sections.
-    std::string b = "<div class=\"toolbar\"><h1>Configuration</h1>"
-        "<div class=\"who\">" + escape (s->user) + " <span class=\"badge "
-        + (admin ? "warn" : "") + "\">" + role_name (s->role) + "</span>"
-        + form_open ("/logout", "logout", s, "inline")
-        + "<button class=\"btn ghost\">Sign out</button></form></div></div>\n"
+    // The toolbar: the title and the sections.  Who is signed in, and
+    // the way out, are in the header, as on every page.
+    std::string b = "<div class=\"toolbar\"><h1>Configuration</h1></div>\n"
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
         if (x.admin_only && !admin) continue;

@@ -13,6 +13,9 @@
 namespace decnet {
 class Node;
 }
+namespace decnet::http {
+struct Session;
+}
 
 namespace decnet::http::detail {
 
@@ -23,8 +26,12 @@ std::string escape (const std::string &s);
 std::string page (const std::string &title, const std::string &head,
                   const std::string &body);
 
-// The site header for a page of n's, with the tab active marked.
-std::string site_head (const Node *n, const char *active);
+// The site header for a page of n's, with the tab active marked.  With
+// nav false, only the node's name: for the sign-in pages, before any
+// other page can be seen.  With who, the account signed in and a button
+// to sign out.
+std::string site_head (const Node *n, const char *active, bool nav = true,
+                       const Session *who = nullptr);
 
 // A page that is only a message.
 std::string message_page (const std::string &title, const std::string &text,

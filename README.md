@@ -43,8 +43,9 @@ Implemented:
 - MOP: system id, counters, loopback, on 60-02 as VMS and RSX expect
 - Event logging: filters, console/file/monitor sinks, remote sinks
 - Network management: NICE listener (object 19), read only
-- Monitoring pages over HTTP, including a view of file sharing
-- Web configuration over HTTPS: sign-in with admin and viewer accounts,
+- Monitoring pages, including a view of file sharing, over HTTPS behind a
+  sign-in (a self-signed certificate is made for you, or bring your own)
+- Web configuration over HTTPS: admin and viewer accounts,
   and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
   file-share users that apply to the running node at once and are saved
   into the configuration file
@@ -338,10 +339,34 @@ returns "privilege violation".
 ### HTTP
 
 ```
-http --http-port 8102
+http --http-port 8102 [--https-port 8443] [--cert FILE --key FILE]
 ```
 
-Then browse to `http://<this host>:8102/`.
+Then browse to `http://<this host>:8102/`. Every page needs a signed-in
+account, so the plain HTTP port only redirects to HTTPS, which is on port
+8443 unless `--https-port` says otherwise. The first visit makes the first
+admin account (see [Signing in](#web-configuration)); after that, any
+page asks you to sign in first and then takes you where you were going.
+
+**Certificates.** Without `--cert` and `--key`, decnetd makes a
+self-signed certificate on first start and keeps it in the state
+directory (`https-cert.pem`, `https-key.pem`), so browsers warn about it
+once and remember the exception. If you have a real certificate, name
+it and its key:
+
+```
+http --http-port 8102 --cert /etc/decnet/web.crt --key /etc/decnet/web.key
+```
+
+The certificate file may hold the chain after the certificate itself,
+as most certificate authorities issue it. The key must be readable by
+the user decnetd runs as, and by nobody else.
+
+`--https-port 0` turns HTTPS off, and with it the sign-in: the pages are
+then served to anyone over plain HTTP, read only, with no **Config** tab.
+That is also the only way to have pages on a decnetd built without
+OpenSSL; with HTTPS asked for and not working, the pages are not served
+at all.
 
 ![The overview page](doc/images/web-overview.png)
 
@@ -398,11 +423,9 @@ adjacencies, the datalink traffic counters, and DDCMP's NAK and reply
 timeout counters. `NOTDONE.md` lists the architected counters that are
 still not kept and why.
 
-The monitoring pages need no login. Over plain HTTP they are read only.
-
 ### Web configuration
 
-With an HTTPS port, the pages gain a **Config** tab that changes the
+With HTTPS (the default), the pages gain a **Config** tab that changes the
 running node and keeps the changes:
 
 ```
@@ -480,24 +503,29 @@ strings, for instance), wins over the main file and any fetched list,
 and moves from any node that had it. Removing a name lets a fetched or
 learned one apply again.
 
-**Signing in.** The configuration pages are served only over HTTPS; a
-plain HTTP request for them is redirected. Browsers will warn about the
-self-signed certificate the first time.
+**Signing in.** Every page, the monitoring pages as well as the
+configuration pages, is served only over HTTPS and only to a signed-in
+account; a plain HTTP request is redirected to HTTPS, and a request
+without a session to the login page, which goes back to the page asked
+for once you are in. Browsers will warn about the self-signed
+certificate the first time.
 
-- **The first admin.** While there is no account, `/config` offers a
+- **The first admin.** While there is no account, every page leads to a
   form to make the first admin account. It is offered only to a browser
   on the node's home network: the loopback, the networks of the node's
   own interfaces, or the `--setup-from` networks if given.
 - **Roles.** An admin may change everything, including accounts. A
-  viewer may look at the configuration pages but change only their own
-  password. The last admin account cannot be removed or demoted.
+  viewer may look at the monitoring and configuration pages but change
+  only their own password. The last admin account cannot be removed or demoted.
 - **Accounts.** On the **Accounts** page an admin adds accounts (a name
   of up to 16 letters, digits, `$` or `_`, a password of 8 or more
   characters, and a role), removes them, switches them between admin and
   viewer, and sets a new password for one. Removing an account, or
   setting a new password for someone else, ends their sessions at once.
   Everyone can change their own password on the **Password** page.
-- **Sessions.** A session ends on **Sign out**, after two hours unused,
+- **Sessions.** The header of every page shows who is signed in, with a
+  **Sign out** button. A session ends on **Sign out**, after two hours
+  unused,
   or after twelve hours. Its cookie is `HttpOnly`, `Secure` and
   `SameSite=Strict`.
 - **Forms.** Every form carries a per-session token, and a post from
@@ -1183,9 +1211,9 @@ server and who may use it:
 Two things are deliberately never shown:
 
 - **Password hashes.** The page says only whether a user has a password.
-- **File names.** The pages have no login, so listing names would let
-  anyone who can reach them see what the users file keeps to particular
-  users. They show only how many files there are and how big.
+- **File names.** Every web account may see the pages, viewers
+  included, so listing names would let any of them see what the users
+  file keeps to particular users. They show only how many files there are and how big.
 
 The page warns if the users file is inside a directory it serves. Anyone
 allowed to read there could copy it, password hashes and all, which is

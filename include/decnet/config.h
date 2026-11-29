@@ -7,7 +7,7 @@
 //     circuit eth-0 Ethernet tap:/dev/tap0 --console Plugh
 //     routing 9.54 --type l2router
 //     node 9.54 SAMPLE
-//     http --http-port 8102 --https-port 0
+//     http --http-port 8102 --https-port 8443
 //     api /tmp/decnetapi.sock --mode 660
 
 #ifndef DECNET_CONFIG_H
@@ -207,7 +207,10 @@ public:
 
     // HTTPS: the port (zero for none), and the certificate and key files.
     // Empty files mean a self-signed pair kept in the state directory.
-    // The configuration pages are offered only over HTTPS.
+    // --http-port without --https-port gets default_https_port.  With
+    // HTTPS, every page needs a signed-in account and plain HTTP only
+    // redirects there; the configuration pages are offered only over it.
+    static constexpr unsigned default_https_port = 8443;
     unsigned https_port () const noexcept { return https_port_; }
     const std::string &https_cert () const noexcept { return https_cert_; }
     const std::string &https_key () const noexcept { return https_key_; }
@@ -325,6 +328,7 @@ private:
     std::string                  node_name_;
     unsigned                     http_port_ = 0;
     unsigned                     https_port_ = 0;
+    bool                         https_port_given_ = false;
     std::string                  https_cert_, https_key_;
     std::string                  state_dir_ = "/var/lib/decnet";
     std::vector<std::string>     setup_from_;

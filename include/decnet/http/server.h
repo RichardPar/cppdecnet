@@ -1,7 +1,8 @@
 // decnet/http/server.h -- the monitoring pages.
 //
 // Port of http.py and html.py.  Read only pages showing circuits,
-// adjacencies, nodes and counters.
+// adjacencies, nodes and counters.  With HTTPS configured they, like the
+// configuration pages, need a signed-in account (webconfig.cc).
 //
 // Page data comes from each layer's nice_read, so the pages show the same
 // information NCP can read.  The server thread does socket I/O and posts a
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -75,7 +77,8 @@ class Server : public Element {
 public:
     // port is the plain HTTP port (0 for any free one, as the tests use);
     // with want_http false there is none.  https_port, if not zero, serves
-    // the same pages over TLS, and the configuration pages only there.
+    // the pages over TLS behind a sign-in, and the plain port then only
+    // redirects there.
     Server (Node *node, unsigned port, unsigned https_port = 0,
             bool want_http = true);
     ~Server () override;
@@ -101,9 +104,11 @@ private:
     void handle (Socket conn, bool secure);
 
     // Page builders.  Each returns the body of a page.
-    std::string index_page () const;
-    std::string entity_page (std::uint8_t kind, unsigned info, bool all) const;
-    std::string files_page () const;
+    // who is the account signed in, for the header; null with no sign-in.
+    std::string index_page (const Session *who = nullptr) const;
+    std::string entity_page (std::uint8_t kind, unsigned info, bool all,
+                             const Session *who = nullptr) const;
+    std::string files_page (const Session *who = nullptr) const;
 
     // The web configuration (webconfig.cc).  Every path under /config, and
     // /login and /logout.
@@ -115,6 +120,14 @@ private:
     Response login_page (const Request &req, const std::string &error = {});
     Response setup_page (const Request &req, const std::string &error = {});
     bool can_set_up (const Request &req) const;
+    // The live session the request's cookie names, its role brought up to
+    // date, or null.
+    Session *signed_in (const Request &req);
+    // With HTTPS, every page needs a signed-in account: what to send
+    // instead of the page (HTTPS, the first admin, or the login), or
+    // nothing when the page may be shown, with who the account signed in
+    // (null when no sign-in is needed).
+    std::optional<Response> sign_in_gate (const Request &req, Session *&who);
 
     Node             *node_;
     unsigned          port_;

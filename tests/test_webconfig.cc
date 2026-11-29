@@ -277,6 +277,118 @@ DN_TEST (web, configuration_is_only_over_https)
     DN_ASSERT_EQ (header_of (got, "Location"), std::string ("https://rtr.example:1/config"));
 }
 
+DN_TEST (web, every_page_needs_a_sign_in)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+
+    // Plain HTTP only ever points at HTTPS, query and all.
+    Request plain = req ("GET", "/nodes");
+    plain.query = "info=counters";
+    plain.secure = false;
+    Response got = s.serve (plain);
+    DN_ASSERT_EQ (got.status, 303);
+    DN_ASSERT_EQ (header_of (got, "Location"),
+                  std::string ("https://rtr.example:1/nodes?info=counters"));
+    DN_ASSERT (!contains (got.body, "OLDNAM"));
+
+    // No account yet: the first admin comes first.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/")), "Location"),
+                  std::string ("/config/setup"));
+    std::string boss = setup_admin (s);
+
+    // Without a session, the login, which remembers where it was going.
+    Request asked = req ("GET", "/nodes");
+    asked.query = "info=counters";
+    got = s.serve (asked);
+    DN_ASSERT_EQ (got.status, 303);
+    DN_ASSERT_EQ (header_of (got, "Location"),
+                  std::string ("/login?next=/nodes%3Finfo%3Dcounters"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/files")), "Location"),
+                  std::string ("/login?next=/files"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/")), "Location"),
+                  std::string ("/login"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/nosuchthing")), "Location"),
+                  std::string ("/login?next=/nosuchthing"));
+    // A session that is not one is no better.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/nodes", {}, "forged")).status, 303);
+
+    // The login page shows no way round it.
+    Request lp = req ("GET", "/login");
+    lp.query = "next=/nodes%3Finfo%3Dcounters";
+    Response login = s.serve (lp);
+    DN_ASSERT_EQ (login.status, 200);
+    DN_ASSERT (!contains (login.body, "href=\"/nodes\""));
+    DN_ASSERT (contains (login.body, "name=\"next\" value=\"/nodes?info=counters\""));
+
+    // Signing in goes where it was going.
+    Response in = s.serve (req ("POST", "/login",
+                                "name=boss&password=correct+horse&next=%2Fnodes%3Finfo%3Dcounters",
+                                {}, "192.0.2.9:1"));
+    DN_ASSERT_EQ (in.status, 303);
+    DN_ASSERT_EQ (header_of (in, "Location"), std::string ("/nodes?info=counters"));
+    // But never to another site.
+    for (const char *evil : { "%2F%2Fevil.example%2F", "https%3A%2F%2Fevil.example%2F",
+                              "%2F%5Cevil.example", "%2Fx%0D%0ASet-Cookie%3A+a%3Db" }) {
+        Response r = s.serve (req ("POST", "/login",
+                                   std::string ("name=boss&password=correct+horse&next=") + evil,
+                                   {}, "192.0.2.9:2"));
+        DN_ASSERT_EQ (header_of (r, "Location"), std::string ("/"));
+    }
+
+    // Signed in, the pages are there.
+    Response page = s.serve (req ("GET", "/nodes", {}, token_of (in)));
+    DN_ASSERT_EQ (page.status, 200);
+    DN_ASSERT (contains (page.body, "OLDNAM"));
+    DN_ASSERT_EQ (s.serve (req ("GET", "/", {}, boss)).status, 200);
+
+    // Every page's header says who is in, and offers the way out.
+    for (const char *where : { "/", "/nodes", "/files", "/config", "/nosuchthing" }) {
+        std::string body = s.serve (req ("GET", where, {}, boss)).body;
+        DN_ASSERT (contains (body, "action=\"/logout\""));
+        DN_ASSERT (contains (body, "<span class=\"acct\">BOSS</span>"));
+    }
+    // Not on the sign-in page, where nobody is in.
+    DN_ASSERT (!contains (login.body, "/logout"));
+
+    // Signing out, with the form from a monitoring page, ends that.
+    std::string csrf = csrf_of (s.serve (req ("GET", "/nodes", {}, boss)).body);
+    DN_ASSERT (!csrf.empty ());
+    Response out = s.serve (req ("POST", "/logout", "action=logout&csrf=" + csrf, boss));
+    DN_ASSERT_EQ (header_of (out, "Location"), std::string ("/login"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/", {}, boss)), "Location"),
+                  std::string ("/login"));
+}
+
+DN_TEST (web, https_by_default_and_off_only_when_asked)
+{
+    Config on = Config::from_string ("http --http-port 8102\n");
+    DN_ASSERT_EQ (on.https_port (), Config::default_https_port);
+    DN_ASSERT (on.web_config ());
+    // A later line without the option does not undo one that had it.
+    Config off = Config::from_string ("http --http-port 8102 --https-port 0\n"
+                                      "http --setup-from 10.0.0.0/8 --http-port 8102\n");
+    DN_ASSERT_EQ (off.https_port (), 0u);
+    // A line only for the state directory asks for no pages at all.
+    Config st = Config::from_string ("http --state /tmp/x\n");
+    DN_ASSERT_EQ (st.https_port (), 0u);
+    DN_ASSERT_EQ (st.http_port (), 0u);
+}
+
+DN_TEST (web, without_https_the_pages_are_open)
+{
+    // --https-port 0: nowhere to sign in, so nothing asks.
+    Config c = Config::from_string ("routing 1.1 --type l1router\nnode 1.1 RTR\n"
+                                    "http --http-port 8102 --https-port 0\n");
+    Node n (c);
+    Server s (&n, 0);
+    Request r = req ("GET", "/");
+    r.secure = false;
+    DN_ASSERT_EQ (s.serve (r).status, 200);
+}
+
 DN_TEST (web, the_first_admin_is_made_only_from_home)
 {
     TempDir d;
@@ -330,7 +442,7 @@ DN_TEST (web, a_change_needs_the_form_token_and_this_site)
     DN_ASSERT_EQ (s.serve (evil).status, 403);
     // Not signed in: to the login page.
     DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config")), "Location"),
-                  std::string ("/login"));
+                  std::string ("/login?next=/config"));
 
     // With both, it is done: at once, and saved.
     Request good = req ("POST", "/config/nodes",
@@ -673,7 +785,9 @@ DN_TEST (web, the_pages_are_served_over_tls)
         SSL *ssl = SSL_new (ctx);
         SSL_set_fd (ssl, fd);
         if (SSL_connect (ssl) == 1) {
-            std::string get = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            // No account yet, so the page to make the first admin: the
+            // overview would only send the browser there.
+            std::string get = "GET /config/setup HTTP/1.1\r\nHost: localhost\r\n\r\n";
             SSL_write (ssl, get.data (), static_cast<int> (get.size ()));
             char buf[4096];
             int k;
