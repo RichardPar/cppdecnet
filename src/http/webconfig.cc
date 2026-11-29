@@ -644,9 +644,12 @@ Response Server::config_page (const Request &req, Session *s,
             bool running = node_->datalink () && node_->datalink ()->circuit (n);
             bool removed = live_->removed_circuits ().count (n) > 0;
             b += "<tr><td>" + escape (n) + "</td><td class=\"dir\">"
-               + (how.empty () ? std::string ("<span class=\"none\">a Multinet server's "
-                                              "connection</span>")
-                               : escape (hide_token (how)))
+               + (!how.empty () ? escape (hide_token (how))
+                  : !tls_account (node_, n).empty ()
+                      ? "<span class=\"none\">a Multinet over TLS connection, account</span> "
+                        + escape (tls_account (node_, n))
+                      : std::string ("<span class=\"none\">a Multinet server's "
+                                     "connection</span>"))
                + "</td><td>"
                + (origin.empty () ? badge ("connection") : badge (origin == "web" ? "web" : "file"))
                + "</td><td>"

@@ -733,6 +733,14 @@ std::string stats_text (const DirStats &d)
     return t;
 }
 
+std::string tls_account (const Node *n, const std::string &circuit)
+{
+    if (!n || !n->datalink ()) return {};
+    const datalink::Datalink *dl = n->datalink ()->circuit (circuit);
+    const datalink::Admission *adm = dl ? dl->admission () : nullptr;
+    return adm ? adm->account : std::string ();
+}
+
 }   // namespace detail
 
 using namespace detail;
@@ -1229,6 +1237,8 @@ std::string Server::index_page (const Session *who) const
                 ? node_->routing ()->lan_circuit (name) : nullptr;
             if (!adj.empty ()) {
                 b += escape (adj);
+                if (std::string acct = tls_account (node_, name); !acct.empty ())
+                    b += " <span class=\"none\">\xc2\xb7 account " + escape (acct) + "</span>";
             } else if (lan) {
                 std::size_t n = lan->adjacency_count ();
                 if (n == 0) {
@@ -1399,6 +1409,14 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
                 b += "</th><td>";
                 b += breaks (escape (v));
                 b += "</td></tr>\n";
+            }
+            // A Multinet over TLS caller: whose token it gave.  Not a NICE
+            // parameter, so NCP does not show it; the page does.
+            if (kind == nice::Entity::circuit && !counters) {
+                std::string cn = rep->entity.str ();
+                if (auto eq = cn.find (" = "); eq != std::string::npos) cn.erase (0, eq + 3);
+                if (std::string acct = tls_account (node_, cn); !acct.empty ())
+                    b += "<tr><th>Account</th><td>" + escape (acct) + "</td></tr>\n";
             }
             b += "</table></section>\n";
         }

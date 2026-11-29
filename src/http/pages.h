@@ -37,6 +37,10 @@ std::string site_head (const Node *n, const char *active, bool nav = true,
 std::string message_page (const std::string &title, const std::string &text,
                           const std::string &head = std::string ());
 
+// The web account a Multinet over TLS circuit's caller gave the token of,
+// or empty for any other circuit.  Node thread.
+std::string tls_account (const Node *n, const std::string &circuit);
+
 // A coloured badge for a state value.
 std::string badge (const std::string &v);
 

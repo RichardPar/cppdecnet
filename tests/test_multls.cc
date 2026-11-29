@@ -9,6 +9,7 @@
 #include "decnet/common/socket.h"
 #include "decnet/common/tls.h"
 #include "decnet/config.h"
+#include "decnet/datalink/datalink.h"
 #include "decnet/datalink/multinet.h"
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
@@ -204,6 +205,11 @@ DN_TEST (multls, a_caller_in_its_range_comes_up_on_its_own_circuit)
     DN_ASSERT (wait_until ([&] { return adjacencies (*r).count (120) == 1; }));
     DN_ASSERT_EQ (adjacencies (*r)[120], std::string ("MUL-0"));
     DN_ASSERT (wait_until ([&] { return on_node (*e, [&] { return caller_up (*e); }); }));
+    // The circuit knows whose token it came in on, for the pages to show.
+    DN_ASSERT_EQ (on_node (*r, [&] {
+        const datalink::Datalink *dl = r->datalink ()->circuit ("MUL-0");
+        return dl && dl->admission () ? dl->admission ()->account : std::string ();
+    }), std::string ("BOB"));
     e->stop (); r->stop ();
 }
 
