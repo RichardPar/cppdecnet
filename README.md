@@ -45,7 +45,8 @@ Implemented:
 - Network management: NICE listener (object 19), read only
 - Monitoring pages, including a view of file sharing, over HTTPS behind a
   sign-in (a self-signed certificate is made for you, or bring your own)
-- Web configuration over HTTPS: admin and viewer accounts,
+- Web configuration over HTTPS: system, zone admin and user accounts,
+  allocated areas and address ranges as DECnet addresses are,
   and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
   file-share users that apply to the running node at once and are saved
   into the configuration file
@@ -345,7 +346,7 @@ http --http-port 8102 [--https-port 8443] [--cert FILE --key FILE]
 Then browse to `http://<this host>:8102/`. Every page needs a signed-in
 account, so the plain HTTP port only redirects to HTTPS, which is on port
 8443 unless `--https-port` says otherwise. The first visit makes the first
-admin account (see [Signing in](#web-configuration)); after that, any
+system account (see [Signing in](#web-configuration)); after that, any
 page asks you to sign in first and then takes you where you were going.
 
 **Certificates.** Without `--cert` and `--key`, decnetd makes a
@@ -439,11 +440,11 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 
 | Page | Changes | Takes effect |
 |---|---|---|
-| Nodes | set or remove a node's name | at once |
+| Nodes | set or remove a node's name (zone admins and users: inside their allocation) | at once |
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (with `dhcp --pool`); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
-| Accounts | web accounts and their roles (admin only) | at once |
+| Accounts | web accounts, their roles and allocations (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
@@ -492,7 +493,7 @@ working, they are moved into the main file once. The state directory is
 |---|---|
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
-| `web-users` | web accounts: name, role, password hash (mode 600) |
+| `web-users` | web accounts: name, role (`system`, `zone`, `user`), password hash and allocation (mode 600) |
 | `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and the token itself, with a hash it is checked against (mode 600: it holds the tokens) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
@@ -510,19 +511,33 @@ without a session to the login page, which goes back to the page asked
 for once you are in. Browsers will warn about the self-signed
 certificate the first time.
 
-- **The first admin.** While there is no account, every page leads to a
-  form to make the first admin account. It is offered only to a browser
-  on the node's home network: the loopback, the networks of the node's
-  own interfaces, or the `--setup-from` networks if given.
-- **Roles.** An admin may change everything, including accounts. A
-  viewer may look at the monitoring and configuration pages but change
-  only their own password. The last admin account cannot be removed or demoted.
-- **Accounts.** On the **Accounts** page an admin adds accounts (a name
-  of up to 16 letters, digits, `$` or `_`, a password of 8 or more
-  characters, and a role), removes them, switches them between admin and
-  viewer, and sets a new password for one. Removing an account, or
-  setting a new password for someone else, ends their sessions at once.
-  Everyone can change their own password on the **Password** page.
+- **The first account.** While there is no account, every page leads to
+  a form to make the first system account. It is offered only to a
+  browser on the node's home network: the loopback, the networks of the
+  node's own interfaces, or the `--setup-from` networks if given.
+- **Roles.** Accounts follow the way DECnet addresses are handed out:
+
+  | Role | Allocation | May change |
+  |---|---|---|
+  | System | everything | everything: circuits, shares, DECDHCP, restart, every node's name, every account |
+  | Zone admin | one or more areas, as `1,2` | the names of nodes in those areas, and the users in them: adding them, giving them ranges inside the zone admin's areas, setting their passwords, removing them |
+  | User | one or more ranges in an area, as `1.100-1.200, 1.300-310` | the names of the nodes in those ranges |
+
+  Users' ranges never overlap, so each address is one user's at most;
+  zone admins may share an area. A name set by a zone admin or user does
+  not move from a node outside their allocation, and this node's own
+  name needs a system account. Everyone may see every page, monitoring
+  and configuration; the allocation only limits what they may change.
+  The last system account cannot be removed or demoted.
+- **Accounts.** On the **Accounts** page a system account adds accounts
+  (a name of up to 16 letters, digits, `$` or `_`, a password of 8 or
+  more characters, a role and an allocation), changes their role and
+  allocation, sets a new password for one, and removes them. A zone
+  admin sees and does the same for the users in its areas. Removing an
+  account, or setting a new password for someone else, ends their
+  sessions at once. Everyone can change their own password on the
+  **Password** page. Accounts from before the three roles carry on:
+  `admin` reads as a system account, `viewer` as a user with no range.
 - **Sessions.** The header of every page shows who is signed in, with a
   **Sign out** button. A session ends on **Sign out**, after two hours
   unused,
@@ -1171,7 +1186,7 @@ proxy is disabled. From PathNoWorks, `pnw-dir --proxy 'PNW::'` asks as
 your Linux login name.
 
 **Users added on the web.** With the
-[web configuration](#web-configuration), an admin can add users to a share
+[web configuration](#web-configuration), a system account can add users to a share
 on the **Shares** page of the Config tab: a name, a password, a directory
 inside the share, and read only or read and write. They apply at the next
 connection, with no restart.
@@ -1211,7 +1226,7 @@ server and who may use it:
 Two things are deliberately never shown:
 
 - **Password hashes.** The page says only whether a user has a password.
-- **File names.** Every web account may see the pages, viewers
+- **File names.** Every web account may see the pages, users
   included, so listing names would let any of them see what the users
   file keeps to particular users. They show only how many files there are and how big.
 

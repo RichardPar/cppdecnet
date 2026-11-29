@@ -419,7 +419,11 @@ std::string header (const std::string &brand, const std::string &addr,
              "<span class=\"acct\">";
         h += escape (who->user);
         h += "</span><span class=\"role\">";
-        h += role_name (who->role);
+        h += role_title (who->role);
+        if (!who->allocation.empty ()) {
+            h += " \xc2\xb7 ";
+            h += escape (who->allocation);
+        }
         h += "</span><input type=\"hidden\" name=\"csrf\" value=\"";
         h += escape (who->csrf);
         h += "\"><input type=\"hidden\" name=\"action\" value=\"logout\">"

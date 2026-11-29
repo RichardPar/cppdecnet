@@ -69,6 +69,7 @@ struct Response {
 
 class Tls;
 class WebAccounts;
+struct WebAccount;
 class Sessions;
 class LoginThrottle;
 struct Session;
@@ -120,6 +121,8 @@ private:
     Response login_page (const Request &req, const std::string &error = {});
     Response setup_page (const Request &req, const std::string &error = {});
     bool can_set_up (const Request &req) const;
+    // Why who may not set or remove the name of the node at id, or empty.
+    std::string may_name (const WebAccount &who, Nodeid id) const;
     // The live session the request's cookie names, its role brought up to
     // date, or null.
     Session *signed_in (const Request &req);

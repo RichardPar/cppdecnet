@@ -9,8 +9,10 @@
 //
 // Forms are plain HTML posts, no scripts.  Each carries the session's form
 // token, and a post whose Origin is another site is refused, so a page
-// elsewhere cannot make a signed-in browser change things.  A viewer may
-// look; only an admin may change anything other than their own password.
+// elsewhere cannot make a signed-in browser change things.  Everyone may
+// look.  A system account may change anything; a zone admin the names in
+// its areas and the users there; a user the names in its ranges (see
+// auth.h).  Anyone may change their own password.
 
 #include "decnet/http/server.h"
 
@@ -44,17 +46,17 @@ constexpr const char *cookie_name = "dnsession";
 struct Section {
     const char *slug;
     const char *title;
-    bool        admin_only;
+    Role        least;          // to see it
 };
 
 constexpr Section sections[] = {
-    { "",         "Overview",  false },
-    { "nodes",    "Nodes",     false },
-    { "circuits", "Circuits",  false },
-    { "shares",   "Shares",    false },
-    { "dhcp",     "DECDHCP",   false },
-    { "accounts", "Accounts",  true  },
-    { "password", "Password",  false },
+    { "",         "Overview",  Role::user },
+    { "nodes",    "Nodes",     Role::user },
+    { "circuits", "Circuits",  Role::user },
+    { "shares",   "Shares",    Role::user },
+    { "dhcp",     "DECDHCP",   Role::user },
+    { "accounts", "Accounts",  Role::zone },
+    { "password", "Password",  Role::user },
 };
 
 // The Host header, if it is a plain host[:port], without the port.
@@ -160,6 +162,14 @@ std::string url_encode (const std::string &s)
     return out;
 }
 
+// s without the spaces round it.
+std::string trim (const std::string &s)
+{
+    auto a = s.find_first_not_of (" \t");
+    if (a == std::string::npos) return {};
+    return s.substr (a, s.find_last_not_of (" \t") - a + 1);
+}
+
 // The path and query the request asked for.
 std::string target_of (const Request &req)
 {
@@ -192,6 +202,15 @@ bool Server::can_set_up (const Request &req) const
         && on_home_network (req.peer, node_->config ().setup_from ());
 }
 
+std::string Server::may_name (const WebAccount &who, Nodeid id) const
+{
+    if (who.role == Role::system) return {};
+    if (node_ && id == node_->nicenode ().id)
+        return "this node's own name needs a system account";
+    if (!who.covers (id)) return id.str () + " is outside your allocation";
+    return {};
+}
+
 Session *Server::signed_in (const Request &req)
 {
     if (!sessions_ || !accounts_) return nullptr;
@@ -200,7 +219,7 @@ Session *Server::signed_in (const Request &req)
     if (s) {
         const WebAccount *a = accounts_->find (s->user);
         if (!a) { sessions_->close (s->token); s = nullptr; }
-        else s->role = a->role;
+        else { s->role = a->role; s->allocation = a->allocation (); }
     }
     return s;
 }
@@ -287,7 +306,7 @@ Response Server::config (const Request &req)
         if (!can_set_up (req)) {
             Response r;
             r.status = 403;
-            r.body = message_page ("Configuration", "there is no admin account "
+            r.body = message_page ("Configuration", "there is no system account "
                 "yet; the first one can be made only from a browser on this "
                 "node's home network", head);
             return r;
@@ -296,9 +315,9 @@ Response Server::config (const Request &req)
         std::string name = req.form ("name"), pw = req.form ("password");
         if (pw != req.form ("password2"))
             return setup_page (req, "the two passwords are not the same");
-        if (std::string why = accounts_->add (name, pw, Role::admin); !why.empty ())
+        if (std::string why = accounts_->add (name, pw, Role::system); !why.empty ())
             return setup_page (req, why);
-        DN_WARN ("web configuration: first admin account {} made from {}",
+        DN_WARN ("web configuration: first system account {} made from {}",
                  name, req.peer);
         const Session &s = sessions_->open (*accounts_->find (name));
         Response r = Response::redirect ("/config");
@@ -388,11 +407,11 @@ Response Server::login_page (const Request &req, const std::string &error)
 
 Response Server::setup_page (const Request &req, const std::string &error)
 {
-    std::string b = "<div class=\"narrow\"><h1>First admin account</h1>\n"
+    std::string b = "<div class=\"narrow\"><h1>First system account</h1>\n"
         + notice ({}, error)
         + "<div class=\"card pad\"><p>There is no account for the configuration "
-          "pages yet.  Make the first admin account now; it can then add "
-          "others.  This page is offered only while there is no account, and "
+          "pages yet.  Make the first system account now: it may change "
+          "everything, and add zone admins and users.  This page is offered only while there is no account, and "
           "only to a browser on this node's home network.</p>"
           "<form method=\"post\" action=\"/config/setup\" class=\"stack\">"
         + input ("name", "Account name", "text", req.form ("name"),
@@ -423,10 +442,13 @@ Response Server::config_page (const Request &req, Session *s,
         r.body = message_page ("Not found", "no such configuration page", head);
         return r;
     }
-    const bool admin = s->role == Role::admin;
+    // admin: a system account, the only one that may change what is not
+    // a node's name or an account.
+    const bool admin = s->role == Role::system;
+    const WebAccount *acct = accounts_->find (s->user);
     const std::string here = req.path;
-    if (sec->admin_only && !admin) {
-        s->error = "only an admin account can see that";
+    if (s->role < sec->least) {
+        s->error = "only a zone admin or system account can see that";
         return Response::redirect ("/config");
     }
 
@@ -435,7 +457,7 @@ Response Server::config_page (const Request &req, Session *s,
     std::string b = "<div class=\"toolbar\"><h1>Configuration</h1></div>\n"
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
-        if (x.admin_only && !admin) continue;
+        if (s->role < x.least) continue;
         if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
         b += "<a href=\"/config";
         if (*x.slug) { b += "/"; b += x.slug; }
@@ -446,10 +468,26 @@ Response Server::config_page (const Request &req, Session *s,
         b += "</a>";
     }
     b += "</div>\n" + notice (note, error);
-    if (!admin && sec->slug != std::string ("password"))
-        b += "<p class=\"none\">You can look; changes need an admin account.</p>\n";
-
     const std::string section = sec->slug;
+    // What this account may change here, when that is not everything.
+    const std::string scope = acct ? acct->allocation () : std::string ();
+    if (!admin && section == "nodes") {
+        b += "<p class=\"none\">"
+           + std::string (scope.empty ()
+                 ? "You have no allocation yet, so you can look but not change names; "
+                   "ask a zone admin or system account for one."
+                 : s->role == Role::zone
+                 ? "You can change the names of nodes in area" + std::string (
+                       acct->areas.size () == 1 ? " " : "s ") + escape (scope) + "."
+                 : "You can change the names of nodes in " + escape (scope) + ".")
+           + "</p>\n";
+    } else if (!admin && section == "accounts") {
+        b += "<p class=\"none\">You can add and look after users with ranges in area"
+           + std::string (acct && acct->areas.size () == 1 ? " " : "s ") + escape (scope)
+           + ".</p>\n";
+    } else if (!admin && section != "password") {
+        b += "<p class=\"none\">You can look; changes here need a system account.</p>\n";
+    }
 
     if (section.empty ()) {
         // ------------------------------------------------------ overview
@@ -495,7 +533,7 @@ Response Server::config_page (const Request &req, Session *s,
         b += "</section>\n</div>\n";
     } else if (section == "nodes") {
         // --------------------------------------------------------- nodes
-        if (admin)
+        if (admin || (acct && !scope.empty ()))
             b += "<section class=\"card pad\"><h2 class=\"entity\">Set a name</h2>"
                + form_open (here, "set", s)
                + input ("address", "Address", "text", {}, "placeholder=\"29.151\" required")
@@ -514,7 +552,7 @@ Response Server::config_page (const Request &req, Session *s,
             for (const auto &[id, name] : live_->node_names ()) {
                 std::string addr = Nodeid (id).str ();
                 b += "<tr><td>" + escape (addr) + "</td><td>" + escape (name) + "</td><td>";
-                if (admin)
+                if (acct && may_name (*acct, Nodeid (id)).empty ())
                     b += form_open (here, "remove", s, "inline")
                        + "<input type=\"hidden\" name=\"address\" value=\"" + escape (addr)
                        + "\"><button class=\"btn small ghost\">Remove name</button></form>";
@@ -819,7 +857,7 @@ Response Server::config_page (const Request &req, Session *s,
                 const std::string addr = node_->nicenode ().id.str ();
                 const std::string area = std::to_string (barea);
                 const std::string who = escape (t.owner);
-                // The token as the steps show it: itself, for an admin.
+                // The token as the steps show it: itself, for a system account.
                 const bool can_see = admin && !t.token.empty ();
                 const std::string tok = can_see ? escape (t.token) : std::string ("TOKEN");
                 // The address the next system will get, for the examples.
@@ -850,7 +888,7 @@ Response Server::config_page (const Request &req, Session *s,
                 if (can_see)
                     b += "<pre class=\"code token\">" + tok + "</pre>";
                 else if (!admin)
-                    b += "<p class=\"none\">Only an admin can see the token.</p>";
+                    b += "<p class=\"none\">Only a system account can see the token.</p>";
                 else
                     b += "<p class=\"none\">Not kept: this token was made before tokens "
                          "were kept.  Revoke it and make a new one to see it here.</p>";
@@ -995,39 +1033,87 @@ Response Server::config_page (const Request &req, Session *s,
         }
     } else if (section == "accounts") {
         // ------------------------------------------------------ accounts
+        // A system account sees and changes every account; a zone admin
+        // the users in its areas, and itself, unchangeable here.
+        auto role_select = [] (Role now) {
+            std::string h = "<select name=\"role\">";
+            for (Role r : { Role::user, Role::zone, Role::system }) {
+                h += "<option value=\"";
+                h += role_name (r);
+                h += "\"";
+                if (r == now) h += " selected";
+                h += ">";
+                h += role_title (r);
+                h += "</option>";
+            }
+            return h + "</select>";
+        };
+        auto hidden_name = [] (const std::string &n) {
+            return "<input type=\"hidden\" name=\"name\" value=\"" + escape (n) + "\">";
+        };
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Web</span>Accounts</h2></div>"
              "<table class=\"list\"><thead><tr><th>Account</th><th>Role</th>"
-             "<th>Change role</th><th>New password</th><th></th></tr></thead><tbody>";
+             "<th>Allocation</th><th>Change</th><th>New password</th><th></th></tr>"
+             "</thead><tbody>";
         for (const WebAccount &a : accounts_->all ()) {
-            Role flip = a.role == Role::admin ? Role::viewer : Role::admin;
-            b += "<tr><td>" + escape (a.name) + (a.name == s->user ? " <span class=\"none\">(you)</span>" : "")
-               + "</td><td>" + badge (role_name (a.role)) + "</td><td>"
-               + form_open (here, "role", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name) + "\">"
-                 "<input type=\"hidden\" name=\"role\" value=\"" + role_name (flip) + "\">"
-                 "<button class=\"btn small ghost\">Make " + role_name (flip) + "</button></form>"
-                 "</td><td>"
-               + form_open (here, "reset", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name) + "\">"
-                 "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
-                 "autocomplete=\"new-password\" required>"
-                 "<button class=\"btn small ghost\">Set</button></form></td><td>"
-               + form_open (here, "remove", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name)
-               + "\"><button class=\"btn small danger\">Remove</button></form></td></tr>";
+            const bool mine = a.name == s->user;
+            const bool may = acct && acct->manages (a);
+            if (!admin && !may && !mine) continue;
+            b += "<tr><td>" + escape (a.name)
+               + (mine ? " <span class=\"none\">(you)</span>" : "")
+               + "</td><td>" + badge (role_title (a.role)) + "</td><td class=\"dir\">"
+               + (a.allocation ().empty ()
+                    ? std::string (a.role == Role::system ? "everything"
+                                                          : "<span class=\"none\">none</span>")
+                    : escape (a.allocation ()))
+               + "</td><td>";
+            if (may) {
+                b += form_open (here, "role", s, "inline") + hidden_name (a.name)
+                   + (admin ? role_select (a.role)
+                            : std::string ("<input type=\"hidden\" name=\"role\" value=\"user\">"))
+                   + "<input type=\"text\" name=\"allocation\" value=\""
+                   + escape (a.allocation ()) + "\" placeholder=\""
+                   + (admin ? "1,2 or 1.100-1.200" : "1.100-1.200") + "\">"
+                     "<button class=\"btn small ghost\">Save</button></form>";
+            }
+            b += "</td><td>";
+            if (may)
+                b += form_open (here, "reset", s, "inline") + hidden_name (a.name)
+                   + "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
+                     "autocomplete=\"new-password\" required>"
+                     "<button class=\"btn small ghost\">Set</button></form>";
+            b += "</td><td>";
+            // A system account may remove itself, while another remains.
+            if (may || (admin && mine))
+                b += form_open (here, "remove", s, "inline") + hidden_name (a.name)
+                   + "<button class=\"btn small danger\">Remove</button></form>";
+            b += "</td></tr>";
         }
         b += "</tbody></table></section>\n"
-             "<section class=\"card wide pad\"><h2 class=\"entity\">Add an account</h2>"
+             "<section class=\"card wide pad\"><h2 class=\"entity\">Add "
+           + std::string (admin ? "an account" : "a user") + "</h2>"
            + form_open (here, "add", s)
            + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
            + input ("password", "Password", "password", {},
                     "autocomplete=\"new-password\" required")
-           + "<label><span>Role</span><select name=\"role\"><option value=\"viewer\">"
-             "viewer</option><option value=\"admin\">admin</option></select></label>"
-             "<button class=\"btn\">Add</button></form>"
-             "<p class=\"none small\">An admin may change the configuration and the "
-             "accounts; a viewer may look.</p></section>\n";
+           + (admin ? "<label><span>Role</span>" + role_select (Role::user) + "</label>"
+                    : std::string ("<input type=\"hidden\" name=\"role\" value=\"user\">"))
+           + input ("allocation", admin ? "Allocation" : "Range", "text", {},
+                    admin ? "placeholder=\"1,2 or 1.100-1.200\""
+                          : "placeholder=\"1.100-1.200\" required")
+           + "<button class=\"btn\">Add</button></form>"
+             "<p class=\"none small\">"
+           + std::string (admin
+                ? "A <b>system</b> account may change everything. A <b>zone admin</b> "
+                  "looks after one or more areas (allocation <code>1,2</code>): the "
+                  "names of nodes there, and the users in them. A <b>user</b> has one "
+                  "or more ranges of addresses (<code>1.100-1.200, 1.300-310</code>) "
+                  "and names the nodes in them. Users' ranges do not overlap."
+                : "A user has one or more ranges of addresses in your areas "
+                  "(<code>1.100-1.200, 1.300-310</code>) and names the nodes in "
+                  "them. Users' ranges do not overlap.")
+           + "</p></section>\n";
     } else if (section == "password") {
         // ------------------------------------------------------ password
         b += "<div class=\"narrow\"><section class=\"card pad\">"
@@ -1053,7 +1139,8 @@ Response Server::config_post (const Request &req, Session *s)
 {
     const std::string here = req.path;
     const std::string action = req.form ("action");
-    const bool admin = s->role == Role::admin;
+    const bool admin = s->role == Role::system;
+    const WebAccount *me = accounts_->find (s->user);   // signed_in saw it
     std::string error, note;
 
     if (here == "/config/password" && action == "password") {
@@ -1063,8 +1150,83 @@ Response Server::config_post (const Request &req, Session *s)
             error = "the two new passwords are not the same";
         else if ((error = accounts_->set_password (s->user, req.form ("password"))).empty ())
             note = "Your password is changed.";
+    } else if (here == "/config/nodes" && me) {
+        // Anyone, inside their allocation.
+        Nodeid id;
+        try { id = Nodeid::parse (trim (req.form ("address"))); }
+        catch (const std::exception &e) { error = e.what (); }
+        if (error.empty ()) error = may_name (*me, id);
+        if (error.empty () && action == "set") {
+            // A name moves from whichever node had it: not from one
+            // outside the allocation.
+            std::string name = WebAccounts::normal (trim (req.form ("name")));
+            if (const Nodeinfo *had = name.empty () ? nullptr : node_->find_node (name);
+                had && had->id != id && !may_name (*me, had->id).empty ())
+                error = name + " is the name of " + had->id.str ()
+                      + ", which is outside your allocation";
+            if (error.empty ()) error = live_->set_node_name (req.form ("address"), req.form ("name"));
+            if (error.empty ()) note = "Node " + req.form ("address") + " is now named.";
+        } else if (error.empty () && action == "remove") {
+            error = live_->remove_node_name (req.form ("address"));
+            if (error.empty ()) note = "The name of " + req.form ("address") + " is removed.";
+        } else if (error.empty ()) {
+            error = "unknown change";
+        }
+    } else if (here == "/config/accounts" && me && s->role >= Role::zone) {
+        // A system account, any account; a zone admin, the users in its
+        // areas, and only as users.
+        std::string name = req.form ("name");
+        const WebAccount *them = accounts_->find (name);
+        Role role = Role::user;
+        Allocation alloc;
+        if (action == "add" || action == "role") {
+            auto r = parse_role (req.form ("role"));
+            if (!r) error = "no such role";
+            else role = *r;
+            if (error.empty ())
+                alloc = parse_allocation (role, req.form ("allocation"), error);
+            if (error.empty () && !admin) {
+                if (role != Role::user)
+                    error = "a zone admin may make only users";
+                else if (alloc.ranges.empty ())
+                    error = "give the user a range in your areas, as 1.100-1.200";
+                for (const AddressRange &rg : alloc.ranges)
+                    if (error.empty () && !me->covers (rg))
+                        error = rg.str () + " is outside your areas";
+            }
+        }
+        if (error.empty () && action != "add" && !admin && !(them && me->manages (*them)))
+            error = "only a system account can change " + WebAccounts::normal (name);
+        if (!error.empty ()) {
+            // Said already.
+        } else if (action == "add") {
+            error = accounts_->add (name, req.form ("password"), role, alloc);
+            if (error.empty ()) note = "Account added.";
+        } else if (action == "remove") {
+            error = accounts_->remove (name);
+            if (error.empty ()) {
+                sessions_->close_user (WebAccounts::normal (name));
+                note = "Account removed.";
+                // Removing yourself signs you out.
+                if (!sessions_->find (s->token)) return Response::redirect ("/login");
+            }
+        } else if (action == "role") {
+            error = accounts_->set_role (name, role, alloc);
+            if (error.empty ()) note = "Account changed.";
+        } else if (action == "reset") {
+            error = accounts_->set_password (name, req.form ("password"));
+            if (error.empty ()) {
+                // Whoever was signed in with the old password is not any more,
+                // unless it is the one doing it.
+                if (WebAccounts::normal (name) != s->user)
+                    sessions_->close_user (WebAccounts::normal (name));
+                note = "Password set.";
+            }
+        } else {
+            error = "unknown change";
+        }
     } else if (!admin) {
-        error = "only an admin account can change that";
+        error = "only a system account can change that";
     } else if (here == "/config" && action == "restart") {
         error = live_->restart ();
         if (error.empty ()) {
@@ -1076,14 +1238,6 @@ Response Server::config_post (const Request &req, Session *s)
             r.body = page (node_->name () + " \xc2\xb7 Restarting",
                            site_head (node_, "config"), b);
             return r;
-        }
-    } else if (here == "/config/nodes") {
-        if (action == "set") {
-            error = live_->set_node_name (req.form ("address"), req.form ("name"));
-            if (error.empty ()) note = "Node " + req.form ("address") + " is now named.";
-        } else if (action == "remove") {
-            error = live_->remove_node_name (req.form ("address"));
-            if (error.empty ()) note = "The name of " + req.form ("address") + " is removed.";
         }
     } else if (here == "/config/circuits") {
         if (action == "add") {
@@ -1148,34 +1302,6 @@ Response Server::config_post (const Request &req, Session *s)
             try { id = static_cast<unsigned> (std::stoul (req.form ("id"))); } catch (...) {}
             error = dhcp_->tokens ().revoke (id);
             if (error.empty ()) note = "Token revoked.";
-        }
-    } else if (here == "/config/accounts") {
-        std::string name = req.form ("name");
-        if (action == "add") {
-            error = accounts_->add (name, req.form ("password"),
-                                    req.form ("role") == "admin" ? Role::admin : Role::viewer);
-            if (error.empty ()) note = "Account added.";
-        } else if (action == "remove") {
-            error = accounts_->remove (name);
-            if (error.empty ()) {
-                sessions_->close_user (WebAccounts::normal (name));
-                note = "Account removed.";
-                // Removing yourself signs you out.
-                if (!sessions_->find (s->token)) return Response::redirect ("/login");
-            }
-        } else if (action == "role") {
-            error = accounts_->set_role (name, req.form ("role") == "admin"
-                                               ? Role::admin : Role::viewer);
-            if (error.empty ()) note = "Role changed.";
-        } else if (action == "reset") {
-            error = accounts_->set_password (name, req.form ("password"));
-            if (error.empty ()) {
-                // Whoever was signed in with the old password is not any more,
-                // unless it is the admin doing it.
-                if (WebAccounts::normal (name) != s->user)
-                    sessions_->close_user (WebAccounts::normal (name));
-                note = "Password set.";
-            }
         }
     } else {
         error = "unknown change";

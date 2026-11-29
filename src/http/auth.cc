@@ -86,7 +86,175 @@ bool same_secret (const std::string &a, const std::string &b) noexcept
 
 const char *role_name (Role r) noexcept
 {
-    return r == Role::admin ? "admin" : "viewer";
+    switch (r) {
+    case Role::system: return "system";
+    case Role::zone:   return "zone";
+    case Role::user:   break;
+    }
+    return "user";
+}
+
+const char *role_title (Role r) noexcept
+{
+    switch (r) {
+    case Role::system: return "System";
+    case Role::zone:   return "Zone admin";
+    case Role::user:   break;
+    }
+    return "User";
+}
+
+std::optional<Role> parse_role (const std::string &raw)
+{
+    std::string s = raw;
+    for (char &c : s) c = static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
+    if (s == "system" || s == "admin") return Role::system;
+    if (s == "zone" || s == "zone admin" || s == "zoneadmin") return Role::zone;
+    if (s == "user" || s == "viewer") return Role::user;
+    return std::nullopt;
+}
+
+// ----------------------------------------------------------- allocations
+
+std::string AddressRange::str () const
+{
+    return first == last ? first.str () : first.str () + "-" + last.str ();
+}
+
+bool WebAccount::covers (Nodeid a) const noexcept
+{
+    switch (role) {
+    case Role::system:
+        return true;
+    case Role::zone:
+        return std::find (areas.begin (), areas.end (), a.area ()) != areas.end ();
+    case Role::user:
+        for (const AddressRange &r : ranges)
+            if (r.contains (a)) return true;
+        return false;
+    }
+    return false;
+}
+
+bool WebAccount::covers (const AddressRange &r) const noexcept
+{
+    switch (role) {
+    case Role::system:
+        return true;
+    case Role::zone:
+        return covers (r.first);        // a range is inside one area
+    case Role::user:
+        for (const AddressRange &mine : ranges)
+            if (mine.contains (r.first) && mine.contains (r.last)) return true;
+        return false;
+    }
+    return false;
+}
+
+bool WebAccount::manages (const WebAccount &other) const noexcept
+{
+    if (other.name == name) return false;
+    if (role == Role::system) return true;
+    if (role != Role::zone || other.role != Role::user || other.ranges.empty ())
+        return false;
+    for (const AddressRange &r : other.ranges)
+        if (!covers (r)) return false;
+    return true;
+}
+
+std::string WebAccount::allocation () const
+{
+    std::string out;
+    if (role == Role::zone) {
+        for (unsigned a : areas) {
+            if (!out.empty ()) out += ",";
+            out += std::to_string (a);
+        }
+    } else if (role == Role::user) {
+        for (const AddressRange &r : ranges) {
+            if (!out.empty ()) out += ",";
+            out += r.str ();
+        }
+    }
+    return out;
+}
+
+Allocation parse_allocation (Role role, const std::string &text, std::string &why)
+{
+    Allocation out;
+    why.clear ();
+    if (role == Role::system) return out;
+    // Items separated by commas or spaces.
+    std::vector<std::string> items;
+    std::string cur;
+    for (char c : text) {
+        if (c == ',' || std::isspace (static_cast<unsigned char> (c))) {
+            if (!cur.empty ()) items.push_back (cur);
+            cur.clear ();
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty ()) items.push_back (cur);
+    if (items.size () > 32) { why = "at most 32 areas or ranges"; return {}; }
+
+    for (const std::string &it : items) {
+        if (role == Role::zone) {
+            unsigned a = 0;
+            bool digits = !it.empty () && it.size () <= 2;
+            for (char c : it) digits = digits && std::isdigit (static_cast<unsigned char> (c));
+            if (digits) a = static_cast<unsigned> (std::stoul (it));
+            if (!digits || a < 1 || a > 63) {
+                why = "\"" + it + "\" is not an area: a zone admin's areas are numbers 1 to 63";
+                return {};
+            }
+            if (std::find (out.areas.begin (), out.areas.end (), a) == out.areas.end ())
+                out.areas.push_back (a);
+            continue;
+        }
+        // A user's: FIRST-LAST, or one address.  LAST may be just a
+        // node number, in FIRST's area.
+        AddressRange r;
+        try {
+            auto dash = it.find ('-');
+            std::string a = it.substr (0, dash);
+            if (a.find ('.') == std::string::npos) throw std::invalid_argument ("x");
+            r.first = Nodeid::parse (a);
+            if (dash == std::string::npos) {
+                r.last = r.first;
+            } else {
+                std::string b = it.substr (dash + 1);
+                if (b.find ('.') == std::string::npos)
+                    b = std::to_string (r.first.area ()) + "." + b;
+                r.last = Nodeid::parse (b);
+            }
+        } catch (const std::exception &) {
+            why = "\"" + it + "\" is not a range: write it as 1.100-1.200, 1.100-200 or 1.5";
+            return {};
+        }
+        if (r.first.area () < 1 || r.first.tid () < 1) {
+            why = "\"" + it + "\": addresses start at 1.1";
+            return {};
+        }
+        if (r.first.area () != r.last.area ()) {
+            why = "\"" + it + "\": a range is inside one area";
+            return {};
+        }
+        if (r.last < r.first) {
+            why = "\"" + it + "\": the range runs from low to high";
+            return {};
+        }
+        for (const AddressRange &o : out.ranges)
+            if (o.overlaps (r)) {
+                why = "\"" + it + "\" overlaps " + o.str ();
+                return {};
+            }
+        out.ranges.push_back (r);
+    }
+    std::sort (out.areas.begin (), out.areas.end ());
+    std::sort (out.ranges.begin (), out.ranges.end (),
+               [] (const AddressRange &a, const AddressRange &b) { return a.first < b.first; });
+    return out;
 }
 
 // ------------------------------------------------------------- accounts
@@ -99,10 +267,19 @@ WebAccounts::WebAccounts (std::string path) : path_ (std::move (path))
         if (auto h = raw.find ('#'); h != std::string::npos) raw.erase (h);
         std::istringstream in (raw);
         WebAccount a;
-        std::string role;
+        std::string role, alloc;
         if (!(in >> a.name >> role >> a.hash)) continue;
+        in >> alloc;
         a.name = upper (a.name);
-        a.role = role == "admin" ? Role::admin : Role::viewer;
+        // Anything unknown gets the least: a user with nothing to change.
+        a.role = parse_role (role).value_or (Role::user);
+        std::string why;
+        Allocation al = parse_allocation (a.role, alloc, why);
+        if (!why.empty ())
+            DN_WARN ("web configuration: account {} in {}: {}; it has no allocation",
+                     a.name, path_, why);
+        a.areas = std::move (al.areas);
+        a.ranges = std::move (al.ranges);
         accounts_.push_back (std::move (a));
     }
 }
@@ -147,31 +324,53 @@ std::string WebAccounts::check_password (const std::string &password)
     return {};
 }
 
+std::string WebAccounts::check_allocation (const std::string &name, Role role,
+                                           const Allocation &alloc) const
+{
+    if (role == Role::zone && alloc.areas.empty ())
+        return "a zone admin needs at least one area";
+    if (role != Role::user) return {};
+    for (const WebAccount &o : accounts_) {
+        if (o.name == name || o.role != Role::user) continue;
+        for (const AddressRange &r : alloc.ranges)
+            for (const AddressRange &theirs : o.ranges)
+                if (r.overlaps (theirs))
+                    return r.str () + " overlaps " + theirs.str () + ", which is "
+                         + o.name + "'s";
+    }
+    return {};
+}
+
 std::string WebAccounts::add (const std::string &raw, const std::string &password,
-                              Role role)
+                              Role role, const Allocation &alloc)
 {
     std::string name = upper (raw);
     if (std::string why = check_name (name); !why.empty ()) return why;
     if (find (name)) return "there is already an account " + name;
     if (std::string why = check_password (password); !why.empty ()) return why;
+    if (std::string why = check_allocation (name, role, alloc); !why.empty ()) return why;
     std::string hash = dap::hash_password (password);
     if (hash.size () < 13) return "could not hash that password";
-    accounts_.push_back ({ name, role, hash });
+    WebAccount a { name, role, hash, {}, {} };
+    if (role == Role::zone) a.areas = alloc.areas;
+    if (role == Role::user) a.ranges = alloc.ranges;
+    accounts_.push_back (a);
     if (std::string err = save (); !err.empty ()) {
         accounts_.pop_back ();
         return err;
     }
-    DN_INFO ("web configuration: account {} added ({})", name, role_name (role));
+    DN_INFO ("web configuration: account {} added ({}{}{})", name, role_name (role),
+             a.allocation ().empty () ? "" : " ", a.allocation ());
     return {};
 }
 
 std::string WebAccounts::normal (const std::string &name) { return upper (name); }
 
-std::size_t WebAccounts::admins () const
+std::size_t WebAccounts::systems () const
 {
     return static_cast<std::size_t> (std::count_if (
         accounts_.begin (), accounts_.end (),
-        [] (const WebAccount &a) { return a.role == Role::admin; }));
+        [] (const WebAccount &a) { return a.role == Role::system; }));
 }
 
 std::string WebAccounts::remove (const std::string &raw)
@@ -180,8 +379,8 @@ std::string WebAccounts::remove (const std::string &raw)
     auto it = std::find_if (accounts_.begin (), accounts_.end (),
                             [&] (const WebAccount &a) { return a.name == name; });
     if (it == accounts_.end ()) return "there is no account " + name;
-    if (it->role == Role::admin && admins () == 1)
-        return "that is the last admin account";
+    if (it->role == Role::system && systems () == 1)
+        return "that is the last system account";
     WebAccount gone = *it;
     accounts_.erase (it);
     if (std::string err = save (); !err.empty ()) {
@@ -192,20 +391,26 @@ std::string WebAccounts::remove (const std::string &raw)
     return {};
 }
 
-std::string WebAccounts::set_role (const std::string &raw, Role role)
+std::string WebAccounts::set_role (const std::string &raw, Role role,
+                                   const Allocation &alloc)
 {
     std::string name = upper (raw);
     for (WebAccount &a : accounts_) {
         if (a.name != name) continue;
-        if (a.role == Role::admin && role != Role::admin && admins () == 1)
-            return "that is the last admin account";
-        Role was = a.role;
+        if (a.role == Role::system && role != Role::system && systems () == 1)
+            return "that is the last system account";
+        if (std::string why = check_allocation (name, role, alloc); !why.empty ())
+            return why;
+        WebAccount was = a;
         a.role = role;
+        a.areas = role == Role::zone ? alloc.areas : std::vector<unsigned> {};
+        a.ranges = role == Role::user ? alloc.ranges : std::vector<AddressRange> {};
         if (std::string err = save (); !err.empty ()) {
-            a.role = was;
+            a = was;
             return err;
         }
-        DN_INFO ("web configuration: account {} is now {}", name, role_name (role));
+        DN_INFO ("web configuration: account {} is now {}{}{}", name, role_name (role),
+                 a.allocation ().empty () ? "" : " ", a.allocation ());
         return {};
     }
     return "there is no account " + name;
@@ -238,9 +443,16 @@ std::string WebAccounts::save ()
     o << "# web-users -- accounts for the web configuration pages.\n"
          "# decnetd writes this file.\n"
          "#\n"
-         "# name    role    password hash\n";
-    for (const WebAccount &a : accounts_)
-        o << a.name << " " << role_name (a.role) << " " << a.hash << "\n";
+         "#\n"
+         "# role is system, zone (a zone admin, for the areas listed) or user\n"
+         "# (for the address ranges listed).\n"
+         "#\n"
+         "# name    role    password hash    allocation\n";
+    for (const WebAccount &a : accounts_) {
+        o << a.name << " " << role_name (a.role) << " " << a.hash;
+        if (std::string al = a.allocation (); !al.empty ()) o << " " << al;
+        o << "\n";
+    }
     return write_file_atomic (path_, o.str (), 0600);
 }
 
@@ -254,6 +466,7 @@ const Session &Sessions::open (const WebAccount &who)
     s.csrf = random_token ();
     s.user = who.name;
     s.role = who.role;
+    s.allocation = who.allocation ();
     s.created = s.used = std::chrono::steady_clock::now ();
     auto [it, ok] = by_token_.emplace (s.token, std::move (s));
     return it->second;

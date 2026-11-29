@@ -2,12 +2,26 @@
 //
 // Web accounts, kept in <state>/web-users, one per line:
 //
-//     # name    role     password hash
-//     RICHARD   admin    $y$j9T$...
-//     ALICE     viewer   $y$j9T$...
+//     # name    role     password hash   allocation
+//     RICHARD   system   $y$j9T$...
+//     ALICE     zone     $y$j9T$...      1,2
+//     BOB       user     $y$j9T$...      1.100-1.200,1.300-1.310
 //
-// An admin may change the configuration and manage accounts; a viewer may
-// look at the configuration pages.  The monitoring pages need no account.
+// Three roles, following how DECnet addresses are handed out:
+//
+//   system     the whole node: circuits, shares, DECDHCP, restart, every
+//              name and every account.
+//   zone       a zone admin, for one or more areas (1.*, 2.*): names of
+//              nodes in them, and the users whose ranges lie in them,
+//              who they may make, remove and allocate.
+//   user       one or more ranges of addresses inside an area
+//              (1.100-1.200): names of the nodes in them.
+//
+// Users' ranges never overlap: each address belongs to one user at most.
+// Every account may see every page, monitoring and configuration; the
+// allocation only limits what it may change.  Lines written before the
+// roles were these read "admin" as system and "viewer" as a user with no
+// range.
 //
 // A login makes a session: a random token in a cookie, which the server
 // keeps in memory, with a second random token every form must carry back
@@ -18,6 +32,8 @@
 
 #ifndef DECNET_HTTP_AUTH_H
 #define DECNET_HTTP_AUTH_H
+
+#include "decnet/common/types.h"
 
 #include <chrono>
 #include <map>
@@ -33,14 +49,53 @@ std::string random_token (std::size_t bytes = 24);
 // Compare without stopping at the first difference.
 bool same_secret (const std::string &a, const std::string &b) noexcept;
 
-enum class Role { viewer, admin };
+// In order of reach: a higher role may do whatever a lower one may.
+enum class Role { user, zone, system };
+// As written in the file and in forms: "system", "zone", "user".
 const char *role_name (Role r) noexcept;
+// As shown on the pages: "System", "Zone admin", "User".
+const char *role_title (Role r) noexcept;
+// A role as a form or the file gives it, the old names too.
+std::optional<Role> parse_role (const std::string &s);
+
+// Addresses first to last, inclusive, in one area.
+struct AddressRange {
+    Nodeid first, last;
+    bool contains (Nodeid a) const noexcept { return first <= a && a <= last; }
+    bool overlaps (const AddressRange &o) const noexcept
+    { return first <= o.last && o.first <= last; }
+    // "1.100-1.200", or "1.5" for one address.
+    std::string str () const;
+};
 
 struct WebAccount {
     std::string name;                   // upper case
-    Role        role = Role::viewer;
+    Role        role = Role::user;
     std::string hash;
+    std::vector<unsigned>     areas;    // a zone admin's
+    std::vector<AddressRange> ranges;   // a user's
+
+    // May this account change things about the node at a?
+    bool covers (Nodeid a) const noexcept;
+    // Does this account look after other: a system account every other
+    // account, a zone admin each user with a range, all of it in the
+    // zone admin's areas.
+    bool manages (const WebAccount &other) const noexcept;
+    // Does r lie inside what this account covers?
+    bool covers (const AddressRange &r) const noexcept;
+    // As written: "1,2", "1.100-1.200,1.300-1.310", or empty.
+    std::string allocation () const;
 };
+
+// An allocation as typed for role: areas ("1, 2") for a zone admin,
+// ranges for a user ("1.100-1.200, 1.300-310, 1.5"; the last address may
+// leave out the area).  Nothing for system.  Empty and why set if it is
+// not one.
+struct Allocation {
+    std::vector<unsigned>     areas;
+    std::vector<AddressRange> ranges;
+};
+Allocation parse_allocation (Role role, const std::string &text, std::string &why);
 
 class WebAccounts {
 public:
@@ -54,15 +109,19 @@ public:
     std::optional<WebAccount> check (const std::string &name,
                                      const std::string &password) const;
 
-    // Each returns empty when done and saved, or why not.
+    // Each returns empty when done and saved, or why not.  A zone admin
+    // needs at least one area.  A user's ranges may not overlap another
+    // user's.
     std::string add (const std::string &name, const std::string &password,
-                     Role role);
+                     Role role, const Allocation &alloc = {});
     std::string remove (const std::string &name);
-    std::string set_role (const std::string &name, Role role);
+    std::string set_role (const std::string &name, Role role,
+                          const Allocation &alloc = {});
     std::string set_password (const std::string &name,
                               const std::string &password);
 
-    std::size_t admins () const;
+    // How many system accounts: the last one may not go.
+    std::size_t systems () const;
 
     // An account name as stored: upper case.
     static std::string normal (const std::string &name);
@@ -71,6 +130,9 @@ private:
     std::string save ();
     static std::string check_name (const std::string &name);
     static std::string check_password (const std::string &password);
+    // Why role and alloc will not do for account name, or empty.
+    std::string check_allocation (const std::string &name, Role role,
+                                  const Allocation &alloc) const;
 
     std::string             path_;
     std::vector<WebAccount> accounts_;
@@ -80,7 +142,8 @@ struct Session {
     std::string token;                  // the cookie
     std::string csrf;                   // what forms carry
     std::string user;
-    Role        role = Role::viewer;
+    Role        role = Role::user;
+    std::string allocation;             // as WebAccount::allocation says
     std::chrono::steady_clock::time_point created, used;
     // What the last change did, shown once on the page it returns to.
     std::string note, error;
