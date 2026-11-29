@@ -433,7 +433,7 @@ DN_TEST (web, every_page_needs_a_sign_in)
     for (const char *where : { "/", "/nodes", "/files", "/config", "/nosuchthing" }) {
         std::string body = s.serve (req ("GET", where, {}, boss)).body;
         DN_ASSERT (contains (body, "action=\"/logout\""));
-        DN_ASSERT (contains (body, "<span class=\"acct\">BOSS</span>"));
+        DN_ASSERT (contains (body, "title=\"Change your password\">BOSS</a>"));
     }
     // Not on the sign-in page, where nobody is in.
     DN_ASSERT (!contains (login.body, "/logout"));
@@ -556,8 +556,8 @@ DN_TEST (web, a_user_with_no_range_may_look_but_not_change)
     Node n (c);
     Server s (&n, 0, 1);
     std::string boss = setup_admin (s);
-    std::string csrf = csrf_of (s.serve (req ("GET", "/config/accounts", {}, boss)).body);
-    s.serve (req ("POST", "/config/accounts",
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts",
                   "action=add&name=eve&password=watching+you&role=viewer&csrf=" + csrf, boss));
 
     Response in = s.serve (req ("POST", "/login", "name=eve&password=watching+you"));
@@ -570,7 +570,7 @@ DN_TEST (web, a_user_with_no_range_may_look_but_not_change)
     s.serve (req ("POST", "/config/nodes", "action=set&address=1.5&name=EVE&csrf=" + ecsrf, eve));
     DN_ASSERT_EQ (n.nicenode (Nodeid::parse ("1.5")).name, std::string ("OLDNAM"));
     // Accounts are not even listed for a user.
-    Response acc = s.serve (req ("GET", "/config/accounts", {}, eve));
+    Response acc = s.serve (req ("GET", "/accounts", {}, eve));
     DN_ASSERT_EQ (acc.status, 303);
     DN_ASSERT (contains (s.serve (req ("GET", "/config", {}, eve)).body,
                          "only a zone admin or system account can see that"));
@@ -596,7 +596,7 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
     auto name_of = [&] (const char *a) { return n.nicenode (Nodeid::parse (a)).name; };
 
     // The system account makes a zone admin for area 1.
-    DN_ASSERT (contains (post (boss, "/config/accounts",
+    DN_ASSERT (contains (post (boss, "/accounts",
         "action=add&name=zed&password=long+enough&role=zone&allocation=1"), "Account added"));
     std::string zed = login ("zed", 1);
     DN_ASSERT (!zed.empty ());
@@ -616,36 +616,50 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
                          "only a system account can change that"));
 
     // Users in area 1 only, and only users.
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200"),
         "Account added"));
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=far&password=long+enough&role=user&allocation=2.100-200"),
         "outside your areas"));
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=zz&password=long+enough&role=zone&allocation=1"),
         "only users"));
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=nul&password=long+enough&role=user&allocation="),
         "give the user a range"));
-    std::string all = s.serve (req ("GET", "/config/accounts", {}, boss)).body;
+    std::string all = s.serve (req ("GET", "/accounts", {}, boss)).body;
     DN_ASSERT (!contains (all, "FAR<") && !contains (all, "ZZ<") && !contains (all, "NUL<"));
     // Not the system account, nor itself.
-    DN_ASSERT (contains (post (zed, "/config/accounts", "action=reset&name=boss&password=pwned+you"),
+    DN_ASSERT (contains (post (zed, "/accounts", "action=reset&name=boss&password=pwned+you"),
                          "only a system account can change BOSS"));
-    DN_ASSERT (contains (post (zed, "/config/accounts", "action=role&name=zed&role=zone&allocation=1,2"),
+    DN_ASSERT (contains (post (zed, "/accounts", "action=role&name=zed&role=zone&allocation=1,2"),
                          "may make only users"));
-    DN_ASSERT (contains (post (zed, "/config/accounts", "action=role&name=zed&role=user&allocation=1.1-1.9"),
+    DN_ASSERT (contains (post (zed, "/accounts", "action=role&name=zed&role=user&allocation=1.1-1.9"),
                          "only a system account can change ZED"));
     DN_ASSERT_EQ (s.serve (req ("GET", "/", {}, zed)).status, 200);    // still a zone admin
-    // Its page lists its users, not the system account.
-    std::string zpage = s.serve (req ("GET", "/config/accounts", {}, zed)).body;
+    // Its page lists its users, not the system account, under its area,
+    // with a form to add another there.
+    std::string zpage = s.serve (req ("GET", "/accounts", {}, zed)).body;
     DN_ASSERT (contains (zpage, "BOB"));
     DN_ASSERT (!contains (zpage, "BOSS"));
+    DN_ASSERT (contains (zpage, "Add a user in area 1"));
+    DN_ASSERT (!contains (zpage, "Add a user in area 2"));
+    DN_ASSERT (contains (zpage, "1.100-1.200"));
+    // And an Accounts tab to get there, for it and the system account.
+    DN_ASSERT (contains (zpage, "<a href=\"/accounts\" class=\"on\">Accounts</a>"));
+    DN_ASSERT (contains (s.serve (req ("GET", "/nodes", {}, boss)).body, "href=\"/accounts\""));
+    // The system account sees every area, and the system accounts.
+    std::string spage = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (contains (spage, "Add a user in area 1"));
+    DN_ASSERT (contains (spage, ">System</h2>"));
+    // The old address still gets there.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/accounts", {}, zed)), "Location"),
+                  std::string ("/accounts"));
     // It moves its user's range about inside its areas, not out of them.
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=role&name=bob&role=user&allocation=1.100-1.300"), "Account changed"));
-    DN_ASSERT (contains (post (zed, "/config/accounts",
+    DN_ASSERT (contains (post (zed, "/accounts",
         "action=role&name=bob&role=user&allocation=2.1-2.9"), "outside your areas"));
 
     // The user: names in its range.
@@ -667,13 +681,16 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
     std::string bpage = s.serve (req ("GET", "/config/nodes", {}, bob)).body;
     DN_ASSERT (contains (bpage, "value=\"1.151\""));
     DN_ASSERT (!contains (bpage, "value=\"1.5\""));
-    // No accounts page for a user.
-    DN_ASSERT_EQ (s.serve (req ("GET", "/config/accounts", {}, bob)).status, 303);
+    // No accounts page for a user, nor a tab for one.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/accounts", {}, bob)).status, 303);
+    DN_ASSERT (!contains (s.serve (req ("GET", "/nodes", {}, bob)).body, "href=\"/accounts\""));
+    // Its name in the header leads to its password.
+    DN_ASSERT (contains (bpage, "href=\"/config/password\""));
     // But every monitoring page.
     DN_ASSERT_EQ (s.serve (req ("GET", "/nodes", {}, bob)).status, 200);
 
     // A zone admin can take its user away.
-    DN_ASSERT (contains (post (zed, "/config/accounts", "action=remove&name=bob"), "Account removed"));
+    DN_ASSERT (contains (post (zed, "/accounts", "action=remove&name=bob"), "Account removed"));
     DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/", {}, bob)), "Location"), std::string ("/login"));
 }
 

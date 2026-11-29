@@ -55,7 +55,6 @@ constexpr Section sections[] = {
     { "circuits", "Circuits",  Role::user },
     { "shares",   "Shares",    Role::user },
     { "dhcp",     "DECDHCP",   Role::user },
-    { "accounts", "Accounts",  Role::zone },
     { "password", "Password",  Role::user },
 };
 
@@ -258,6 +257,14 @@ std::optional<Response> Server::sign_in_gate (const Request &req, Session *&who)
 
 Response Server::config (const Request &req)
 {
+    // The accounts were a configuration section, and are a page of their
+    // own now: old links still get there.
+    if (req.path == "/config/accounts") {
+        if (req.method != "POST") return Response::redirect ("/accounts");
+        Request moved = req;
+        moved.path = "/accounts";
+        return config (moved);
+    }
     const std::string head = site_head (node_, "config");
     if (!node_ || !node_->config ().web_config ())
         return Response { 404, "text/html; charset=utf-8",
@@ -381,6 +388,7 @@ Response Server::config (const Request &req)
     std::string note = std::move (s->note), error = std::move (s->error);
     s->note.clear ();
     s->error.clear ();
+    if (req.path == "/accounts") return accounts_page (req, s, note, error);
     return config_page (req, s, note, error);
 }
 
@@ -481,10 +489,6 @@ Response Server::config_page (const Request &req, Session *s,
                        acct->areas.size () == 1 ? " " : "s ") + escape (scope) + "."
                  : "You can change the names of nodes in " + escape (scope) + ".")
            + "</p>\n";
-    } else if (!admin && section == "accounts") {
-        b += "<p class=\"none\">You can add and look after users with ranges in area"
-           + std::string (acct && acct->areas.size () == 1 ? " " : "s ") + escape (scope)
-           + ".</p>\n";
     } else if (!admin && section != "password") {
         b += "<p class=\"none\">You can look; changes here need a system account.</p>\n";
     }
@@ -510,7 +514,10 @@ Response Server::config_page (const Request &req, Session *s,
                + std::to_string (live_->removed_circuits ().size ()) + " removed</td></tr>";
         }
         b += "<tr><th>Share users</th><td>" + escape (live_->users_path ())
-           + "</td></tr><tr><th>Accounts</th><td>" + std::to_string (accounts_->all ().size ())
+           + "</td></tr><tr><th>Accounts</th><td>"
+           + (s->role >= Role::zone
+                ? "<a href=\"/accounts\">" + std::to_string (accounts_->all ().size ()) + "</a>"
+                : std::to_string (accounts_->all ().size ()))
            + "</td></tr></table></section>\n";
         b += "<section class=\"card\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Waiting for</span>Restart</h2>";
@@ -1031,89 +1038,6 @@ Response Server::config_page (const Request &req, Session *s,
                      "</div></section>\n";
             }
         }
-    } else if (section == "accounts") {
-        // ------------------------------------------------------ accounts
-        // A system account sees and changes every account; a zone admin
-        // the users in its areas, and itself, unchangeable here.
-        auto role_select = [] (Role now) {
-            std::string h = "<select name=\"role\">";
-            for (Role r : { Role::user, Role::zone, Role::system }) {
-                h += "<option value=\"";
-                h += role_name (r);
-                h += "\"";
-                if (r == now) h += " selected";
-                h += ">";
-                h += role_title (r);
-                h += "</option>";
-            }
-            return h + "</select>";
-        };
-        auto hidden_name = [] (const std::string &n) {
-            return "<input type=\"hidden\" name=\"name\" value=\"" + escape (n) + "\">";
-        };
-        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-             "<span class=\"kind\">Web</span>Accounts</h2></div>"
-             "<table class=\"list\"><thead><tr><th>Account</th><th>Role</th>"
-             "<th>Allocation</th><th>Change</th><th>New password</th><th></th></tr>"
-             "</thead><tbody>";
-        for (const WebAccount &a : accounts_->all ()) {
-            const bool mine = a.name == s->user;
-            const bool may = acct && acct->manages (a);
-            if (!admin && !may && !mine) continue;
-            b += "<tr><td>" + escape (a.name)
-               + (mine ? " <span class=\"none\">(you)</span>" : "")
-               + "</td><td>" + badge (role_title (a.role)) + "</td><td class=\"dir\">"
-               + (a.allocation ().empty ()
-                    ? std::string (a.role == Role::system ? "everything"
-                                                          : "<span class=\"none\">none</span>")
-                    : escape (a.allocation ()))
-               + "</td><td>";
-            if (may) {
-                b += form_open (here, "role", s, "inline") + hidden_name (a.name)
-                   + (admin ? role_select (a.role)
-                            : std::string ("<input type=\"hidden\" name=\"role\" value=\"user\">"))
-                   + "<input type=\"text\" name=\"allocation\" value=\""
-                   + escape (a.allocation ()) + "\" placeholder=\""
-                   + (admin ? "1,2 or 1.100-1.200" : "1.100-1.200") + "\">"
-                     "<button class=\"btn small ghost\">Save</button></form>";
-            }
-            b += "</td><td>";
-            if (may)
-                b += form_open (here, "reset", s, "inline") + hidden_name (a.name)
-                   + "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
-                     "autocomplete=\"new-password\" required>"
-                     "<button class=\"btn small ghost\">Set</button></form>";
-            b += "</td><td>";
-            // A system account may remove itself, while another remains.
-            if (may || (admin && mine))
-                b += form_open (here, "remove", s, "inline") + hidden_name (a.name)
-                   + "<button class=\"btn small danger\">Remove</button></form>";
-            b += "</td></tr>";
-        }
-        b += "</tbody></table></section>\n"
-             "<section class=\"card wide pad\"><h2 class=\"entity\">Add "
-           + std::string (admin ? "an account" : "a user") + "</h2>"
-           + form_open (here, "add", s)
-           + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
-           + input ("password", "Password", "password", {},
-                    "autocomplete=\"new-password\" required")
-           + (admin ? "<label><span>Role</span>" + role_select (Role::user) + "</label>"
-                    : std::string ("<input type=\"hidden\" name=\"role\" value=\"user\">"))
-           + input ("allocation", admin ? "Allocation" : "Range", "text", {},
-                    admin ? "placeholder=\"1,2 or 1.100-1.200\""
-                          : "placeholder=\"1.100-1.200\" required")
-           + "<button class=\"btn\">Add</button></form>"
-             "<p class=\"none small\">"
-           + std::string (admin
-                ? "A <b>system</b> account may change everything. A <b>zone admin</b> "
-                  "looks after one or more areas (allocation <code>1,2</code>): the "
-                  "names of nodes there, and the users in them. A <b>user</b> has one "
-                  "or more ranges of addresses (<code>1.100-1.200, 1.300-310</code>) "
-                  "and names the nodes in them. Users' ranges do not overlap."
-                : "A user has one or more ranges of addresses in your areas "
-                  "(<code>1.100-1.200, 1.300-310</code>) and names the nodes in "
-                  "them. Users' ranges do not overlap.")
-           + "</p></section>\n";
     } else if (section == "password") {
         // ------------------------------------------------------ password
         b += "<div class=\"narrow\"><section class=\"card pad\">"
@@ -1130,6 +1054,229 @@ Response Server::config_page (const Request &req, Session *s,
 
     Response r;
     r.body = page (node_->name () + " \xc2\xb7 Configuration", head, b);
+    return r;
+}
+
+// ------------------------------------------------------------- accounts
+
+// The accounts, laid out the way DECnet addresses are handed out: the
+// system accounts, then each area with its zone admins and the users in
+// it, each with a form to add another there.  A zone admin sees only its
+// own areas.  The changes fold away under "Manage" on each row.
+Response Server::accounts_page (const Request &req, Session *s,
+                                const std::string &note, const std::string &error)
+{
+    (void) req;
+    const WebAccount *me = accounts_->find (s->user);
+    if (!me || s->role < Role::zone) {
+        s->error = "only a zone admin or system account can see that";
+        return Response::redirect ("/config");
+    }
+    const bool admin = s->role == Role::system;
+    const std::string here = "/accounts";
+
+    auto hidden = [] (const char *name, const std::string &v) {
+        return std::string ("<input type=\"hidden\" name=\"") + name + "\" value=\""
+             + escape (v) + "\">";
+    };
+    auto role_select = [] (Role now) {
+        std::string h = "<select name=\"role\">";
+        for (Role r : { Role::user, Role::zone, Role::system }) {
+            h += "<option value=\"";
+            h += role_name (r);
+            h += "\"";
+            if (r == now) h += " selected";
+            h += ">";
+            h += role_title (r);
+            h += "</option>";
+        }
+        return h + "</select>";
+    };
+    auto plural = [] (std::size_t n, const char *one, const char *many) {
+        return std::to_string (n) + " " + (n == 1 ? one : many);
+    };
+
+    // What can be done to a, folded away.
+    auto manage = [&] (const WebAccount &a) {
+        const bool may = me->manages (a);
+        const bool mine = a.name == s->user;
+        if (!may && !(admin && mine)) return std::string ();
+        std::string h = "<details class=\"manage\"><summary>Manage</summary>"
+                        "<div class=\"forms\">";
+        if (may) {
+            h += form_open (here, "role", s, "inline") + hidden ("name", a.name)
+               + (admin ? role_select (a.role) : hidden ("role", "user"))
+               + "<input type=\"text\" name=\"allocation\" value=\""
+               + escape (a.allocation ()) + "\" placeholder=\""
+               + (admin ? "29 or 29.100-29.199" : "29.100-29.199") + "\" aria-label=\"Allocation\">"
+                 "<button class=\"btn small ghost\">Save</button></form>"
+               + form_open (here, "reset", s, "inline") + hidden ("name", a.name)
+               + "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
+                 "autocomplete=\"new-password\" aria-label=\"New password\" required>"
+                 "<button class=\"btn small ghost\">Set password</button></form>";
+        }
+        // A system account may remove itself, while another remains.
+        h += form_open (here, "remove", s, "inline") + hidden ("name", a.name)
+           + "<button class=\"btn small danger\">Remove " + escape (a.name)
+           + "</button></form></div></details>";
+        return h;
+    };
+    auto name_cell = [&] (const WebAccount &a) {
+        return "<td>" + escape (a.name)
+             + (a.name == s->user ? " <span class=\"none\">(you)</span>" : "") + "</td>";
+    };
+    auto table_open = [] (const char *what) {
+        return std::string ("<table class=\"list\"><thead><tr><th>Account</th><th>Role</th><th>")
+             + what + "</th><th></th></tr></thead><tbody>";
+    };
+
+    // ------------------------------------------------------ the counts
+    std::size_t nsys = 0, nzone = 0, nuser = 0;
+    for (const WebAccount &a : accounts_->all ())
+        (a.role == Role::system ? nsys : a.role == Role::zone ? nzone : nuser)++;
+
+    std::string b = "<div class=\"toolbar\"><h1>Accounts</h1><span class=\"counts\">";
+    if (admin)
+        b += plural (nsys, "system account", "system accounts") + " \xc2\xb7 "
+           + plural (nzone, "zone admin", "zone admins") + " \xc2\xb7 "
+           + plural (nuser, "user", "users");
+    else
+        b += std::string ("Zone admin for area") + (me->areas.size () == 1 ? " " : "s ")
+           + escape (me->allocation ());
+    b += "</span></div>\n" + notice (note, error);
+
+    // ------------------------------------------- a new account, at top
+    if (admin) {
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">New</span>Account</h2></div><div class=\"pad\">"
+           + form_open (here, "add", s)
+           + "<label><span>Role</span>" + role_select (Role::zone) + "</label>"
+           + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
+           + input ("password", "Password", "password", {},
+                    "autocomplete=\"new-password\" required")
+           + input ("allocation", "Allocation", "text", {}, "placeholder=\"29 or 29.100-29.199\"")
+           + "<button class=\"btn\">Add</button></form>"
+             "<p class=\"none small\">A <b>zone admin</b>'s allocation is its areas "
+             "(<code>29</code>, <code>29,30</code>); a <b>user</b>'s is its ranges "
+             "(<code>29.100-199</code>). A <b>system</b> account needs none. Users "
+             "are easiest added from their area below.</p></div></section>\n";
+    }
+
+    // ---------------------------------------------- system accounts
+    if (admin) {
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">Everything</span>System</h2><span class=\"meta\">"
+           + plural (nsys, "account", "accounts") + "</span></div>"
+           + table_open ("Allocation");
+        for (const WebAccount &a : accounts_->all ())
+            if (a.role == Role::system)
+                b += "<tr>" + name_cell (a) + "<td>" + badge (role_title (a.role))
+                   + "</td><td class=\"addr\">the whole node</td><td>" + manage (a)
+                   + "</td></tr>";
+        b += "</tbody></table></section>\n";
+    }
+
+    // ---------------------------------------------------- each area
+    std::set<unsigned> areas;
+    if (admin) {
+        for (const WebAccount &a : accounts_->all ()) {
+            for (unsigned z : a.areas) areas.insert (z);
+            for (const AddressRange &r : a.ranges) areas.insert (r.first.area ());
+        }
+    } else {
+        areas.insert (me->areas.begin (), me->areas.end ());
+    }
+    if (areas.empty () && admin)
+        b += "<section class=\"card wide\"><p class=\"none\">No area is allocated yet: "
+             "add a zone admin above, with the areas it looks after.</p></section>\n";
+
+    for (unsigned area : areas) {
+        std::vector<const WebAccount *> zones, users;
+        for (const WebAccount &a : accounts_->all ()) {
+            if (a.role == Role::zone
+                && std::find (a.areas.begin (), a.areas.end (), area) != a.areas.end ())
+                zones.push_back (&a);
+            if (a.role == Role::user)
+                for (const AddressRange &r : a.ranges)
+                    if (r.first.area () == area) { users.push_back (&a); break; }
+        }
+        // Users in address order: the first of their ranges here.
+        auto first_here = [area] (const WebAccount *a) {
+            for (const AddressRange &r : a->ranges)
+                if (r.first.area () == area) return r.first;
+            return Nodeid ();
+        };
+        std::sort (users.begin (), users.end (), [&] (const WebAccount *x, const WebAccount *y) {
+            return first_here (x) < first_here (y);
+        });
+
+        const std::string an = std::to_string (area);
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">Area</span>" + an + "</h2><span class=\"meta\">"
+           + plural (zones.size (), "zone admin", "zone admins") + " \xc2\xb7 "
+           + plural (users.size (), "user", "users") + "</span></div>";
+        if (zones.empty () && users.empty ()) {
+            b += "<p class=\"none\">Nobody here yet.</p>";
+        } else {
+            b += table_open ("Addresses");
+            for (const WebAccount *a : zones) {
+                std::string also;
+                for (unsigned z : a->areas)
+                    if (z != area) also += (also.empty () ? "" : ", ") + std::to_string (z);
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\">all of area " + an
+                   + (also.empty () ? std::string ()
+                                    : " <span class=\"also\">and " + escape (also) + "</span>")
+                   + "</td><td>" + manage (*a) + "</td></tr>";
+            }
+            for (const WebAccount *a : users) {
+                std::string mine, also;
+                for (const AddressRange &r : a->ranges)
+                    (r.first.area () == area ? mine : also) +=
+                        ((r.first.area () == area ? mine : also).empty () ? "" : ", ") + r.str ();
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\">" + escape (mine)
+                   + (also.empty () ? std::string ()
+                                    : " <span class=\"also\">and " + escape (also) + "</span>")
+                   + "</td><td>" + manage (*a) + "</td></tr>";
+            }
+            b += "</tbody></table>";
+        }
+        // A user for this area, with its range filled in the right area.
+        if (admin || me->covers (Nodeid (area, 1))) {
+            b += "<div class=\"card-foot\"><h3>Add a user in area " + an + "</h3>"
+               + form_open (here, "add", s) + hidden ("role", "user")
+               + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
+               + input ("password", "Password", "password", {},
+                        "autocomplete=\"new-password\" required")
+               + input ("allocation", "Range", "text", an + ".",
+                        ("placeholder=\"" + an + ".100-" + an + ".199\" required").c_str ())
+               + "<button class=\"btn\">Add user</button></form></div>";
+        }
+        b += "</section>\n";
+    }
+
+    // -------------------------------------------- users with nothing
+    if (admin) {
+        std::vector<const WebAccount *> idle;
+        for (const WebAccount &a : accounts_->all ())
+            if (a.role == Role::user && a.ranges.empty ()) idle.push_back (&a);
+        if (!idle.empty ()) {
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Waiting for a range</span>No allocation</h2>"
+                 "<span class=\"meta\">" + plural (idle.size (), "user", "users")
+               + "</span></div>" + table_open ("Addresses");
+            for (const WebAccount *a : idle)
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\"><span class=\"none\">none: can look, not "
+                     "change</span></td><td>" + manage (*a) + "</td></tr>";
+            b += "</tbody></table></section>\n";
+        }
+    }
+
+    Response r;
+    r.body = page (node_->name () + " \xc2\xb7 Accounts",
+                   site_head (node_, "accounts", true, s), b);
     return r;
 }
 
@@ -1172,7 +1319,7 @@ Response Server::config_post (const Request &req, Session *s)
         } else if (error.empty ()) {
             error = "unknown change";
         }
-    } else if (here == "/config/accounts" && me && s->role >= Role::zone) {
+    } else if (here == "/accounts" && me && s->role >= Role::zone) {
         // A system account, any account; a zone admin, the users in its
         // areas, and only as users.
         std::string name = req.form ("name");

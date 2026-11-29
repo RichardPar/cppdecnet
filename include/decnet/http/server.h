@@ -112,12 +112,16 @@ private:
     std::string files_page (const Session *who = nullptr) const;
 
     // The web configuration (webconfig.cc).  Every path under /config, and
-    // /login and /logout.
+    // /accounts, /login and /logout.
     Response config (const Request &req);
     Response config_page (const Request &req, Session *s,
                           const std::string &note = {},
                           const std::string &error = {});
     Response config_post (const Request &req, Session *s);
+    // /accounts: the web accounts, by area.  System and zone admins.
+    Response accounts_page (const Request &req, Session *s,
+                            const std::string &note = {},
+                            const std::string &error = {});
     Response login_page (const Request &req, const std::string &error = {});
     Response setup_page (const Request &req, const std::string &error = {});
     bool can_set_up (const Request &req) const;

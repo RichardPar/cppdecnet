@@ -139,6 +139,7 @@ header.bar { background: linear-gradient(120deg, var(--bar1), var(--bar2));
 .brand .soft { margin-left: auto; font-size: 12.5px; opacity: .7; }
 .brand .user { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .brand .user .acct { font-weight: 600; }
+.brand .user a.acct:hover { text-decoration: underline; }
 .brand .user .role { opacity: .7; font-size: 12px; }
 .brand .user button { font: 600 12.5px var(--sans); color: #fff; cursor: pointer;
                       background: rgba(255,255,255,.12); border: 0;
@@ -329,6 +330,23 @@ button.btn.small { padding: 5px 10px; font-size: 12.5px; }
 .flash.ok { background: var(--ok-bg); color: var(--ok); }
 .flash.bad { background: var(--bad-bg); color: var(--bad); }
 .seg.sub { margin: 0 0 16px; }
+.toolbar .counts { color: var(--muted); font-size: 13.5px; }
+.card-foot { padding: 12px 16px 14px; border-top: 1px solid var(--line);
+             background: var(--head); }
+.card-foot h3 { margin: 0 0 2px; font-size: 13px; font-weight: 650; }
+.card-foot form.row { margin-top: 6px; }
+.card-head .meta { color: var(--muted); font-size: 12.5px; }
+table.list td.addr { font-family: var(--mono); white-space: normal; }
+table.list td.addr .also { font-family: var(--sans); color: var(--muted);
+                           font-size: 12.5px; }
+details.manage > summary { cursor: pointer; color: var(--accent); font-weight: 600;
+                           font-size: 13px; list-style: none; user-select: none; }
+details.manage > summary::-webkit-details-marker { display: none; }
+details.manage > summary::after { content: " \25be"; }
+details.manage[open] > summary::after { content: " \25b4"; }
+details.manage .forms { display: flex; flex-direction: column; gap: 8px;
+                        margin-top: 8px; }
+details.manage .forms input[type=text] { width: 200px; }
 pre.code { font: 12.5px var(--mono); background: var(--head); padding: 10px 12px;
            border-radius: 8px; white-space: pre-wrap; margin: 8px 0; }
 ul.pending { margin: 10px 0; padding-left: 34px; }
@@ -416,9 +434,9 @@ std::string header (const std::string &brand, const std::string &addr,
         // A post, with the session's form token: a link elsewhere cannot
         // sign anyone out.
         h += "<form class=\"user\" method=\"post\" action=\"/logout\">"
-             "<span class=\"acct\">";
+             "<a class=\"acct\" href=\"/config/password\" title=\"Change your password\">";
         h += escape (who->user);
-        h += "</span><span class=\"role\">";
+        h += "</a><span class=\"role\">";
         h += role_title (who->role);
         if (!who->allocation.empty ()) {
             h += " \xc2\xb7 ";
@@ -446,6 +464,12 @@ std::string header (const std::string &brand, const std::string &addr,
     h += "<a href=\"/files\"";
     if (active && std::strcmp (active, "files") == 0) h += " class=\"on\"";
     h += ">Files</a>";
+    // Accounts: for those who look after some, a tab of its own.
+    if (config_tab && who && who->role >= Role::zone) {
+        h += "<a href=\"/accounts\"";
+        if (active && std::strcmp (active, "accounts") == 0) h += " class=\"on\"";
+        h += ">Accounts</a>";
+    }
     if (config_tab) {
         h += "<a href=\"/config\"";
         if (active && std::strcmp (active, "config") == 0) h += " class=\"on\"";
@@ -1042,6 +1066,7 @@ Response Server::serve (const Request &req)
     Response r;
     std::string path = req.path;
     const bool config_path = path == "/config" || path.rfind ("/config/", 0) == 0
+                          || path == "/accounts"
                           || path == "/login" || path == "/logout";
     if (config_path) return config (req);
     Session *who = nullptr;

@@ -444,7 +444,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (with `dhcp --pool`); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
-| Accounts | web accounts, their roles and allocations (system accounts; zone admins for the users in their areas) | at once |
+| Accounts (its own tab) | web accounts, their roles and allocations (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
@@ -529,14 +529,19 @@ certificate the first time.
   name needs a system account. Everyone may see every page, monitoring
   and configuration; the allocation only limits what they may change.
   The last system account cannot be removed or demoted.
-- **Accounts.** On the **Accounts** page a system account adds accounts
-  (a name of up to 16 letters, digits, `$` or `_`, a password of 8 or
-  more characters, a role and an allocation), changes their role and
-  allocation, sets a new password for one, and removes them. A zone
-  admin sees and does the same for the users in its areas. Removing an
+- **Accounts.** System accounts and zone admins have an **Accounts** tab
+  (`/accounts`). It is laid out as addresses are: the system accounts,
+  then a card for each area with its zone admins and its users in
+  address order, and at the foot of each a form to add a user there,
+  with the area already filled in. **New account** at the top (system
+  accounts only) makes zone admins and other system accounts. Each row's
+  **Manage** opens its changes: role and allocation, a new password, and
+  removing it. A zone admin sees only its own areas. An account name is
+  up to 16 letters, digits, `$` or `_`, and a password 8 or more
+  characters. Removing an
   account, or setting a new password for someone else, ends their
-  sessions at once. Everyone can change their own password on the
-  **Password** page. Accounts from before the three roles carry on:
+  sessions at once. Everyone can change their own password: click your
+  name in the header. Accounts from before the three roles carry on:
   `admin` reads as a system account, `viewer` as a user with no range.
 - **Sessions.** The header of every page shows who is signed in, with a
   **Sign out** button. A session ends on **Sign out**, after two hours
