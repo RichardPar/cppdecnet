@@ -16,16 +16,40 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace decnet {
 
 class Config;
 struct CircuitConfig;
+class Socket;
+struct Endpoint;
+namespace tls { class Session; }
 
 namespace datalink {
 
 class Datalink;
+
+// Which nodes may be at the other end of a link whose caller gave a token
+// (Multinet over TLS): those of the web account the token belongs to.
+// The routing layer checks the node its routing init names.
+struct Admission {
+    std::string account;                        // whose token
+    bool        any = false;                    // a system account's
+    std::vector<std::pair<Nodeid, Nodeid>> ranges;  // first..last, inclusive
+
+    bool covers (Nodeid a) const noexcept
+    {
+        if (any) return true;
+        for (const auto &[f, l] : ranges)
+            if (f <= a && a <= l) return true;
+        return false;
+    }
+};
 class Port;
 class MultinetServer;
 
@@ -186,8 +210,15 @@ public:
     virtual void nice_read_line (const nice::NiceRequest &req,
                                  nice::ReplyDict &resp);
 
+    // Set when the far end was let in by a token: which nodes it may be.
+    // Node thread only.
+    const Admission *admission () const noexcept
+    { return admission_ ? &*admission_ : nullptr; }
+    void set_admission (std::optional<Admission> a) { admission_ = std::move (a); }
+
 protected:
-    std::string name_;
+    std::string              name_;
+    std::optional<Admission> admission_;
 };
 
 // --------------------------------------------------------- DatalinkLayer
@@ -258,11 +289,22 @@ public:
     std::unique_ptr<MultinetServer> remove_server (MultinetServer *s);
     DynamicCircuitOwner *dynamic_owner () const noexcept { return dyn_owner_; }
 
+    // A Multinet over TLS caller that came to the web server's HTTPS port
+    // (port), its handshake and hello done: hand it to the TLS server line
+    // that shares that port.  Any thread.  Empty if taken, else why not;
+    // conn and s are then still the caller's.
+    std::string adopt_tls (unsigned port, Socket &conn,
+                           std::unique_ptr<tls::Session> &s,
+                           const Endpoint &peer, const std::string &token);
+
 private:
     std::map<std::string, std::unique_ptr<Datalink>> circuits_;
     std::vector<Datalink *>                          order_;
     // Multinet listeners in server mode.  Not circuits themselves.
     std::vector<std::unique_ptr<MultinetServer>>     servers_;
+    // Held while servers_ changes, and by adopt_tls, which the web server's
+    // thread calls, while it looks through it.
+    mutable std::mutex                               servers_m_;
     DynamicCircuitOwner                             *dyn_owner_ = nullptr;
 };
 

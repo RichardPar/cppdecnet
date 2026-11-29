@@ -29,6 +29,8 @@ class Node;
 class LiveConfig;
 class DhcpTokens;
 class DhcpServer;
+namespace datalink { struct Admission; }
+namespace tls { class Session; }
 
 namespace http {
 
@@ -100,9 +102,20 @@ public:
     // tests, and what the connection threads call there.
     Response serve (const Request &req);
 
+    // Which nodes a Multinet over TLS caller giving token may be: those of
+    // the web account it belongs to.  False if none.  Node thread.
+    bool admit_token (const std::string &token, datalink::Admission &out) const;
+
+    // This node's key fingerprint, for the other end of a Multinet over
+    // TLS circuit to check.  Empty without HTTPS.
+    std::string fingerprint () const;
+
 private:
     void run (Socket &listener, bool secure);   // an accept loop
     void handle (Socket conn, bool secure);
+    // A caller that asked for ALPN decnet-multinet: to the Multinet server
+    // sharing this port.
+    void hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s);
 
     // Page builders.  Each returns the body of a page.
     // who is the account signed in, for the header; null with no sign-in.

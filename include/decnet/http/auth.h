@@ -2,10 +2,18 @@
 //
 // Web accounts, kept in <state>/web-users, one per line:
 //
-//     # name    role     password hash   allocation
-//     RICHARD   system   $y$j9T$...
-//     ALICE     zone     $y$j9T$...      1,2
-//     BOB       user     $y$j9T$...      1.100-1.200,1.300-1.310
+//     # name    role     password hash   allocation              token
+//     RICHARD   system   $y$j9T$...                              token=3f9a:...
+//     ALICE     zone     $y$j9T$...      1,2                     token=...
+//     BOB       user     $y$j9T$...      1.100-1.200,1.300-1.310 token=...
+//
+// Each account has a token, for another cppdecnet node to give when it
+// connects by Multinet over TLS: the node may then be any the account
+// covers (a user's ranges, a zone admin's areas, anything for a system
+// account).  The file keeps the token's first four characters, to tell
+// tokens apart on the pages, and its SHA-256; the token itself is shown
+// once, when it is made.  Accounts from before tokens have none until one
+// is made.
 //
 // Three roles, following how DECnet addresses are handed out:
 //
@@ -74,6 +82,8 @@ struct WebAccount {
     std::string hash;
     std::vector<unsigned>     areas;    // a zone admin's
     std::vector<AddressRange> ranges;   // a user's
+    std::string token_hint;             // the token's first characters
+    std::string token_hash;             // its SHA-256, hex; empty if none
 
     // May this account change things about the node at a?
     bool covers (Nodeid a) const noexcept;
@@ -112,13 +122,20 @@ public:
     // Each returns empty when done and saved, or why not.  A zone admin
     // needs at least one area.  A user's ranges may not overlap another
     // user's.
+    // add sets token, if given, to the new account's token.
     std::string add (const std::string &name, const std::string &password,
-                     Role role, const Allocation &alloc = {});
+                     Role role, const Allocation &alloc = {},
+                     std::string *token = nullptr);
     std::string remove (const std::string &name);
     std::string set_role (const std::string &name, Role role,
                           const Allocation &alloc = {});
     std::string set_password (const std::string &name,
                               const std::string &password);
+
+    // A new token for account name, replacing any it had.
+    std::string new_token (const std::string &name, std::string &token);
+    // The account token belongs to, or null.
+    const WebAccount *by_token (const std::string &token) const;
 
     // How many system accounts: the last one may not go.
     std::size_t systems () const;
@@ -147,6 +164,9 @@ struct Session {
     std::chrono::steady_clock::time_point created, used;
     // What the last change did, shown once on the page it returns to.
     std::string note, error;
+    // A Multinet over TLS circuit line with a token just made, for another
+    // node to copy: shown once, like note.
+    std::string connect_line;
 };
 
 class Sessions {

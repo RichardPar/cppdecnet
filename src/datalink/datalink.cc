@@ -5,6 +5,7 @@
 #include "decnet/datalink/ethernet.h"
 #include "decnet/datalink/ddcmp.h"
 #include "decnet/datalink/multinet.h"
+#include "decnet/common/socket.h"
 #include "decnet/node.h"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ std::unique_ptr<Datalink> DatalinkLayer::create (Element *owner,
 {
     try {
         if (c.type == "Multinet")
-            return Multinet::create (owner, c.name, c.device);
+            return Multinet::create (owner, c);
         if (c.type == "Ethernet")
             return Ethernet::create (owner, c.name, c.device,
                                      c.random_address);
@@ -78,8 +79,10 @@ DatalinkLayer::DatalinkLayer (Element *owner, const Config &config)
     for (const CircuitConfig &c : config.circuits ()) {
         if (c.type == "Multinet" && is_multinet_server (c.device)) {
             try {
-                servers_.push_back (std::make_unique<MultinetServer> (
-                    this, c, MultinetDevice::parse (c.device), configured));
+                auto srv = std::make_unique<MultinetServer> (
+                    this, c, MultinetDevice::from (c), configured);
+                std::lock_guard l (servers_m_);
+                servers_.push_back (std::move (srv));
             } catch (const std::exception &e) {
                 DN_ERROR ("error initializing Multinet server {}: {}",
                           c.name, e.what ());
@@ -115,8 +118,9 @@ std::string DatalinkLayer::add_server (const CircuitConfig &c)
     for (const auto &[n, dl] : circuits_) used.insert (n);
     try {
         auto srv = std::make_unique<MultinetServer> (
-            this, c, MultinetDevice::parse (c.device), std::move (used));
+            this, c, MultinetDevice::from (c), std::move (used));
         srv->start ();
+        std::lock_guard l (servers_m_);
         servers_.push_back (std::move (srv));
     } catch (const std::exception &e) {
         return e.what ();
@@ -136,12 +140,31 @@ std::unique_ptr<MultinetServer> DatalinkLayer::remove_server (MultinetServer *s)
 {
     for (auto it = servers_.begin (); it != servers_.end (); ++it) {
         if (it->get () != s) continue;
-        std::unique_ptr<MultinetServer> out = std::move (*it);
-        servers_.erase (it);
+        std::unique_ptr<MultinetServer> out;
+        {
+            std::lock_guard l (servers_m_);
+            out = std::move (*it);
+            servers_.erase (it);
+        }
         out->stop ();
         return out;
     }
     return nullptr;
+}
+
+std::string DatalinkLayer::adopt_tls (unsigned port, Socket &conn,
+                                      std::unique_ptr<tls::Session> &s,
+                                      const Endpoint &peer,
+                                      const std::string &token)
+{
+    std::lock_guard l (servers_m_);
+    for (const auto &srv : servers_) {
+        if (!srv->shares_https () || srv->port () != port) continue;
+        std::string why;
+        if (srv->adopt (conn, s, peer, token, why)) return {};
+        return why;
+    }
+    return "no Multinet server on this port";
 }
 
 void DatalinkLayer::add_circuit (std::unique_ptr<Datalink> dl)

@@ -17,12 +17,31 @@
 //
 // The port defaults to 700.  In listen mode an empty host accepts any
 // address.
+//
+// Multinet over TLS (--tls on the circuit line), between two cppdecnet
+// nodes: a connect circuit calls a server, which makes a circuit for each
+// caller (MUL-0, MUL-1, ...).  A connect line's port defaults to 443.  After
+// the TLS handshake the caller says who it is, and the answerer says
+// whether that will do, each in one line, before any Multinet frame:
+//
+//     DNMT1 <token>        the caller: a token from one of the answerer's
+//                          web accounts
+//     OK                   the answerer: go ahead
+//     NO <why>             the answerer: no, and it closes
+//
+// The caller checks the answerer's key fingerprint (--tls-peer) before it
+// sends its token.  The answerer lets in only nodes the token's account
+// covers, which the routing layer checks against the routing init (see
+// Admission).  A TLS server is on the node's HTTPS port, its own port
+// left out or the same: it does not listen itself, the web server hands it
+// the connections that ask for ALPN decnet-multinet.
 
 #ifndef DECNET_DATALINK_MULTINET_H
 #define DECNET_DATALINK_MULTINET_H
 
 #include "decnet/datalink/ptp.h"
 
+#include "decnet/common/tls.h"
 #include "decnet/config.h"
 
 #include <atomic>
@@ -46,8 +65,17 @@ struct MultinetDevice {
     std::uint16_t dest_port = 0;
     std::uint16_t source_port = 0;
 
+    // Multinet over TLS: the options of the circuit line.
+    bool          tls = false;
+    std::string   tls_peer;         // the answerer's key fingerprint
+    std::string   token;            // what a caller gives
+
     // Throws std::invalid_argument on a device string we cannot read.
-    static MultinetDevice parse (const std::string &device);
+    // default_port is the port when the device gives none.
+    static MultinetDevice parse (const std::string &device,
+                                 std::uint16_t default_port = 700);
+    // The device of a circuit line, with its TLS options.
+    static MultinetDevice from (const CircuitConfig &c);
 
     std::string str () const;
 };
@@ -63,6 +91,9 @@ public:
     const MultinetDevice &device () const noexcept { return dev_; }
 
     // Factory: builds the right subclass for the mode.
+    static std::unique_ptr<Datalink> create (Element *owner,
+                                             const CircuitConfig &c,
+                                             const std::string &source_host = "");
     static std::unique_ptr<Datalink> create (Element *owner,
                                              const std::string &name,
                                              const std::string &device,
@@ -100,7 +131,16 @@ protected:
     void disconnect () override;
     void receive_loop () override;
 
+    // From here on the connection is TLS.  Before the receive thread reads.
+    void use_tls (std::unique_ptr<tls::Session> s);
+
 private:
+    // Send or receive on the connection, plain or TLS: bytes moved, 0 for
+    // would block (send), -1 on an error; receive returns 0 at the end
+    // and sets would_block.  With TLS, called with txm_ held.
+    long io_send (const std::uint8_t *p, std::size_t n);
+    long io_recv (std::uint8_t *p, std::size_t n, bool &would_block);
+
     // Write what is buffered until the connection is full.  False on an
     // error that ends the connection.  Called with txm_ held.
     bool flush ();
@@ -114,6 +154,7 @@ private:
     std::size_t txoff_ = 0;             // of txbuf_, already written
     bool        posted_ = false;        // a flush_posted is queued
     bool        blocked_ = false;       // the connection took no more
+    std::unique_ptr<tls::Session> tls_; // with --tls, once connected
     // A UDP socket connected to itself: a byte sent to it ends the receive
     // thread's poll.  Works with poll and WSAPoll alike.
     Socket            wake_;
@@ -127,6 +168,11 @@ public:
 protected:
     void connect () override;
     bool check_connection () override;
+
+private:
+    // With --tls: the handshake, the fingerprint and the token.
+    bool start_tls ();
+    std::unique_ptr<tls::Context> ctx_;
 };
 
 // Passive end: listen, accept one connection from the expected peer.
@@ -176,7 +222,8 @@ public:
     using RetireFn = std::function<void (const std::string &)>;
 
     AcceptedMultinet (Element *owner, std::string name, MultinetDevice dev,
-                      Socket conn, std::string peer, RetireFn retire);
+                      Socket conn, std::string peer, RetireFn retire,
+                      std::unique_ptr<tls::Session> tls = nullptr);
 
     bool validate (Work &w) override;
     void dispatch (Work &w) override
@@ -210,6 +257,10 @@ private:
     bool        retired_ = false;
 };
 
+// The caller's hello on a TLS connection: its token, or nothing if it
+// sent none in time.
+std::optional<std::string> read_multinet_hello (tls::Session &s, int timeout_ms);
+
 // A Multinet TCP listener for any number of peers.  It is not a circuit:
 // each connection it accepts becomes a new circuit, named after it, "MUL"
 // giving MUL-0, MUL-1 and so on, skipping names already in use.  Whether
@@ -237,14 +288,30 @@ public:
     // The circuits it has made that are still there.
     const std::set<std::string> &live_circuits () const noexcept { return live_; }
 
+    // A TLS server: always on the node's HTTPS port, where it does not
+    // listen; the web server hands it its connections.
+    bool shares_https () const noexcept { return shares_https_; }
+    std::uint16_t port () const noexcept { return dev_.source_port; }
+
+    // Take a connection whose TLS handshake and hello are done (token is
+    // what the caller gave), from the web server's thread.  False, with
+    // why, if it will not: conn and s are then still the caller's.
+    bool adopt (Socket &conn, std::unique_ptr<tls::Session> &s,
+                const Endpoint &peer, const std::string &token,
+                std::string &why);
+
     void dispatch (Work &) override {}
 
 private:
     void accept_loop ();                // the listening thread
     bool allowed (const Endpoint &peer);
+    // Hand a connection to the node thread.  Any thread.
+    void take (Socket conn, std::unique_ptr<tls::Session> s,
+               const Endpoint &peer, std::string token);
     // Node thread: make a circuit for a new connection.
     void accepted (const std::shared_ptr<Socket> &conn,
-                   const std::string &peer);
+                   const std::shared_ptr<std::unique_ptr<tls::Session>> &s,
+                   const std::string &peer, const std::string &token);
     // Node thread: the connection of circuit name has ended.
     void retire (const std::string &name);
     std::string next_name () const;
@@ -253,6 +320,7 @@ private:
     MultinetDevice           dev_;
     SourceAddress            source_;
     std::vector<HostAddress> allow_;
+    bool                     shares_https_ = false;
     std::set<std::string>    used_;     // configured circuit names
     std::set<std::string>    live_;     // circuits made and not yet removed
 

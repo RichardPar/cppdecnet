@@ -126,6 +126,57 @@ std::string notice (const std::string &note, const std::string &error)
     return h;
 }
 
+// The Multinet over TLS circuit line a token was just made for, once: a
+// box to select and copy (the pages have no scripts, so no Copy button).
+std::string connect_box (Session *s)
+{
+    if (!s || s->connect_line.empty ()) return {};
+    std::string line = std::move (s->connect_line);
+    s->connect_line.clear ();
+    return "<div class=\"flash ok\"><p>The other node's circuit line, ready to copy.  "
+           "Paste it into that node's Circuits page (Add a circuit, Paste a line), or "
+           "into its configuration file as it is.  It holds the token, so keep it "
+           "secret; it is not shown again.</p>"
+           "<textarea class=\"mono copy\" rows=\"3\" readonly spellcheck=\"false\" "
+           "aria-label=\"Circuit line\">" + escape (line) + "</textarea></div>\n";
+}
+
+// A circuit line as shown on the page: the value of --token hidden.
+std::string hide_token (std::string line)
+{
+    const std::string opt = "--token";
+    for (std::size_t at = line.find (opt); at != std::string::npos;
+         at = line.find (opt, at + opt.size ())) {
+        std::size_t v = line.find_first_not_of (" \t=", at + opt.size ());
+        if (v == std::string::npos || v == at + opt.size ()) continue;
+        std::size_t e = line.find_first_of (" \t", v);
+        if (e == std::string::npos) e = line.size ();
+        line.replace (v, e - v, e - v > 4 ? line.substr (v, 4) + "\xe2\x80\xa6"
+                                          : std::string ("\xe2\x80\xa6"));
+    }
+    return line;
+}
+
+// A circuit line pasted in: one line, without a leading "circuit", however
+// it was broken (a "\" at a line's end continues it, as in a shell).
+std::string pasted_line (const std::string &text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size (); ++i) {
+        char c = text[i];
+        if (c == '\\') {
+            std::size_t j = text.find_first_not_of (" \t", i + 1);
+            if (j == std::string::npos || text[j] == '\r' || text[j] == '\n') c = ' ';
+        }
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c == ' ' && (out.empty () || out.back () == ' ')) continue;
+        out += c;
+    }
+    while (!out.empty () && out.back () == ' ') out.pop_back ();
+    if (out.size () > 8 && out.compare (0, 8, "circuit ") == 0) out.erase (0, 8);
+    return out;
+}
+
 // Where to go after signing in: a page of this site, from the login
 // form's "next" field.  Anything else (another site, "//host", a header
 // smuggled in) goes to the overview.
@@ -475,7 +526,7 @@ Response Server::config_page (const Request &req, Session *s,
         b += x.title;
         b += "</a>";
     }
-    b += "</div>\n" + notice (note, error);
+    b += "</div>\n" + notice (note, error) + connect_box (s);
     const std::string section = sec->slug;
     // What this account may change here, when that is not everything.
     const std::string scope = acct ? acct->allocation () : std::string ();
@@ -595,7 +646,7 @@ Response Server::config_page (const Request &req, Session *s,
             b += "<tr><td>" + escape (n) + "</td><td class=\"dir\">"
                + (how.empty () ? std::string ("<span class=\"none\">a Multinet server's "
                                               "connection</span>")
-                               : escape (how))
+                               : escape (hide_token (how)))
                + "</td><td>"
                + (origin.empty () ? badge ("connection") : badge (origin == "web" ? "web" : "file"))
                + "</td><td>"
@@ -626,7 +677,18 @@ Response Server::config_page (const Request &req, Session *s,
                  "<code>:listen</code>, <code>:server</code>, UDP), Ethernet "
                  "(<code>udp:</code>, <code>tap:</code>, <code>pcap:</code>, with "
                  "<code>--mop</code> if wanted) and DDCMP.  Removing a server line "
-                 "closes its connections too.</p></section>\n";
+                 "closes its connections too.</p></section>\n"
+                 "<section class=\"card wide pad\"><h2 class=\"entity\">Paste a line</h2>"
+               + form_open (here, "paste", s, "stack")
+               + "<label><span>Circuit line</span><textarea name=\"line\" class=\"mono\" "
+                 "rows=\"3\" spellcheck=\"false\" required placeholder=\"circuit HUB Multinet "
+                 "hub.example.org:443:connect --tls --tls-peer SHA256:... --token ...\">"
+                 "</textarea></label>"
+                 "<button class=\"btn\">Add</button></form>"
+                 "<p class=\"none small\">A whole circuit line, as a configuration file "
+                 "has it, with or without the word <code>circuit</code>: the line another "
+                 "cppdecnet node shows when you make a Multinet token there, for one.</p>"
+                 "</section>\n";
     } else if (section == "shares") {
         // -------------------------------------------------------- shares
         bool any = false;
@@ -1049,7 +1111,28 @@ Response Server::config_page (const Request &req, Session *s,
                     "autocomplete=\"new-password\" required")
            + input ("password2", "New password again", "password", {},
                     "autocomplete=\"new-password\" required")
-           + "<button class=\"btn\">Change</button></form></section></div>\n";
+           + "<button class=\"btn\">Change</button></form></section>";
+        // What another node needs to connect as this account.
+        if (acct && tls_) {
+            b += "<section class=\"card pad\">"
+                 "<h2 class=\"entity\">Connect a node by Multinet over TLS</h2>"
+                 "<p>Another cppdecnet node can connect here over HTTPS's port, as "
+               + escape (acct->name) + ", with this node's key fingerprint and your "
+                 "token.  It may then be any node your allocation covers.</p>"
+                 "<p class=\"mono\">circuit HUB Multinet " + escape (host_of (req)) + ":"
+               + std::to_string (https_port_) + ":connect --tls --tls-peer "
+               + escape (tls_->fingerprint ()) + " --token <i>TOKEN</i></p>"
+                 "<p>Your token: "
+               + (acct->token_hint.empty () ? std::string ("none yet")
+                                          : "<span class=\"mono\">" + escape (acct->token_hint)
+                                            + "\xe2\x80\xa6</span>")
+               + " \xc2\xb7 it is shown in full only when it is made.  New token "
+                 "makes one and shows the whole line, token and all, to copy into "
+                 "the other node.</p>"
+               + form_open (here, "token", s, "inline")
+               + "<button class=\"btn ghost\">New token</button></form></section>";
+        }
+        b += "</div>\n";
     }
 
     Response r;
@@ -1113,7 +1196,12 @@ Response Server::accounts_page (const Request &req, Session *s,
                + form_open (here, "reset", s, "inline") + hidden ("name", a.name)
                + "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
                  "autocomplete=\"new-password\" aria-label=\"New password\" required>"
-                 "<button class=\"btn small ghost\">Set password</button></form>";
+                 "<button class=\"btn small ghost\">Set password</button></form>"
+               + form_open (here, "token", s, "inline") + hidden ("name", a.name)
+               + "<span class=\"none\">Multinet token "
+               + (a.token_hint.empty () ? std::string ("none yet")
+                                        : escape (a.token_hint) + "\xe2\x80\xa6")
+               + "</span><button class=\"btn small ghost\">New token</button></form>";
         }
         // A system account may remove itself, while another remains.
         h += form_open (here, "remove", s, "inline") + hidden ("name", a.name)
@@ -1143,7 +1231,7 @@ Response Server::accounts_page (const Request &req, Session *s,
     else
         b += std::string ("Zone admin for area") + (me->areas.size () == 1 ? " " : "s ")
            + escape (me->allocation ());
-    b += "</span></div>\n" + notice (note, error);
+    b += "</span></div>\n" + notice (note, error) + connect_box (s);
 
     // ------------------------------------------- a new account, at top
     if (admin) {
@@ -1289,6 +1377,12 @@ Response Server::config_post (const Request &req, Session *s)
     const bool admin = s->role == Role::system;
     const WebAccount *me = accounts_->find (s->user);   // signed_in saw it
     std::string error, note;
+    // The line another node calls this one with, giving token.
+    auto connect_line = [this] (const Request &r, const std::string &token) {
+        if (!tls_ || token.empty ()) return std::string ();
+        return "circuit HUB Multinet " + host_of (r) + ":" + std::to_string (https_port_)
+             + ":connect --tls --tls-peer " + tls_->fingerprint () + " --token " + token;
+    };
 
     if (here == "/config/password" && action == "password") {
         if (!accounts_->check (s->user, req.form ("current")))
@@ -1297,6 +1391,13 @@ Response Server::config_post (const Request &req, Session *s)
             error = "the two new passwords are not the same";
         else if ((error = accounts_->set_password (s->user, req.form ("password"))).empty ())
             note = "Your password is changed.";
+    } else if (here == "/config/password" && action == "token") {
+        std::string token;
+        if ((error = accounts_->new_token (s->user, token)).empty ()) {
+            note = "Your new Multinet token, shown only now: " + token
+                 + ".  The old one no longer works.";
+            s->connect_line = connect_line (req, token);
+        }
     } else if (here == "/config/nodes" && me) {
         // Anyone, inside their allocation.
         Nodeid id;
@@ -1347,8 +1448,14 @@ Response Server::config_post (const Request &req, Session *s)
         if (!error.empty ()) {
             // Said already.
         } else if (action == "add") {
-            error = accounts_->add (name, req.form ("password"), role, alloc);
-            if (error.empty ()) note = "Account added.";
+            std::string token;
+            error = accounts_->add (name, req.form ("password"), role, alloc, &token);
+            if (error.empty ()) {
+                note = "Account " + WebAccounts::normal (name) + " added."
+                     + (token.empty () ? std::string ()
+                        : "  Its Multinet token, shown only now: " + token + ".");
+                if (!token.empty ()) s->connect_line = connect_line (req, token);
+            }
         } else if (action == "remove") {
             error = accounts_->remove (name);
             if (error.empty ()) {
@@ -1360,6 +1467,14 @@ Response Server::config_post (const Request &req, Session *s)
         } else if (action == "role") {
             error = accounts_->set_role (name, role, alloc);
             if (error.empty ()) note = "Account changed.";
+        } else if (action == "token") {
+            std::string token;
+            error = accounts_->new_token (name, token);
+            if (error.empty ()) {
+                note = "A new Multinet token for " + WebAccounts::normal (name)
+                     + ", shown only now: " + token + ".  The old one no longer works.";
+                s->connect_line = connect_line (req, token);
+            }
         } else if (action == "reset") {
             error = accounts_->set_password (name, req.form ("password"));
             if (error.empty ()) {
@@ -1387,12 +1502,18 @@ Response Server::config_post (const Request &req, Session *s)
             return r;
         }
     } else if (here == "/config/circuits") {
-        if (action == "add") {
-            std::string line = req.form ("name") + " " + req.form ("type") + " "
-                             + req.form ("device");
-            if (!req.form ("cost").empty ()) line += " --cost " + req.form ("cost");
-            if (!req.form ("t3").empty ())   line += " --t3 " + req.form ("t3");
-            if (!req.form ("options").empty ()) line += " " + req.form ("options");
+        if (action == "add" || action == "paste") {
+            std::string line;
+            if (action == "paste") {
+                line = pasted_line (req.form ("line"));
+                if (line.empty ()) error = "paste a circuit line";
+            } else {
+                line = req.form ("name") + " " + req.form ("type") + " "
+                     + req.form ("device");
+                if (!req.form ("cost").empty ()) line += " --cost " + req.form ("cost");
+                if (!req.form ("t3").empty ())   line += " --t3 " + req.form ("t3");
+                if (!req.form ("options").empty ()) line += " " + req.form ("options");
+            }
             for (char c : line)
                 if (c == '\n' || c == '\r' || c == '#') {
                     error = "a circuit line may not contain # or a line break";

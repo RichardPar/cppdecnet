@@ -5,6 +5,7 @@
 
 #include "decnet/datalink/datalink.h"
 
+#include <cctype>
 #include <chrono>
 #include <charconv>
 #include <cstring>
@@ -30,11 +31,29 @@ bool to_port (std::string_view s, std::uint16_t &out)
     return true;
 }
 
+// How long a TLS handshake, or the hello after it, may take.
+constexpr int tls_wait_ms = 10000;
+// Who an account is, for the log.
+std::string who (const Admission &a)
+{
+    return "account " + a.account;
+}
+
 }   // namespace
+
+std::optional<std::string> read_multinet_hello (tls::Session &s, int timeout_ms)
+{
+    static const std::string tag = "DNMT1 ";
+    std::string line;
+    if (!s.read_line (line, timeout_ms)) return std::nullopt;
+    if (line.compare (0, tag.size (), tag) != 0) return std::nullopt;
+    return line.substr (tag.size ());
+}
 
 // -------------------------------------------------------- device parsing
 
-MultinetDevice MultinetDevice::parse (const std::string &device)
+MultinetDevice MultinetDevice::parse (const std::string &device,
+                                     std::uint16_t default_port)
 {
     // Equivalent to PyDECnet's (.*?):(\d*)(?:(:connect)|(:listen)|(:\d+))?$,
     // parsed from the right.
@@ -55,7 +74,7 @@ MultinetDevice MultinetDevice::parse (const std::string &device)
     std::string port_part = parts[1];
     std::string tail      = parts.size () == 3 ? parts[2] : std::string ();
 
-    if (port_part.empty ()) d.dest_port = 700;
+    if (port_part.empty ()) d.dest_port = default_port;
     else if (!to_port (port_part, d.dest_port))
         throw std::invalid_argument ("invalid Multinet port in: " + device);
 
@@ -90,6 +109,19 @@ MultinetDevice MultinetDevice::parse (const std::string &device)
     return d;
 }
 
+MultinetDevice MultinetDevice::from (const CircuitConfig &c)
+{
+    MultinetDevice d = parse (c.device, c.tls ? 443 : 700);
+    d.tls      = c.tls;
+    d.tls_peer = c.tls_peer;
+    d.token    = c.token;
+    if (d.tls && d.mode != Mode::connect && d.mode != Mode::server)
+        throw std::invalid_argument ("Multinet over TLS is connect or server: "
+                                     "the answering end makes a circuit for "
+                                     "each caller");
+    return d;
+}
+
 std::string MultinetDevice::str () const
 {
     const char *m = mode == Mode::connect ? "connect"
@@ -97,7 +129,8 @@ std::string MultinetDevice::str () const
                   : mode == Mode::server  ? "server" : "udp";
     return std::string (m) + " dest " + (destination.empty () ? "*" : destination)
         + ":" + std::to_string (dest_port)
-        + " source :" + std::to_string (source_port);
+        + " source :" + std::to_string (source_port)
+        + (tls ? " tls" : "");
 }
 
 // -------------------------------------------------------------- Multinet
@@ -117,7 +150,18 @@ std::unique_ptr<Datalink> Multinet::create (Element *owner,
                                             const std::string &device,
                                             const std::string &source_host)
 {
-    MultinetDevice dev = MultinetDevice::parse (device);
+    CircuitConfig c;
+    c.name = name;
+    c.device = device;
+    return create (owner, c, source_host);
+}
+
+std::unique_ptr<Datalink> Multinet::create (Element *owner,
+                                            const CircuitConfig &c,
+                                            const std::string &source_host)
+{
+    MultinetDevice dev = MultinetDevice::from (c);
+    const std::string &name = c.name;
     switch (dev.mode) {
     case MultinetDevice::Mode::connect:
         return std::make_unique<ConnectMultinet> (owner, name, dev, source_host);
@@ -215,6 +259,10 @@ void TcpMultinet::disconnect ()
         txbuf_.clear ();
         txoff_ = 0;
         blocked_ = false;
+        if (tls_) {
+            tls_->shutdown ();
+            tls_.reset ();
+        }
     }
     if (socket_) {
         socket_.shutdown ();
@@ -222,17 +270,52 @@ void TcpMultinet::disconnect ()
     }
 }
 
+void TcpMultinet::use_tls (std::unique_ptr<tls::Session> s)
+{
+    std::lock_guard l (txm_);
+    tls_ = std::move (s);
+}
+
+long TcpMultinet::io_send (const std::uint8_t *p, std::size_t n)
+{
+    if (tls_) {
+        long r = tls_->write (p, n);
+        return r == tls::Session::would_block ? 0 : r;
+    }
+    for (;;) {
+        ssize_t r = sock_send (socket_.fd (), p, n);
+        if (r >= 0) return static_cast<long> (r);
+        int err = sock_errno ();
+        if (sock_interrupted (err)) continue;
+        return sock_would_block (err) ? 0 : -1;
+    }
+}
+
+long TcpMultinet::io_recv (std::uint8_t *p, std::size_t n, bool &would_block)
+{
+    would_block = false;
+    if (tls_) {
+        long r = tls_->read (p, n);
+        if (r == tls::Session::would_block) { would_block = true; return 0; }
+        return r;
+    }
+    ssize_t r = sock_recv (socket_.fd (), p, n);
+    if (r < 0) {
+        int err = sock_errno ();
+        if (sock_would_block (err) || sock_interrupted (err)) {
+            would_block = true;
+            return 0;
+        }
+        return -1;
+    }
+    return static_cast<long> (r);
+}
+
 bool TcpMultinet::flush ()
 {
     while (txoff_ < txbuf_.size ()) {
-        ssize_t n = sock_send (socket_.fd (), txbuf_.data () + txoff_,
-                               txbuf_.size () - txoff_);
-        if (n < 0) {
-            int err = sock_errno ();
-            if (sock_interrupted (err)) continue;
-            if (!sock_would_block (err)) return false;
-            n = 0;
-        }
+        long n = io_send (txbuf_.data () + txoff_, txbuf_.size () - txoff_);
+        if (n < 0) return false;
         if (n == 0) {
             // Full.  Keep only what is still to go.
             blocked_ = true;
@@ -280,54 +363,78 @@ void TcpMultinet::receive_loop ()
     Bytes in;
     std::vector<std::uint8_t> buf (64 * 1024);
     std::vector<WorkPtr> frames;
+    // With TLS: the connection is used by one thread at a time, so reads
+    // too are made holding txm_.  It may hold decrypted bytes poll knows
+    // nothing of (more), and a read may need to write (read_wants_write).
+    bool secure;
+    bool more = false, read_wants_write = false;
+    {
+        std::lock_guard l (txm_);
+        secure = tls_ != nullptr;
+        more = secure && tls_->pending () > 0;
+    }
     for (;;) {
         bool blocked;
         {
             std::lock_guard l (txm_);
             blocked = blocked_;
         }
-        pollfd p[2] {};
-        p[0].fd = socket_.fd ();
-        p[0].events = static_cast<short> (POLLIN | (blocked ? POLLOUT : 0));
-        std::size_t nfds = 1;
-        if (wake_) {
-            p[1].fd = wake_.fd ();
-            p[1].events = POLLIN;
-            nfds = 2;
-        }
-        // The wake socket, or failing that the timeout, brings it back to
-        // a connection that has filled meanwhile.
-        int n = sock_poll (p, nfds, poll_timeout_ms);
-        if (stopping ()) return;
-        if (n < 0) {
-            if (sock_interrupted (sock_errno ())) continue;
-            DN_TRACE ("receive loop on {} ending: poll failed", name_);
-            return;
-        }
-        if (n == 0) continue;
-
-        if (nfds == 2 && p[1].revents) {
-            std::uint8_t junk[64];
-            while (sock_recv (wake_.fd (), junk, sizeof junk) > 0) {}
-        }
-        if (p[0].revents & (POLLERR | POLLNVAL)) {
-            DN_TRACE ("receive loop on {} ending: socket error", name_);
-            return;
-        }
-        if (p[0].revents & POLLOUT) {
-            std::lock_guard l (txm_);
-            if (!flush ()) {
-                DN_TRACE ("receive loop on {} ending: send failed", name_);
+        if (!more) {
+            pollfd p[2] {};
+            p[0].fd = socket_.fd ();
+            p[0].events = static_cast<short> (
+                POLLIN | (blocked || read_wants_write ? POLLOUT : 0));
+            std::size_t nfds = 1;
+            if (wake_) {
+                p[1].fd = wake_.fd ();
+                p[1].events = POLLIN;
+                nfds = 2;
+            }
+            // The wake socket, or failing that the timeout, brings it back
+            // to a connection that has filled meanwhile.
+            int n = sock_poll (p, nfds, poll_timeout_ms);
+            if (stopping ()) return;
+            if (n < 0) {
+                if (sock_interrupted (sock_errno ())) continue;
+                DN_TRACE ("receive loop on {} ending: poll failed", name_);
                 return;
             }
-        }
-        if (!(p[0].revents & (POLLIN | POLLHUP))) continue;
+            if (n == 0) continue;
 
-        ssize_t got = sock_recv (socket_.fd (), buf.data (), buf.size ());
-        if (got < 0) {
-            int err = sock_errno ();
-            if (sock_would_block (err) || sock_interrupted (err)) continue;
+            if (nfds == 2 && p[1].revents) {
+                std::uint8_t junk[64];
+                while (sock_recv (wake_.fd (), junk, sizeof junk) > 0) {}
+            }
+            if (p[0].revents & (POLLERR | POLLNVAL)) {
+                DN_TRACE ("receive loop on {} ending: socket error", name_);
+                return;
+            }
+            if ((p[0].revents & POLLOUT) && blocked) {
+                std::lock_guard l (txm_);
+                if (!flush ()) {
+                    DN_TRACE ("receive loop on {} ending: send failed", name_);
+                    return;
+                }
+            }
+            if (!(p[0].revents & (POLLIN | POLLHUP))
+                && !(read_wants_write && (p[0].revents & POLLOUT)))
+                continue;
+        } else if (stopping ()) {
+            return;
         }
+
+        bool would_block = false;
+        long got;
+        if (secure) {
+            std::lock_guard l (txm_);
+            if (!tls_) return;
+            got = io_recv (buf.data (), buf.size (), would_block);
+            more = got > 0 && tls_->pending () > 0;
+            read_wants_write = would_block && tls_->wants_write ();
+        } else {
+            got = io_recv (buf.data (), buf.size (), would_block);
+        }
+        if (would_block) continue;
         if (got <= 0) {
             DN_TRACE ("receive loop on {} ending: connection closed", name_);
             return;
@@ -451,8 +558,53 @@ bool ConnectMultinet::check_connection ()
             return false;
         }
         DN_TRACE ("Multinet {} connected", name_);
-        return true;
+        return !dev_.tls || start_tls ();
     }
+}
+
+bool ConnectMultinet::start_tls ()
+{
+    const std::string where = dev_.destination + ":" + std::to_string (dev_.dest_port);
+    std::string why;
+    if (!ctx_) ctx_ = tls::Context::client (tls::multinet_alpn, why);
+    if (!ctx_) {
+        DN_ERROR ("Multinet {}: no TLS: {}", name_, why);
+        return false;
+    }
+    // The server name goes only with a name: an address is not one.
+    bool named = false;
+    for (char c : dev_.destination)
+        if (std::isalpha (static_cast<unsigned char> (c))) named = true;
+    auto s = std::make_unique<tls::Session> (*ctx_, socket_.fd (), false,
+                                             named ? dev_.destination : "");
+    why = s->handshake (tls_wait_ms, [this] { return stopping (); });
+    if (!why.empty ()) {
+        if (!stopping ())
+            DN_INFO ("Multinet {}: TLS with {} failed: {}", name_, where, why);
+        return false;
+    }
+    // Before the token goes: only to the node meant.
+    std::string fp = s->peer_fingerprint ();
+    if (!tls::same_fingerprint (fp, dev_.tls_peer)) {
+        DN_WARN ("Multinet {}: {} is not the node expected: its key is {}, "
+                 "--tls-peer says {}", name_, where,
+                 fp.empty () ? std::string ("missing") : fp, dev_.tls_peer);
+        return false;
+    }
+    std::string line;
+    if (!s->write_all ("DNMT1 " + dev_.token + "\n", tls_wait_ms)
+        || !s->read_line (line, tls_wait_ms)) {
+        DN_INFO ("Multinet {}: {} gave no answer to our token", name_, where);
+        return false;
+    }
+    if (line != "OK") {
+        DN_WARN ("Multinet {}: {} refused us: {}", name_, where,
+                 line.rfind ("NO ", 0) == 0 ? line.substr (3) : line);
+        return false;
+    }
+    DN_DEBUG ("Multinet {}: TLS with {} up", name_, where);
+    use_tls (std::move (s));
+    return true;
 }
 
 // -------------------------------------------------------- ListenMultinet
@@ -597,13 +749,15 @@ void UdpMultinet::send (Bytes msg)
 
 AcceptedMultinet::AcceptedMultinet (Element *owner, std::string name,
                                     MultinetDevice dev, Socket conn,
-                                    std::string peer, RetireFn retire)
+                                    std::string peer, RetireFn retire,
+                                    std::unique_ptr<tls::Session> tls)
     : TcpMultinet (owner, std::move (name), std::move (dev)),
       peer_ (std::move (peer)), retire_ (std::move (retire))
 {
     // The receive thread starts only when the port is opened, so this is
     // set well before anything reads it.
     socket_ = std::move (conn);
+    if (tls) use_tls (std::move (tls));
 }
 
 bool AcceptedMultinet::validate (Work &w)
@@ -665,6 +819,9 @@ MultinetServer::MultinetServer (Element *owner, const CircuitConfig &c,
 {
     for (const std::string &h : config_.allow)
         allow_.emplace_back (h, 0);
+    // Over TLS it is always on the HTTPS port (the configuration sees to
+    // that): the web server hands it its callers.
+    shares_https_ = dev_.tls;
     DN_DEBUG ("Multinet server {} initialized: {}, at most {} connections{}",
               config_.name, dev_.str (), config_.max_connections,
               allow_.empty () ? std::string (", from anywhere")
@@ -681,6 +838,11 @@ void MultinetServer::start ()
 {
     if (thread_.joinable ()) return;
     stopping_.store (false);
+    if (shares_https_) {
+        DN_INFO ("Multinet server {} takes TLS callers on the HTTPS port, {}",
+                 config_.name, dev_.source_port);
+        return;
+    }
     thread_ = std::thread ([this] { accept_loop (); });
 }
 
@@ -771,18 +933,48 @@ void MultinetServer::accept_loop ()
             continue;           // otherwise conn closes here
         }
         conn.set_nodelay ();
-        claimed_.fetch_add (1);
-        // Hand it to the node thread, which owns the circuit tables.  The
-        // socket goes in a shared_ptr only because the work item must be
-        // copyable.
-        auto sp = std::make_shared<Socket> (std::move (conn));
-        std::string desc = peer.str ();
-        if (node ())
-            node ()->add_work (std::make_unique<CallbackWork> (
-                [this, sp, desc] { accepted (sp, desc); }));
+        take (std::move (conn), nullptr, peer, {});
     }
     listener_.close ();
     held_.clear ();
+}
+
+void MultinetServer::take (Socket conn, std::unique_ptr<tls::Session> s,
+                           const Endpoint &peer, std::string token)
+{
+    claimed_.fetch_add (1);
+    // Hand it to the node thread, which owns the circuit tables.  The
+    // socket goes in a shared_ptr only because the work item must be
+    // copyable.
+    auto sp = std::make_shared<Socket> (std::move (conn));
+    auto ss = std::make_shared<std::unique_ptr<tls::Session>> (std::move (s));
+    std::string desc = peer.str ();
+    if (node ())
+        node ()->add_work (std::make_unique<CallbackWork> (
+            [this, sp, ss, desc, token] { accepted (sp, ss, desc, token); }));
+}
+
+bool MultinetServer::adopt (Socket &conn, std::unique_ptr<tls::Session> &s,
+                            const Endpoint &peer, const std::string &token,
+                            std::string &why)
+{
+    if (stopping_.load ()) { why = "not taking callers now"; return false; }
+    if (!allowed (peer)) {
+        DN_INFO ("Multinet server {} refused connection from {}: not an "
+                 "allowed host", config_.name, peer.str ());
+        why = "not an allowed host";
+        return false;
+    }
+    if (claimed_.load () >= config_.max_connections) {
+        DN_INFO ("Multinet server {} refused connection from {}: already {} "
+                 "connections (--max {})", config_.name, peer.str (),
+                 claimed_.load (), config_.max_connections);
+        why = "too many connections";
+        return false;
+    }
+    conn.set_nodelay ();
+    take (std::move (conn), std::move (s), peer, token);
+    return true;
 }
 
 std::string MultinetServer::next_name () const
@@ -797,8 +989,13 @@ std::string MultinetServer::next_name () const
 }
 
 void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
-                               const std::string &peer)
+                               const std::shared_ptr<std::unique_ptr<tls::Session>> &s,
+                               const std::string &peer, const std::string &token)
 {
+    // A TLS caller is told why it is turned away.
+    auto refuse = [&] (const std::string &why) {
+        if (*s) (*s)->write_all ("NO " + why + "\n", 1000);
+    };
     // Accepted just before the server was stopped (its line removed, or
     // the node stopping): there is no server to make a circuit for now.
     if (stopping_.load ()) {
@@ -810,6 +1007,7 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
     if (!owner) {
         DN_INFO ("Multinet server {} refused connection from {}: no "
                  "routing layer to take it", config_.name, peer);
+        refuse ("no routing here");
         claimed_.fetch_sub (1);
         return;                 // the socket closes with the last reference
     }
@@ -820,14 +1018,35 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
         DN_WARN ("Multinet server {} refused connection from {}: already "
                  "{} connections (--max {})", config_.name, peer,
                  live_.size (), config_.max_connections);
+        refuse ("too many connections");
         claimed_.fetch_sub (1);
         return;
+    }
+
+    // A TLS caller's token says whose it is, and so which nodes it may be.
+    std::optional<Admission> adm;
+    if (*s) {
+        Admission a;
+        if (!node () || !node ()->admit_token (token, a)) {
+            DN_INFO ("Multinet server {} refused connection from {}: token "
+                     "not recognised", config_.name, peer);
+            refuse ("token not recognised");
+            claimed_.fetch_sub (1);
+            return;
+        }
+        // Before the circuit's thread starts: one thread at a time.
+        if (!(*s)->write_all ("OK\n", 2000)) {
+            claimed_.fetch_sub (1);
+            return;
+        }
+        adm = std::move (a);
     }
 
     std::string name = next_name ();
     auto dl = std::make_unique<AcceptedMultinet> (
         dll, name, dev_, std::move (*conn), peer,
-        [this] (const std::string &n) { retire (n); });
+        [this] (const std::string &n) { retire (n); }, std::move (*s));
+    dl->set_admission (adm);
     Datalink *raw = dl.get ();
     dll->add_circuit (std::move (dl));
 
@@ -843,8 +1062,9 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
         return;
     }
     live_.insert (name);
-    DN_INFO ("Multinet server {}: connection from {} is circuit {}",
-             config_.name, peer, name);
+    DN_INFO ("Multinet server {}: connection from {}{} is circuit {}",
+             config_.name, peer, adm ? " (" + who (*adm) + ")" : std::string (),
+             name);
 }
 
 void MultinetServer::retire (const std::string &name)

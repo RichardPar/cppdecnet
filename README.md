@@ -137,6 +137,8 @@ circuit <name> <Multinet|Ethernet|DDCMP> <device> [options]
 | `Multinet <host>:<port>:connect` | point to point over TCP, outbound | none |
 | `Multinet <host>:<port>:listen` | point to point over TCP, inbound | none |
 | `Multinet [<host>]:<port>:server` | TCP, inbound, a circuit per caller | none |
+| `Multinet <host>:<port>:connect --tls` | TLS to another cppdecnet's server | none |
+| `Multinet [<host>]:server --tls` | TLS, inbound on the HTTPS port, a circuit per caller | none |
 | `Multinet <host>:<port>[:<lport>]` | point to point over UDP | none |
 | `Ethernet udp:<lport>:<host>:<rport>` | Ethernet frames in UDP | none |
 | `Ethernet tap:<dev>` | Linux TAP device | root, or a tap owned by the user |
@@ -216,6 +218,52 @@ Configured point to point circuits make the same check. A LAN circuit
 has no routing init to check, so a node that is already on a Multinet
 circuit and also turns up on Ethernet is not refused; the replacement is
 logged as a warning.
+
+**Multinet over TLS.** Between two cppdecnet nodes, Multinet can run
+inside TLS, on port 443 if you like, which gets through firewalls that
+stop port 700. PyDECnet does not speak it, so it is only used when both
+lines say `--tls`. The answering end is always a server line, and each
+caller gets a circuit of its own (`MUL-0`, `MUL-1`, ...), as above:
+
+```
+# the hub: HTTPS and Multinet share port 443
+http --http-port 80 --https-port 443 --state /var/lib/decnet
+circuit mul Multinet :server --tls --cost 3
+
+# a node calling it (one line in the file)
+circuit hub Multinet hub.example.org:443:connect --tls --tls-peer SHA256:26fc...9546 --token 3f9a...
+```
+
+`samples/tls-client.conf` is a complete calling node. When a token is
+made (a new account, or **New token**), the hub's page shows that whole
+line, token included, once: copy it into the calling node's Circuits page
+(**Paste a line**) or its configuration file.
+
+- **The hub proves who it is** with its key. `--tls-peer` is the SHA-256
+  of the hub's public key: the hub logs it at start (`tls: this node's
+  key fingerprint is ...`), shows it on each account's password page, and
+  `decnetd --tls-fingerprint <config>` prints it. The key is the one the
+  HTTPS pages use, so a certificate renewed with the same key keeps the
+  same fingerprint. A caller that finds a different key logs both and
+  sends nothing.
+- **The caller proves who it is** with a token, from one of the hub's web
+  accounts (see Accounts below). Once the token is accepted, the node
+  that calls must be one the account covers: a user's ranges, a zone
+  admin's areas, or anything for a system account. A user with
+  `1.100-1.200` can bring up 1.150, but a caller claiming 1.300 with that
+  token is refused at its routing init, logged as `MUL-0: rejecting
+  neighbour 1.300 from ...: outside the allocation of BOB, whose token it
+  gave`. A token that matches no account is refused before any circuit
+  is made.
+- **One port for both.** A `--tls` server line is always on the HTTPS
+  port: leave its port out (`:server --tls`) or give the same one; any
+  other is a configuration error. It does not listen itself. Callers that
+  ask for it by ALPN (`decnet-multinet`) are handed to it, and browsers
+  get the pages as before.
+- **Requirements.** The server needs web accounts, so an `http` line with
+  HTTPS. Both ends need a decnetd built with OpenSSL. On a connect line
+  with `--tls` the port defaults to 443. `--max` and `--allow` work as for any server
+  line.
 
 **DDCMP.** Over TCP both ends listen and connect and the first connection
 wins, as SIMH does. Serial lines run raw 8N1 with no flow control. The
@@ -541,7 +589,14 @@ certificate the first time.
   characters. Removing an
   account, or setting a new password for someone else, ends their
   sessions at once. Everyone can change their own password: click your
-  name in the header. Accounts from before the three roles carry on:
+  name in the header.
+- **Tokens.** Every account has a token, for a node of its to connect by
+  Multinet over TLS (see Circuits). It is shown once, when the account
+  is made or **New token** is pressed, under **Manage** or on your own
+  password page. Afterwards only its first four characters are shown;
+  `web-users` keeps only those and its SHA-256. A new token stops the old
+  one at once, though a circuit already up stays up. Your password page
+  also shows the circuit line to use, with this node's fingerprint. Accounts from before the three roles carry on:
   `admin` reads as a system account, `viewer` as a user with no range.
 - **Sessions.** The header of every page shows who is signed in, with a
   **Sign out** button. A session ends on **Sign out**, after two hours

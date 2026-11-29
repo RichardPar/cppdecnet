@@ -536,3 +536,12 @@ void Node::mainloop ()
 }
 
 }   // namespace decnet
+
+namespace decnet {
+
+bool Node::admit_token (const std::string &token, datalink::Admission &out) const
+{
+    return http_ && http_->admit_token (token, out);
+}
+
+}   // namespace decnet

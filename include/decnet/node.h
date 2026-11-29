@@ -27,7 +27,7 @@ namespace decnet {
 
 class Config;
 
-namespace datalink { class DatalinkLayer; }
+namespace datalink { class DatalinkLayer; struct Admission; }
 namespace routing  { class BaseRouter; }
 namespace nsp      { class NSP; }
 namespace session  { class Session; }
@@ -125,6 +125,12 @@ public:
     mop::Mop *mop () const noexcept { return mop_.get (); }
     events::EventLogger *event_logger () const noexcept
     { return event_logger_.get (); }
+    http::Server *http () const noexcept { return http_.get (); }
+
+    // Which nodes a Multinet over TLS caller giving token may be: those of
+    // the web account it belongs to.  False if it is no account's, or
+    // there are no web accounts.  Node thread only.
+    bool admit_token (const std::string &token, datalink::Admission &out) const;
 
     // Raise an event.  The source node is filled in here, so a caller only
     // has to say what happened and to what.  Port of Node.logevent.

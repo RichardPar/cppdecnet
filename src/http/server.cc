@@ -11,6 +11,7 @@
 #include "decnet/common/work.h"
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
+#include "decnet/datalink/multinet.h"
 #include "decnet/nice/nml.h"
 #include "decnet/nice/packets.h"
 #include "decnet/node.h"
@@ -311,12 +312,15 @@ form.stack { display: flex; flex-direction: column; gap: 12px; }
 form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
 form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;
              color: var(--muted); font-weight: 550; }
-input, select { font: 14px var(--sans); color: var(--ink); background: var(--panel);
-                border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
-                min-width: 0; }
+input, select, textarea { font: 14px var(--sans); color: var(--ink);
+                          background: var(--panel); border: 1px solid var(--line);
+                          border-radius: 8px; padding: 7px 10px; min-width: 0; }
+textarea.mono { font: 13px var(--mono); width: 100%; box-sizing: border-box;
+                resize: vertical; }
+textarea.copy { margin-top: 8px; word-break: break-all; }
 form.row input, form.row select { width: 170px; }
 form.row input[type=number] { width: 100px; }
-input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 button.btn { font: 600 13.5px var(--sans); border: 0; border-radius: 8px;
              padding: 8px 14px; background: var(--accent); color: var(--accent-ink);
              cursor: pointer; }
@@ -342,6 +346,7 @@ table.list td.addr .also { font-family: var(--sans); color: var(--muted);
 details.manage > summary { cursor: pointer; color: var(--accent); font-weight: 600;
                            font-size: 13px; list-style: none; user-select: none; }
 details.manage > summary::-webkit-details-marker { display: none; }
+.mono { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
 details.manage > summary::after { content: " \25be"; }
 details.manage[open] > summary::after { content: " \25b4"; }
 details.manage .forms { display: flex; flex-direction: column; gap: 8px;
@@ -925,6 +930,9 @@ void Server::start ()
         } else {
             DN_INFO ("https: monitoring{} on port {}",
                      live_ ? " and configuration" : "", https_port_);
+            if (!tls_->fingerprint ().empty ())
+                DN_INFO ("tls: this node's key fingerprint is {}",
+                         tls_->fingerprint ());
             tls_thread_ = std::thread ([this] { run (tls_listener_, true); });
         }
     }
@@ -940,6 +948,53 @@ void Server::stop ()
     }
     if (thread_.joinable ()) thread_.join ();
     if (tls_thread_.joinable ()) tls_thread_.join ();
+}
+
+void Server::hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s)
+{
+    Endpoint peer = peer_of (conn.fd ());
+    std::optional<std::string> token = datalink::read_multinet_hello (*s, 10000);
+    if (!token) {
+        DN_INFO ("https: Multinet caller {} gave no token", peer.str ());
+        return;
+    }
+    datalink::DatalinkLayer *dll = node_ ? node_->datalink () : nullptr;
+    std::string why = "no Multinet server here";
+    if (dll) {
+        conn.set_nonblocking ();
+        why = dll->adopt_tls (https_port_, conn, s, peer, *token);
+        if (why.empty ()) return;
+    }
+    DN_INFO ("https: Multinet caller {} refused: {}", peer.str (), why);
+    s->write_all ("NO " + why + "\n", 1000);
+}
+
+bool Server::admit_token (const std::string &token, datalink::Admission &out) const
+{
+    if (!accounts_) return false;
+    const WebAccount *a = accounts_->by_token (token);
+    if (!a) return false;
+    out = {};
+    out.account = a->name;
+    switch (a->role) {
+    case Role::system:
+        out.any = true;
+        break;
+    case Role::zone:
+        for (unsigned area : a->areas)
+            out.ranges.emplace_back (Nodeid (area, 1), Nodeid (area, 1023));
+        break;
+    case Role::user:
+        for (const AddressRange &r : a->ranges)
+            out.ranges.emplace_back (r.first, r.last);
+        break;
+    }
+    return true;
+}
+
+std::string Server::fingerprint () const
+{
+    return tls_ ? tls_->fingerprint () : std::string ();
 }
 
 void Server::run (Socket &listener, bool secure)
@@ -959,9 +1014,18 @@ void Server::run (Socket &listener, bool secure)
 void Server::handle (Socket conn, bool secure)
 {
     set_timeouts (conn.fd ());
-    std::unique_ptr<Stream> io = secure ? tls_->accept (conn.fd ())
-                                        : plain_stream (conn.fd ());
-    if (!io) return;
+    std::unique_ptr<Stream> io;
+    if (secure) {
+        std::unique_ptr<tls::Session> s = tls_->handshake (conn.fd ());
+        if (!s) return;
+        if (s->alpn () == tls::multinet_alpn) {
+            hand_to_multinet (std::move (conn), std::move (s));
+            return;
+        }
+        io = tls_stream (std::move (s));
+    } else {
+        io = plain_stream (conn.fd ());
+    }
 
     // Read the headers, then as much body as they say there is.
     constexpr std::size_t max_head = 32 * 1024, max_body = 64 * 1024;

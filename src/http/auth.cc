@@ -1,5 +1,7 @@
 #include "decnet/http/auth.h"
 
+#include "decnet/common/tls.h"
+
 #include "decnet/common/logging.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/liveconfig.h"
@@ -267,9 +269,19 @@ WebAccounts::WebAccounts (std::string path) : path_ (std::move (path))
         if (auto h = raw.find ('#'); h != std::string::npos) raw.erase (h);
         std::istringstream in (raw);
         WebAccount a;
-        std::string role, alloc;
+        std::string role, alloc, word;
         if (!(in >> a.name >> role >> a.hash)) continue;
-        in >> alloc;
+        while (in >> word) {
+            if (word.rfind ("token=", 0) == 0) {
+                std::string t = word.substr (6);
+                if (auto c = t.find (':'); c != std::string::npos) {
+                    a.token_hint = t.substr (0, c);
+                    a.token_hash = t.substr (c + 1);
+                }
+            } else if (alloc.empty ()) {
+                alloc = word;
+            }
+        }
         a.name = upper (a.name);
         // Anything unknown gets the least: a user with nothing to change.
         a.role = parse_role (role).value_or (Role::user);
@@ -342,7 +354,8 @@ std::string WebAccounts::check_allocation (const std::string &name, Role role,
 }
 
 std::string WebAccounts::add (const std::string &raw, const std::string &password,
-                              Role role, const Allocation &alloc)
+                              Role role, const Allocation &alloc,
+                              std::string *token_out)
 {
     std::string name = upper (raw);
     if (std::string why = check_name (name); !why.empty ()) return why;
@@ -351,9 +364,16 @@ std::string WebAccounts::add (const std::string &raw, const std::string &passwor
     if (std::string why = check_allocation (name, role, alloc); !why.empty ()) return why;
     std::string hash = dap::hash_password (password);
     if (hash.size () < 13) return "could not hash that password";
-    WebAccount a { name, role, hash, {}, {} };
+    WebAccount a { name, role, hash, {}, {}, {}, {} };
     if (role == Role::zone) a.areas = alloc.areas;
     if (role == Role::user) a.ranges = alloc.ranges;
+    // Its token, for a node of its to connect with.
+    std::string token = random_token (16);
+    if (std::string h = tls::sha256_hex (token); !token.empty () && !h.empty ()) {
+        a.token_hint = token.substr (0, 4);
+        a.token_hash = h;
+        if (token_out) *token_out = token;
+    }
     accounts_.push_back (a);
     if (std::string err = save (); !err.empty ()) {
         accounts_.pop_back ();
@@ -365,6 +385,40 @@ std::string WebAccounts::add (const std::string &raw, const std::string &passwor
 }
 
 std::string WebAccounts::normal (const std::string &name) { return upper (name); }
+
+std::string WebAccounts::new_token (const std::string &name, std::string &token)
+{
+    std::string n = upper (name);
+    auto it = std::find_if (accounts_.begin (), accounts_.end (),
+                            [&] (const WebAccount &a) { return a.name == n; });
+    if (it == accounts_.end ()) return "there is no account " + n;
+    std::string t = random_token (16);
+    std::string h = tls::sha256_hex (t);
+    if (t.empty () || h.empty ())
+        return "this decnetd cannot make tokens: it was built without OpenSSL";
+    WebAccount before = *it;
+    it->token_hint = t.substr (0, 4);
+    it->token_hash = h;
+    if (std::string err = save (); !err.empty ()) {
+        *it = before;
+        return err;
+    }
+    DN_INFO ("web configuration: account {} has a new token", n);
+    token = t;
+    return {};
+}
+
+const WebAccount *WebAccounts::by_token (const std::string &token) const
+{
+    if (token.empty ()) return nullptr;
+    std::string h = tls::sha256_hex (token);
+    if (h.empty ()) return nullptr;
+    const WebAccount *found = nullptr;
+    // Every account is looked at, the same way, whichever matches.
+    for (const WebAccount &a : accounts_)
+        if (same_secret (a.token_hash, h) && !a.token_hash.empty ()) found = &a;
+    return found;
+}
 
 std::size_t WebAccounts::systems () const
 {
@@ -447,10 +501,15 @@ std::string WebAccounts::save ()
          "# role is system, zone (a zone admin, for the areas listed) or user\n"
          "# (for the address ranges listed).\n"
          "#\n"
-         "# name    role    password hash    allocation\n";
+         "# A token is for another node to connect by Multinet over TLS:\n"
+         "# its first characters and its SHA-256.\n"
+         "#\n"
+         "# name    role    password hash    allocation    token\n";
     for (const WebAccount &a : accounts_) {
         o << a.name << " " << role_name (a.role) << " " << a.hash;
         if (std::string al = a.allocation (); !al.empty ()) o << " " << al;
+        if (!a.token_hash.empty ())
+            o << " token=" << a.token_hint << ":" << a.token_hash;
         o << "\n";
     }
     return write_file_atomic (path_, o.str (), 0600);

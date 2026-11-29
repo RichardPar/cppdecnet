@@ -1,6 +1,7 @@
 #include "decnet/config.h"
 
 #include "decnet/common/logging.h"
+#include "decnet/common/tls.h"
 
 #include <algorithm>
 #include <random>
@@ -158,6 +159,37 @@ Config Config::from_string (const std::string &text, const std::string &source)
         } catch (const std::exception &e) {
             throw std::runtime_error (where + ": " + e.what ());
         }
+    }
+    // A TLS server line checks callers' tokens against the web accounts,
+    // and takes them on the HTTPS port, where the web server hands them
+    // over: its own port is left out or is the same.
+    for (CircuitConfig &c : cfg.circuits_) {
+        const std::string suffix = ":server";
+        if (!c.tls || c.device.size () < suffix.size ()
+            || c.device.compare (c.device.size () - suffix.size (), suffix.size (), suffix) != 0)
+            continue;
+        if (!cfg.web_config ())
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line checks callers' tokens "
+                                      "against the web accounts, so it needs "
+                                      "an http line with HTTPS");
+        // [host][:port]:server
+        std::string base = c.device.substr (0, c.device.size () - suffix.size ());
+        std::string host = base, port;
+        std::size_t colon = base.rfind (':');
+        std::size_t bracket = base.rfind (']');
+        if (colon != std::string::npos
+            && (bracket == std::string::npos || colon > bracket)) {
+            host = base.substr (0, colon);
+            port = base.substr (colon + 1);
+        }
+        const std::string https = std::to_string (cfg.https_port ());
+        if (!port.empty () && port != https)
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line is on the HTTPS port, "
+                                      + https + ": give :" + https
+                                      + ":server or leave the port out");
+        c.device = host + ":" + https + suffix;
     }
     return cfg;
 }
@@ -328,6 +360,37 @@ void Config::apply (ConfigLine line)
                     }
                 }
             }
+        }
+        c.tls      = has (line, "tls");
+        c.tls_peer = opt (line, "tls-peer", empty);
+        c.token    = opt (line, "token", empty);
+        if (c.tls || !c.tls_peer.empty () || !c.token.empty ()) {
+            auto ends = [&] (const char *t) {
+                std::string tail = t;
+                return c.device.size () >= tail.size ()
+                    && c.device.compare (c.device.size () - tail.size (),
+                                         tail.size (), tail) == 0;
+            };
+            const bool connect = ends (":connect");
+            if (c.type != "Multinet")
+                throw std::runtime_error ("--tls is for Multinet circuits");
+            if (!c.tls)
+                throw std::runtime_error ("--tls-peer and --token need --tls");
+            if (!tls::available ())
+                throw std::runtime_error ("--tls: this decnetd was built "
+                                          "without OpenSSL");
+            if (!connect && !ends (":server"))
+                throw std::runtime_error ("--tls is for a connect circuit or a "
+                                          "server line (host:port:server), which "
+                                          "makes a circuit for each caller");
+            if (connect && !tls::valid_fingerprint (c.tls_peer))
+                throw std::runtime_error ("--tls on a connect circuit needs "
+                                          "--tls-peer SHA256:<64 hex digits>, "
+                                          "the other node's key fingerprint");
+            if (connect && c.token.empty ())
+                throw std::runtime_error ("--tls on a connect circuit needs "
+                                          "--token, from the other node's "
+                                          "web account");
         }
         c.raw            = std::move (line);
         // A Multinet server line's name is only the prefix for the circuits

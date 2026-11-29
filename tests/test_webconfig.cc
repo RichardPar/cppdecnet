@@ -14,7 +14,9 @@
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
 
+#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -268,7 +270,7 @@ DN_TEST (web, allocations_are_areas_or_ranges)
     Allocation u = parse_allocation (Role::user, "1.300-310, 1.100-1.200,1.5", why);
     DN_ASSERT (why.empty ());
     DN_ASSERT_EQ (u.ranges.size (), 3u);
-    WebAccount bob { "BOB", Role::user, "x", {}, u.ranges };
+    WebAccount bob { "BOB", Role::user, "x", {}, u.ranges, {}, {} };
     DN_ASSERT_EQ (bob.allocation (), std::string ("1.5,1.100-1.200,1.300-1.310"));
     DN_ASSERT (bob.covers (Nodeid::parse ("1.150")));
     DN_ASSERT (bob.covers (Nodeid::parse ("1.5")));
@@ -283,15 +285,15 @@ DN_TEST (web, allocations_are_areas_or_ranges)
     DN_ASSERT (parse_allocation (Role::system, "anything", why).ranges.empty ());
     DN_ASSERT (why.empty ());
 
-    WebAccount zed { "ZED", Role::zone, "x", { 1 }, {} };
+    WebAccount zed { "ZED", Role::zone, "x", { 1 }, {}, {}, {} };
     DN_ASSERT (zed.covers (Nodeid::parse ("1.900")));
     DN_ASSERT (!zed.covers (Nodeid::parse ("2.1")));
     DN_ASSERT (zed.manages (bob));
-    WebAccount far { "FAR", Role::user, "x", {}, { { Nodeid::parse ("2.1"), Nodeid::parse ("2.9") } } };
+    WebAccount far { "FAR", Role::user, "x", {}, { { Nodeid::parse ("2.1"), Nodeid::parse ("2.9") } }, {}, {} };
     DN_ASSERT (!zed.manages (far));
-    WebAccount none { "NONE", Role::user, "x", {}, {} };
+    WebAccount none { "NONE", Role::user, "x", {}, {}, {}, {} };
     DN_ASSERT (!zed.manages (none));        // no range: nobody's zone
-    WebAccount boss { "BOSS", Role::system, "x", {}, {} };
+    WebAccount boss { "BOSS", Role::system, "x", {}, {}, {}, {} };
     DN_ASSERT (!zed.manages (boss));
     DN_ASSERT (boss.manages (far) && boss.manages (zed));
     DN_ASSERT (!bob.manages (bob));
@@ -576,6 +578,119 @@ DN_TEST (web, a_user_with_no_range_may_look_but_not_change)
                          "only a zone admin or system account can see that"));
 }
 
+#ifdef DN_HAVE_OPENSSL
+DN_TEST (web, each_account_has_a_multinet_token)
+{
+    TempDir d;
+    std::string path = (d.path / "web-users").string ();
+    std::string why, token, token2;
+    {
+        WebAccounts a (path);
+        DN_ASSERT (a.add ("boss", "long enough", Role::system).empty ());
+        DN_ASSERT (a.add ("bob", "long enough", Role::user,
+                          parse_allocation (Role::user, "1.100-1.200", why), &token).empty ());
+        DN_ASSERT_EQ (token.size (), 32u);
+        DN_ASSERT (a.by_token (token) && a.by_token (token)->name == "BOB");
+        DN_ASSERT (!a.by_token ("nothing like it"));
+        DN_ASSERT (!a.by_token (""));
+    }
+    // The file keeps the token's hash, not the token, and reads it back.
+    std::string file = slurp (path);
+    DN_ASSERT (!contains (file, token));
+    DN_ASSERT (contains (file, "token=" + token.substr (0, 4) + ":"));
+    WebAccounts again (path);
+    DN_ASSERT (again.by_token (token) && again.by_token (token)->name == "BOB");
+    DN_ASSERT_EQ (again.find ("bob")->allocation (), std::string ("1.100-1.200"));
+    // A new one, and the old one is no more.
+    DN_ASSERT (again.new_token ("bob", token2).empty ());
+    DN_ASSERT (token2 != token);
+    DN_ASSERT (!again.by_token (token));
+    DN_ASSERT (again.by_token (token2));
+
+    // A line from before tokens loads, with none.
+    {
+        std::ofstream f (path);
+        f << "OLD user $y$x 1.5\n";
+    }
+    WebAccounts old (path);
+    DN_ASSERT (old.find ("old") && old.find ("old")->token_hash.empty ());
+    DN_ASSERT_EQ (old.find ("old")->allocation (), std::string ("1.5"));
+}
+
+DN_TEST (web, the_token_is_shown_once_when_made)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+        s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", path, {}, tok)).body;
+    };
+    std::string page = post (boss, "/accounts",
+        "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200");
+    DN_ASSERT (contains (page, "Its Multinet token, shown only now: "));
+    // Only once: the next look shows its first characters.
+    page = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (!contains (page, "shown only now"));
+    DN_ASSERT (contains (page, "New token"));
+    page = post (boss, "/accounts", "action=token&name=bob");
+    DN_ASSERT (contains (page, "A new Multinet token for BOB, shown only now: "));
+
+    // A user makes its own, from the password page.
+    std::string bob = token_of (s.serve (req ("POST", "/login",
+                                              "name=bob&password=long+enough")));
+    DN_ASSERT (!bob.empty ());
+    page = post (bob, "/config/password", "action=token");
+    DN_ASSERT (contains (page, "Your new Multinet token, shown only now: "));
+}
+
+// With the token, the whole line for the other node, once: pasted into
+// that node's Circuits page it is a circuit.
+DN_TEST (web, a_new_token_shows_the_line_to_paste)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+        s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", path, {}, tok)).body;
+    };
+    std::string page = post (boss, "/config/password", "action=token");
+    const std::string head = "circuit HUB Multinet ";
+    auto at = page.find (head);
+    DN_ASSERT (at != std::string::npos);
+    std::string line = page.substr (at, page.find ('<', at) - at);
+    DN_ASSERT (contains (line, ":connect --tls --tls-peer SHA256:"));
+    auto tk = line.find ("--token ");
+    DN_ASSERT (tk != std::string::npos);
+    std::string token = line.substr (tk + 8);
+    DN_ASSERT_EQ (token.size (), std::size_t (32));
+    // Once.
+    page = s.serve (req ("GET", "/config/password", {}, boss)).body;
+    DN_ASSERT (!contains (page, token));
+
+    // Pasted, broken over lines as a shell would have it, it is a circuit;
+    // the circuits list does not show the token.
+    std::string pasted = "circuit HUB Multinet 127.0.0.1:1:connect --tls \\\r\n"
+                         "  --tls-peer SHA256:" + std::string (64, 'a') + " --token " + token;
+    std::string enc;
+    for (char ch : pasted) {
+        if (std::isalnum (static_cast<unsigned char> (ch)) || ch == '-' || ch == '.') enc += ch;
+        else { char b[4]; std::snprintf (b, sizeof b, "%%%02X", static_cast<unsigned char> (ch)); enc += b; }
+    }
+    page = post (boss, "/config/circuits", "action=paste&line=" + enc);
+    DN_ASSERT (contains (page, "Circuit added."));
+    DN_ASSERT (contains (page, "HUB"));
+    DN_ASSERT (!contains (page, token));
+}
+#endif
+
 DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
 {
     TempDir d;
@@ -597,7 +712,7 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
 
     // The system account makes a zone admin for area 1.
     DN_ASSERT (contains (post (boss, "/accounts",
-        "action=add&name=zed&password=long+enough&role=zone&allocation=1"), "Account added"));
+        "action=add&name=zed&password=long+enough&role=zone&allocation=1"), "Account ZED added"));
     std::string zed = login ("zed", 1);
     DN_ASSERT (!zed.empty ());
     // The header says who and what.
@@ -618,7 +733,7 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
     // Users in area 1 only, and only users.
     DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200"),
-        "Account added"));
+        "Account BOB added"));
     DN_ASSERT (contains (post (zed, "/accounts",
         "action=add&name=far&password=long+enough&role=user&allocation=2.100-200"),
         "outside your areas"));

@@ -51,6 +51,14 @@ struct CircuitConfig {
     // comma separated, may be repeated; empty means any).
     unsigned    max_connections = 16;
     std::vector<std::string> allow;
+    // Multinet over TLS, with another cppdecnet (--tls).  A connect circuit
+    // gives the other node's key fingerprint (--tls-peer SHA256:...) and a
+    // token from one of its web accounts (--token); a server line checks
+    // the tokens callers give against its own accounts, and makes a
+    // circuit for each (MUL-0, MUL-1, ...).
+    bool        tls = false;
+    std::string tls_peer;
+    std::string token;
     // Set on the circuits a Multinet server makes, not from the config:
     // send our routing init only once the neighbour's has been accepted,
     // so a neighbour that is refused never sees us as up.
