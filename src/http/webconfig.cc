@@ -407,7 +407,7 @@ Response Server::config_page (const Request &req, Session *s,
             b += "<div class=\"pad\">" + form_open (here, "restart", s, "inline")
                + "<button class=\"btn danger\">Restart decnetd</button></form>"
                  "<p class=\"none small\">Every circuit drops for a few seconds, "
-                 "HECnet included.</p></div>";
+                 "the links to other nodes included.</p></div>";
         b += "</section>\n</div>\n";
     } else if (section == "nodes") {
         // --------------------------------------------------------- nodes
@@ -418,7 +418,7 @@ Response Server::config_page (const Request &req, Session *s,
                + input ("name", "Name", "text", {}, "placeholder=\"PNW\" maxlength=\"6\" required")
                + "<button class=\"btn\">Set</button></form>"
                  "<p class=\"none small\">A name set here wins over the configuration "
-                 "file and the HECnet list, and moves from any node that had it.</p>"
+                 "file and any fetched list, and moves from any node that had it.</p>"
                  "</section>\n";
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Set on the web</span>Node names</h2></div>";

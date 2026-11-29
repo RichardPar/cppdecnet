@@ -65,14 +65,14 @@ known defects in [BUGS.md](BUGS.md).
 ## Node names
 
 - [x] Fix `node @file`, which silently loaded nothing
-- [x] `node @hecnet --cache FILE`, fetched over HTTP, refreshed weekly
+- [x] `node @<url> --cache FILE`, fetched over HTTP, refreshed weekly
       with `If-Modified-Since`
 - [x] `decnetd --fetch-nodes` for cron
-- [ ] Fetch over DECnet instead: `MIM::HECNET:` needs DAP/FAL, or NICE
-      `COPY KNOWN NODES FROM MIM` needs a NICE client
+- [ ] Fetch over DECnet instead: from a file on another node needs a DAP
+      client, or NICE `COPY KNOWN NODES FROM node` needs a NICE client
 - [x] `node @neighbours`: names learned from each neighbour's known nodes,
       and from any node a link runs to (its executor), filling gaps only
-- [ ] Keep learned names across restarts (a `--cache` file, as `@hecnet`)
+- [ ] Keep learned names across restarts (a `--cache` file, as `@<url>`)
 
 ## Monitoring and API
 
@@ -90,7 +90,7 @@ known defects in [BUGS.md](BUGS.md).
 
 - [x] CTERM host (object 42): `chost` lines run local programs on a pseudo
       terminal for SET HOST, with a menu when there are several
-- [x] Test the CTERM host against VMS and RSX SET HOST (VAXXY, MIM)
+- [x] Test the CTERM host against VMS and RSX SET HOST (VAXXY for VMS, an RSX-11M-PLUS node for RSX)
 - [x] Remote terminal host (object 23, RSX variant) for RSX's RMT
 - [ ] Test object 23 against a real RSX RMT
 - [ ] CTERM host: check access control, or run the program as the user

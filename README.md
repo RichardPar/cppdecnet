@@ -4,18 +4,16 @@ A DECnet Phase IV node in C++, ported from Paul Koning's
 [PyDECnet](https://github.com/pkoning2/pydecnet). It reads PyDECnet
 configuration files and runs PyDECnet external applications unchanged.
 
-Built with [HECnet](http://mim.softjar.se/) in mind: the hobbyist
-DECnet network that links real and emulated DEC machines around the
-world, with its main router a PDP-11 running RSX-11M-PLUS in Stockholm.
-cppdecnet can run as an endnode or router on HECnet, and can act as a
-gateway between a local Ethernet segment and the rest of the network.
+cppdecnet can run as an endnode or router, on its own Ethernet segment
+or joined to other DECnet nodes over Multinet, and can act as a gateway
+between a local Ethernet segment and a wider network.
 
 ## Contents
 
 - [Status](#status)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
-- [Joining HECnet](#joining-hecnet)
+- [Joining a network](#joining-a-network)
 - [Monitoring](#monitoring)
   - [Web configuration](#web-configuration)
 - [Objects](#objects)
@@ -245,16 +243,13 @@ lists the stations already on a segment. Two endnodes do not form an
 adjacency with each other; if the segment has no router, configure the
 node as one. See `samples/pcap.conf` and `samples/pcap-router.conf`.
 
-## Joining HECnet
+## Joining a network
 
-HECnet connections, node names and node numbers are handled by Johnny
-Billquist; see the [HECnet page](http://mim.softjar.se/) for how to
-join. Nodes connect through Johnny's bridge program or over Multinet to
-an existing node. cppdecnet does not implement the bridge protocol yet, so
-use a Multinet link.
+To join an existing DECnet, get a node address from whoever runs it, and
+a Multinet link to one of its nodes: a host and port to connect to.
 
-`samples/hecnet.conf` is a level 1 router joining a local Ethernet
-segment to HECnet:
+`samples/gateway.conf` is a level 1 router joining a local Ethernet
+segment to a wider network over Multinet:
 
 ```
 node 29.150 CPPNOD
@@ -273,13 +268,13 @@ Use `--type l2router` only if your node is to be an area router.
 ### Node names
 
 `node @<file>` reads a node name database: lines of `<address> <NAME>`,
-the format of the HECnet `nodenames.dat`.
+the format PyDECnet reads.
 
-`node @hecnet --cache <file>` keeps that list up to date from the one
-Johnny Billquist maintains at `http://mim.softjar.se/hecnet.dat`:
+`node @<url> --cache <file>` keeps such a list up to date from a web
+server, if your network publishes one:
 
 ```
-node @hecnet --cache /var/lib/decnet/hecnet.dat
+node @http://names.example.org/nodes.dat --cache /var/lib/decnet/nodes.dat
 ```
 
 The configuration only ever reads the cache, so the node starts with the
@@ -290,23 +285,22 @@ and never how anything routes.
 
 Refresh is weekly by default, `--refresh <seconds>` to change it, zero to
 fetch once at startup. Each refresh sends `If-Modified-Since` with the
-`Last-Modified` from the previous fetch, which MIM answers with `304 Not
-Modified` when nothing has changed, so the usual weekly cost is one small
-exchange and no rewrite.
+`Last-Modified` from the previous fetch, which a server answers with `304
+Not Modified` when nothing has changed, so the usual weekly cost is one
+small exchange and no rewrite.
 
 A name the configuration gives is never overwritten by a fetched one, so
-local overrides stay put wherever they appear in the file. `node @<url>`
-also works if you want a list from somewhere else; only `http://` is
-supported, as there is no TLS.
+local overrides stay put wherever they appear in the file. Only `http://`
+is supported, as there is no TLS.
 
 `decnetd --fetch-nodes <config>` refreshes the caches and exits, for cron
 or for a first run:
 
 ```
-$ decnetd --fetch-nodes /etc/decnet/myhecnet.conf
-1257 node names from http://mim.softjar.se/hecnet.dat to /var/lib/decnet/hecnet.dat
-$ decnetd --fetch-nodes /etc/decnet/myhecnet.conf
-http://mim.softjar.se/hecnet.dat unchanged since Thu, 17 Sep 2026 22:52:00 GMT
+$ decnetd --fetch-nodes /etc/decnet/decnetd.conf
+1257 node names from http://names.example.org/nodes.dat to /var/lib/decnet/nodes.dat
+$ decnetd --fetch-nodes /etc/decnet/decnetd.conf
+http://names.example.org/nodes.dat unchanged since Thu, 17 Sep 2026 22:52:00 GMT
 ```
 
 `node @neighbours` learns names from the network itself, for the nodes
@@ -376,15 +370,11 @@ counters level the figures are right aligned.
 
 ![Line counters](doc/images/web-counters.png)
 
-**Look.** The pages follow the browser's light or dark setting, and
-narrow to one column on a phone. They are self contained, with no
-scripts and nothing fetched from elsewhere, so they work on a node with
-no route to the internet.
+**Look.** The pages follow the browser's light or dark setting. They are
+self contained, with no scripts and nothing fetched from elsewhere, so
+they work on a node with no route to the internet.
 
-<p>
-<img src="doc/images/web-dark.png" alt="Dark mode" width="68%">
-<img src="doc/images/web-phone.png" alt="On a phone" width="28%">
-</p>
+![Dark mode](doc/images/web-dark.png)
 
 The node pages hide entries with nothing to report and say how many, with
 a **Show all** button at the foot that adds `?all=1`; the button on the
@@ -396,7 +386,7 @@ anything about the node listed. The executor is always shown. Circuits
 and lines are never filtered: there are few of them and an idle one is
 still worth seeing.
 
-On a node carrying the HECnet list this is the difference between a
+On a node carrying a large node list this is the difference between a
 readable page and an unreadable one -- 121 rows of 2159 on the summary
 page, 1 of 1257 on characteristics.
 
@@ -434,7 +424,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Password | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
-being added or removed is touched: the others, HECnet included, carry on.
+being added or removed is touched: the others carry on.
 Removing a Multinet server line closes the connections it accepted.
 
 The one change that still needs a restart is this node's own name. It is
@@ -462,7 +452,7 @@ decnetd must be allowed to write the file. It is written in place, so
 its directory need not be writable:
 
 ```sh
-sudo chown richard /etc/decnet/myhecnet.conf    # the user decnetd runs as
+sudo chown richard /etc/decnet/decnetd.conf     # the user decnetd runs as
 ```
 
 The installer's service unit makes `/etc` read-only for decnetd
@@ -486,7 +476,7 @@ working, they are moved into the main file once. The state directory is
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
 
 A name set on the web keeps the node's other settings (verification
-strings, for instance), wins over the main file and the HECnet list,
+strings, for instance), wins over the main file and any fetched list,
 and moves from any node that had it. Removing a name lets a fetched or
 learned one apply again.
 
@@ -735,11 +725,11 @@ one. Give each its own (`set xq mac=...`).
   it may see: with no account it gets the read-only guest share;
 - nothing is routed to it or from it except between it and this node;
 - it is in no routing table, so neither its address nor area 63 is ever
-  advertised to the area router or anywhere downstream on HECnet;
+  advertised to the area router or anywhere downstream;
 - `DECDHCP` itself refuses any request from outside the bootstrap area.
 
-Area 63 is not used on HECnet; `--bootstrap-area` picks another if that
-ever changes.
+Pick a bootstrap area your network does not use: 63 by default,
+`--bootstrap-area` for another.
 
 **Setting up a new system: one command.** Select the pool on the
 DECDHCP page. Under its token it gives, filled in with this node, the
@@ -972,7 +962,7 @@ are withdrawn.
 ```python
 from decnet.connectors import SimpleApiConnector
 api = SimpleApiConnector ("/run/decnet/api.sock")
-conn, reply = api.connect (dest = "MIM", remuser = 25)     # MIRROR
+conn, reply = api.connect (dest = "VAXXY", remuser = 25)   # MIRROR
 conn.data (b"\x00hello")
 print (bytes (conn.recv ()))                               # b"\x01hello"
 conn.disconnect ()
@@ -1171,7 +1161,8 @@ The [Files page](#on-the-monitoring-pages) lists both kinds together.
 
 Without a users file at all, anyone who can reach the node can read the
 root, and, with `--argument rw`, change it too. That's fine on a private
-network of your own, but please don't put a FAL on HECnet without one.
+network of your own, but please don't put a FAL on a shared network
+without one.
 
 ### On the monitoring pages
 
@@ -1313,7 +1304,8 @@ systemd. It asks:
   a peer (and which address may connect), or Ethernet through pcap;
 - the peer's DECnet name and address, so you can use its name;
 - for an endnode, whether to disconnect when idle (`api --on-demand`);
-- whether to keep HECnet's node list and serve the monitoring pages;
+- whether to learn node names from the network, and serve the monitoring
+  pages;
 - whether to run as you or as a `decnet` user of its own.
 
 Then it shows the configuration, and once you say so, builds decnetd if
@@ -1334,7 +1326,7 @@ daemon as an unprivileged user with only `CAP_NET_RAW` and `CAP_NET_ADMIN`:
 
 ```sh
 sudo install -d /etc/decnet
-sudo install -m 0644 samples/hecnet.conf /etc/decnet/myhecnet.conf
+sudo install -m 0644 samples/gateway.conf /etc/decnet/mygateway.conf
 sudo install -m 0755 build/release/bin/decnetd /usr/local/bin/decnetd
 sudo install -m 0644 samples/gateway/decnetd.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now decnetd
@@ -1406,8 +1398,7 @@ not by make. Source and a built .TSK are both in there; see
 BSD 3-clause. PyDECnet is copyright Paul Koning, also BSD 3-clause; its
 notice is included in [LICENSE](LICENSE).
 
-Thanks to Paul Koning for PyDECnet, and to Johnny Billquist and the
-HECnet community for keeping DECnet running.
+Thanks to Paul Koning for PyDECnet.
 
 "DECnet" may be a trademark. Digital and its successors have no
 involvement in this project.

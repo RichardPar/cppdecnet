@@ -1,6 +1,7 @@
 // decnet/nodefetch.h -- fetching node name lists over HTTP.
 //
-// "node @hecnet --cache FILE" in the configuration names a list to fetch.
+// "node @http://host/nodes.dat --cache FILE" in the configuration names a
+// list to fetch.
 // The configuration itself only ever reads the cache, so the node starts
 // with the names it had last time whether or not the network is up; this
 // element does the fetching afterwards, on a thread of its own, and hands
@@ -36,9 +37,8 @@ class Node;
 // One address and name from a list.
 using NodeName = std::pair<Nodeid, std::string>;
 
-// Parse a node name list: lines of "<address> <NAME>", which is the format
-// of the HECnet nodenames.dat and of the hecnet.dat that Johnny Billquist
-// maintains for PyDECnet.  Blank lines and "#" comments are skipped, and a
+// Parse a node name list: lines of "<address> <NAME>", the format PyDECnet
+// reads node names in.  Blank lines and "#" comments are skipped, and a
 // line that does not parse is skipped with a debug line rather than
 // failing the whole list.
 //

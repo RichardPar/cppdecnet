@@ -187,10 +187,10 @@ DN_TEST (nodefetch, an_empty_or_wrong_document_is_not_a_node_list)
 DN_TEST (nodefetch, url_parsing)
 {
     http::Url u;
-    DN_ASSERT (http::Url::parse ("http://mim.softjar.se/hecnet.dat", u));
-    DN_ASSERT_EQ (u.host, std::string ("mim.softjar.se"));
+    DN_ASSERT (http::Url::parse ("http://names.example.org/nodes.dat", u));
+    DN_ASSERT_EQ (u.host, std::string ("names.example.org"));
     DN_ASSERT_EQ (u.port, 80);
-    DN_ASSERT_EQ (u.path, std::string ("/hecnet.dat"));
+    DN_ASSERT_EQ (u.path, std::string ("/nodes.dat"));
 
     DN_ASSERT (http::Url::parse ("http://example.org:8080/a/b", u));
     DN_ASSERT_EQ (u.port, 8080);
@@ -332,18 +332,18 @@ DN_TEST (nodefetch, node_at_url_registers_a_source_and_needs_a_cache)
     try {
         Config::from_string (
             "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
-            "node @hecnet\n"
+            "node @http://names.example.org/nodes.dat\n"
             "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     } catch (const std::exception &) { threw = true; }
     DN_ASSERT (threw);
 
-    std::string cache = temp_path ("hecnet");
+    std::string cache = temp_path ("list");
     Config c = Config::from_string (
         "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
-        "node @hecnet --cache " + cache + " --refresh 604800\n"
+        "node @http://names.example.org/nodes.dat --cache " + cache + " --refresh 604800\n"
         "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     DN_ASSERT_EQ (c.node_sources ().size (), 1u);
-    DN_ASSERT_EQ (c.node_sources ()[0].url, std::string (Config::hecnet_url ()));
+    DN_ASSERT_EQ (c.node_sources ()[0].url, std::string ("http://names.example.org/nodes.dat"));
     DN_ASSERT_EQ (c.node_sources ()[0].refresh, 604800u);
     // A cache that is not there yet is not an error: nothing was fetched.
     DN_ASSERT_EQ (c.nodes ().size (), 1u);
@@ -360,7 +360,7 @@ DN_TEST (nodefetch, a_url_source_loads_its_cache_at_startup)
 
     Config c = Config::from_string (
         "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
-        "node @hecnet --cache " + cache + "\n"
+        "node @http://names.example.org/nodes.dat --cache " + cache + "\n"
         "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     // Ours plus the cached three, and the comment line is not one of them.
     DN_ASSERT_EQ (c.nodes ().size (), 4u);
@@ -375,7 +375,7 @@ DN_TEST (nodefetch, the_weekly_refresh_is_the_default)
     std::string cache = temp_path ("default");
     Config c = Config::from_string (
         "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
-        "node @hecnet --cache " + cache + "\n"
+        "node @http://names.example.org/nodes.dat --cache " + cache + "\n"
         "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     DN_ASSERT_EQ (c.node_sources ()[0].refresh, 604800u);
 }
@@ -388,7 +388,7 @@ DN_TEST (nodefetch, a_fetched_name_does_not_override_a_configured_one)
     Config c = Config::from_string (
         "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
         "node 1.1 MYOWN\n"
-        "node @hecnet --cache " + cache + "\n"
+        "node @http://names.example.org/nodes.dat --cache " + cache + "\n"
         "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     Node n (c);
 
@@ -410,7 +410,7 @@ DN_TEST (nodefetch, renaming_keeps_the_counters_and_delay)
     std::string cache = temp_path ("keep");
     Config c = Config::from_string (
         "routing 1.500 --type endnode\nnode 1.500 TESTND\n"
-        "node @hecnet --cache " + cache + "\n"
+        "node @http://names.example.org/nodes.dat --cache " + cache + "\n"
         "circuit mul-0 Multinet 127.0.0.1:1:connect\n");
     Node n (c);
 

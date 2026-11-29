@@ -6,8 +6,8 @@ intentional differences from PyDECnet are listed in
 
 ## Not planned
 
-- **Network mapper** (`mapper.py`). HECnet specific and unrelated to the
-  protocol stack.
+- **Network mapper** (`mapper.py`). Specific to one network and unrelated
+  to the protocol stack.
 - **In-process objects** (`--module`). Use built-in objects or `--file`
   programs instead.
 - **Changing the interface MAC address.** A pcap circuit transmits with
@@ -96,12 +96,10 @@ traffic counters and the DDCMP error counters. What is still missing:
 ### HTTP client
 
 `node @<url>` fetches over plain HTTP only. There is no TLS, so `https://`
-URLs are refused rather than fetched in the clear; the HECnet list is
-served over HTTP, and linking a TLS library for one small file would be a
-large dependency for a small job.
+URLs are refused rather than fetched in the clear. Linking a TLS library
+for one small file would be a large dependency for a small job.
 
-Conditional refresh uses `If-Modified-Since` only. `ETag` is parsed by
-nothing here because MIM does not send one.
+Conditional refresh uses `If-Modified-Since` only. `ETag` is not used.
 
 ### Monitoring
 

@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/decnetd --log-level info /etc/decnet/myhecnet.conf
+ExecStart=/usr/local/bin/decnetd --log-level info /etc/decnet/mygateway.conf
 # pcap circuits need CAP_NET_RAW and CAP_NET_ADMIN only.
 User=richard
 Group=richard

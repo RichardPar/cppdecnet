@@ -4,10 +4,9 @@
 // a status line, headers, and a body delimited by Content-Length, by
 // chunked encoding or by the connection closing.
 //
-// There is no TLS, so only http:// URLs work.  The one thing this is for
-// -- the HECnet node name list at mim.softjar.se -- is served over plain
-// HTTP, and linking a TLS library for it would be a large dependency for
-// a small job.  See NOTDONE.md.
+// There is no TLS, so only http:// URLs work.  The one thing this is for,
+// fetching a node name list, is a small job, and linking a TLS library for
+// it would be a large dependency.  See NOTDONE.md.
 //
 // This blocks, so it is called on a thread of its own, never on a node
 // thread.

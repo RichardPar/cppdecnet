@@ -392,7 +392,7 @@ std::string header (const std::string &brand, const std::string &addr,
 {
     std::string h = "<header class=\"bar\"><div class=\"brand\">";
     h += logo_svg;
-    h += "<a class=\"name\" href=\"/\"><span class=\"net\">HECnet</span><b>";
+    h += "<a class=\"name\" href=\"/\"><span class=\"net\">DECnet</span><b>";
     h += escape (brand.empty () ? std::string ("DECnet") : brand);
     h += "</b></a>";
     if (!addr.empty ()) {
@@ -1210,8 +1210,8 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
     // are hidden unless all=1, which is what the button at the foot sets.
     //
     // Hiding them matters more since node names are fetched: the older
-    // test here was "unreachable and nameless", and a list from HECnet
-    // leaves nothing nameless.
+    // test here was "unreachable and nameless", and a fetched list leaves
+    // nothing nameless.
     std::size_t hidden = 0;
     // "Would be hidden", independent of whether we are hiding: with all=1
     // this is what decides whether offering to hide again makes sense.

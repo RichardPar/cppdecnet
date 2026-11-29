@@ -220,7 +220,7 @@ case $type_choice in 1|endnode) ntype=endnode ;; 2|l1router) ntype=l1router ;; *
 
 ask name "Node name" "" valid_name
 name=${name^^}
-say "  On HECnet, your area's coordinator gives you an address; elsewhere, pick"
+say "  On a shared network, whoever runs it gives you an address; otherwise pick"
 say "  one nobody on your network is using."
 ask address "Node address (area.node)" "" valid_address
 
@@ -329,10 +329,6 @@ fi
 # ---------------------------------------------------------- the rest of it
 
 section "Names, monitoring and access"
-hecnet=no
-if yes_no "Keep HECnet's list of node names, fetched weekly from MIM?" n; then
-    hecnet=yes
-fi
 say "  Nodes nobody has named can still be asked: the neighbours for the names"
 say "  they know, and any node you connect to for its own."
 learn=no
@@ -378,7 +374,7 @@ else
     address=dhcp
     circuits=("circuit mul-0 Multinet $dhcp_via:connect --t3 15")
     peer_nodes=("node $dhcp_server ${dhcp_server_name^^}")
-    need_raw=no need_low_port=no on_demand= hecnet=no learn=yes http=
+    need_raw=no need_low_port=no on_demand= learn=yes http=
     runas=$me add_me=no api_mode=600
 fi
 
@@ -397,9 +393,6 @@ config=$(
         printf 'node %s %s\n' "$address" "$name"
     fi
     for l in "${peer_nodes[@]}"; do printf '%s\n' "$l"; done
-    if [ "$hecnet" = yes ]; then
-        printf 'node @hecnet --cache %s/hecnet.dat\n' "$statedir"
-    fi
     if [ "$learn" = yes ]; then
         printf 'node @neighbours\n'
     fi

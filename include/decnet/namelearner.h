@@ -1,8 +1,8 @@
 // decnet/namelearner.h -- node names from the network itself.
 //
 // "node @neighbours" in the configuration.  A node name database is only as
-// good as whoever wrote it, and on HECnet plenty of nodes are in nobody's
-// list.  Their neighbours know them, though, and every node knows its own
+// good as whoever wrote it, and on a large network plenty of nodes are in
+// nobody's list.  Their neighbours know them, though, and every node knows its own
 // name.  So this asks:
 //
 //  - each neighbour, once its adjacency is up and every refresh interval

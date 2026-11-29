@@ -293,10 +293,6 @@ public:
     // configuration files load.
     const std::vector<ConfigLine> &unhandled () const noexcept { return unhandled_; }
 
-    // The URL "@hecnet" stands for, which is the list Johnny Billquist
-    // maintains for PyDECnet in exactly this format.
-    static const char *hecnet_url () noexcept;
-
 private:
     void apply (ConfigLine line);
 

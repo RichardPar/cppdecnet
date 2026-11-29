@@ -6,7 +6,7 @@
 // this server unchanged.
 //
 //     {}                                          list of systems
-//     {"api":"session","type":"connect","dest":"MIM","remuser":17,"tag":1}
+//     {"api":"session","type":"connect","dest":"VAXXY","remuser":17,"tag":1}
 //     {"api":"session","type":"data","handle":3,"data":"..."}
 //
 // Implemented: the system list; the "session" API (connect, bind,

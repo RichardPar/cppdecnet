@@ -199,7 +199,7 @@ switch (Ask "Node type" "1" $pickType) {
 }
 
 $name = (Ask "Node name" "" $validName).ToUpper()
-Say "  On HECnet, your area's coordinator gives you an address; elsewhere, pick"
+Say "  On a shared network, whoever runs it gives you an address; otherwise pick"
 Say "  one nobody on your network is using."
 $address = Ask "Node address (area.node)" "" $validAddress
 
@@ -271,7 +271,6 @@ if ($ntype -eq "endnode") {
 # ---------------------------------------------------------- the rest of it
 
 Section "Names and monitoring"
-$hecnet = Yes-No "Keep HECnet's list of node names, fetched weekly from MIM?" "n"
 Say "  Nodes nobody has named can still be asked: the neighbours for the names"
 Say "  they know, and any node you connect to for its own."
 $learn = Yes-No "Learn node names from the network?" "y"
@@ -302,7 +301,6 @@ $lines.Add("routing $address --type $ntype")
 $lines.Add("")
 $lines.Add("node $address $name")
 foreach ($l in $peerNodes) { $lines.Add($l) }
-if ($hecnet) { $lines.Add("node @hecnet --cache $(Conf-Path (Join-Path $confdir 'hecnet.dat'))") }
 if ($learn)  { $lines.Add("node @neighbours") }
 $lines.Add("")
 foreach ($l in $circuits) { $lines.Add($l) }

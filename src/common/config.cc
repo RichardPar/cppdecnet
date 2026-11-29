@@ -162,11 +162,6 @@ Config Config::from_string (const std::string &text, const std::string &source)
     return cfg;
 }
 
-const char *Config::hecnet_url () noexcept
-{
-    return "http://mim.softjar.se/hecnet.dat";
-}
-
 void Config::include_prefixed (const std::string &path,
                                const std::string &prefix)
 {
@@ -491,7 +486,7 @@ void Config::apply (ConfigLine line)
         if (line.positional.empty ())
             throw std::runtime_error ("node needs an address");
         // "node @..." pulls in a node name database: a local file, or a
-        // URL to fetch it from.  "@hecnet" is the HECnet list.
+        // URL to fetch it from.
         if (line.positional[0].size () > 1 && line.positional[0][0] == '@') {
             std::string inc = line.positional[0].substr (1);
             // "@neighbours" isn't a list at all: names are learned from the
@@ -509,9 +504,9 @@ void Config::apply (ConfigLine line)
             }
             bool is_url = inc.rfind ("http://", 0) == 0
                        || inc.rfind ("https://", 0) == 0;
-            if (inc == "hecnet" || is_url) {
+            if (is_url) {
                 NodeSourceConfig src;
-                src.url = (inc == "hecnet") ? hecnet_url () : inc;
+                src.url = inc;
                 src.cache = opt (line, "cache", empty);
                 if (src.cache.empty ())
                     throw std::runtime_error (

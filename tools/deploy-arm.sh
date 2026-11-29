@@ -3,7 +3,7 @@
 #
 #     tools/deploy-arm.sh [user@host]
 #
-# Installs /usr/local/bin/decnetd, /etc/decnet/myhecnet.conf and
+# Installs /usr/local/bin/decnetd, /etc/decnet/mygateway.conf and
 # /etc/systemd/system/decnetd.service.  Host networking (samples/gateway/)
 # is not touched.
 #
@@ -29,12 +29,12 @@ ssh "$TARGET" '
 
 echo "== the service =="
 sed "s|^circuit eth-0 Ethernet pcap:[^ ]*|circuit eth-0 Ethernet pcap:$IFACE|" \
-    "$HERE/samples/myhecnet.conf" | ssh "$TARGET" 'cat > /tmp/myhecnet.conf'
+    "$HERE/samples/mygateway.conf" | ssh "$TARGET" 'cat > /tmp/mygateway.conf'
 scp -q "$HERE/samples/gateway/decnetd.service" "$TARGET:/tmp/decnetd.service"
 ssh -t "$TARGET" '
     set -e
     sudo install -d -m 0755 /etc/decnet
-    sudo install -m 0644 /tmp/myhecnet.conf   /etc/decnet/myhecnet.conf
+    sudo install -m 0644 /tmp/mygateway.conf   /etc/decnet/mygateway.conf
     sudo install -m 0755 ~/cppdecnet/build/release/bin/decnetd /usr/local/bin/decnetd
     sudo install -m 0644 /tmp/decnetd.service /etc/systemd/system/decnetd.service
     sudo systemctl daemon-reload

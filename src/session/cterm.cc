@@ -676,8 +676,8 @@ private:
 
 // ------------------------------------------------------------------ CTERM
 
-// Object 42: CTERM over Terminal Foundation Services, what VMS (and MIM's
-// RSX) use for SET HOST.
+// Object 42: CTERM over Terminal Foundation Services, what VMS (and some
+// RSX systems) use for SET HOST.
 class CtermGate : public TerminalGate {
 public:
     using TerminalGate::TerminalGate;
