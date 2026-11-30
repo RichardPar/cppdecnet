@@ -248,6 +248,20 @@ TcpMultinet::TcpMultinet (Element *owner, std::string name, MultinetDevice dev,
 {
 }
 
+TcpMultinet::~TcpMultinet ()
+{
+    // Before tls_, the buffers and wake_ go: by ~PtpDatalink the receive
+    // thread would be reading a freed TLS session.
+    stop_receiving ();
+}
+
+void TcpMultinet::stop_receiving ()
+{
+    stop_thread (false);
+    wake ();                    // ends its poll at once
+    stop_thread (true);
+}
+
 void TcpMultinet::disconnect ()
 {
     {
@@ -562,6 +576,11 @@ bool ConnectMultinet::check_connection ()
     }
 }
 
+ConnectMultinet::~ConnectMultinet ()
+{
+    stop_receiving ();          // before ctx_ goes
+}
+
 bool ConnectMultinet::start_tls ()
 {
     const std::string where = dev_.destination + ":" + std::to_string (dev_.dest_port);
@@ -608,6 +627,11 @@ bool ConnectMultinet::start_tls ()
 }
 
 // -------------------------------------------------------- ListenMultinet
+
+ListenMultinet::~ListenMultinet ()
+{
+    stop_receiving ();          // before listener_ goes
+}
 
 void ListenMultinet::connect ()
 {

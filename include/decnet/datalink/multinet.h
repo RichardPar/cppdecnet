@@ -124,6 +124,10 @@ class TcpMultinet : public Multinet {
 public:
     TcpMultinet (Element *owner, std::string name, MultinetDevice dev,
                  std::string source_host = "");
+    // The receive thread uses this class's members (the TLS session, the
+    // buffers): it must be gone before they are, not only by the time the
+    // base class's destructor runs.
+    ~TcpMultinet () override;
 
     void send (Bytes msg) override;
 
@@ -133,6 +137,9 @@ protected:
 
     // From here on the connection is TLS.  Before the receive thread reads.
     void use_tls (std::unique_ptr<tls::Session> s);
+    // Stop the receive thread and wait for it, waking its poll.  Each
+    // destructor that owns something the thread uses calls it first.
+    void stop_receiving ();
 
 private:
     // Send or receive on the connection, plain or TLS: bytes moved, 0 for
@@ -164,6 +171,8 @@ private:
 class ConnectMultinet : public TcpMultinet {
 public:
     using TcpMultinet::TcpMultinet;
+    // Its receive thread may be in start_tls, using ctx_.
+    ~ConnectMultinet () override;
 
 protected:
     void connect () override;
@@ -179,6 +188,8 @@ private:
 class ListenMultinet : public TcpMultinet {
 public:
     using TcpMultinet::TcpMultinet;
+    // Its receive thread may be accepting on listener_.
+    ~ListenMultinet () override;
 
 protected:
     void connect () override;
