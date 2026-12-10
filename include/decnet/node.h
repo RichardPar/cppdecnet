@@ -36,7 +36,9 @@ namespace events   { class Event; class EventLogger; }
 namespace http     { class Server; }
 namespace api      { class Server; }
 class NodeFetcher;
+#ifdef DN_WITH_DECDHCP
 class DhcpClient;
+#endif
 class NameLearner;
 
 // The NSP counters kept for every node we have talked to.  Port of
@@ -273,7 +275,9 @@ private:
     std::unique_ptr<session::Session>        session_;
     std::unique_ptr<mop::Mop>                mop_;
     std::unique_ptr<http::Server>            http_;
+#ifdef DN_WITH_DECDHCP
     std::unique_ptr<DhcpClient>              dhcp_client_;
+#endif
     std::function<void ()>                   restart_hook_;
     std::unique_ptr<api::Server>             api_;
     std::unique_ptr<NodeFetcher>             node_fetcher_;

@@ -50,8 +50,8 @@ Implemented:
   and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
   file-share users that apply to the running node at once and are saved
   into the configuration file
-- DECDHCP: new cppdecnet nodes ask for their address, with a token made
-  on the web configuration pages
+- DECDHCP (built in only with `make DECDHCP=yes`): new cppdecnet nodes
+  ask for their address, with a token made on the web configuration pages
 - PyDECnet's JSON API over a Unix socket: the session API, for programs
   that open or accept logical links, and the mop API, for system ids,
   counters and loop tests from a program
@@ -95,6 +95,7 @@ make                   # release build, including tests
 make check             # build and run the tests
 make BUILD=debug       # debug build with ASan and UBSan
 make features          # show optional features detected
+make DECDHCP=yes       # build in DECDHCP (left out by default)
 make todo              # list PORT: markers in the source
 make help              # all targets
 ```
@@ -491,7 +492,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Nodes | set or remove a node's name (zone admins and users: inside their allocation) | at once |
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
-| DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (with `dhcp --pool`); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
+| DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
 | Accounts (its own tab) | web accounts, their roles and allocations (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
@@ -606,9 +607,22 @@ certificate the first time.
 - **Forms.** Every form carries a per-session token, and a post from
   another site is refused, so a page elsewhere cannot make a signed-in
   browser change the node.
-- **Failed logins.** After five failures within ten minutes, that
-  address may not try again for five minutes. Every login, failure and
-  change is logged.
+- **Failed logins.** After five failures for one account from one
+  address within ten minutes, that account may not be tried from that
+  address for five minutes. An address is never locked out as a whole:
+  many people may share one (CGNAT, an office), and someone guessing at
+  one account there does not stop the others signing in. Every login,
+  failure and change is logged.
+- **Behind a Cloudflare tunnel.** cloudflared connects to the pages from
+  the node itself, so every visitor would look like the loopback:
+  anyone could pass the home network test, and the log would not say who
+  was there. So a request from the loopback that carries a
+  `CF-Connecting-IP` header is taken to be from that address, for the
+  failed-login limit, the first-account test and the log. From any other
+  address the header is ignored. Point the tunnel's public hostname at
+  `https://localhost:<https port>` with **No TLS Verify** (the
+  certificate is self-signed); not at the plain HTTP port, which
+  redirects to the HTTPS port by the name the browser asked for.
 
 ![File-share users](doc/images/web-config-shares.png)
 
@@ -626,7 +640,7 @@ cppdecnet has these built in, and runs your own programs as more.
 | 25, `MIRROR` | loopback: sends back what it gets | `NCP> LOOP NODE NODE` |
 | 26, `EVENTLOGGER` | takes event records other nodes send | a remote logging sink pointed at this node |
 | 42 | CTERM (configured with `chost`) | `$ SET HOST NODE` on VMS; see [SET HOST](#set-host-chost) |
-| 0, `DECDHCP` | hands out node addresses (with `dhcp --pool`) | a new cppdecnet node asks it; see [DECDHCP](#decdhcp-handing-out-addresses) |
+| 0, `DECDHCP` | hands out node addresses (built with `DECDHCP=yes`, and a `dhcp --pool` line) | a new cppdecnet node asks it; see [DECDHCP](#decdhcp-handing-out-addresses) |
 | any name | your own program, from an `object` line | `TYPE NODE::"TASK=NAME"`; see below |
 
 A configured object with the same number or name replaces a built-in one.
@@ -699,6 +713,14 @@ documentation. A program that writes sixel graphics can even play video
 on a VT340 or a sixel terminal emulator, through `TYPE`.
 
 ### DECDHCP: handing out addresses
+
+DECDHCP is left out of the build unless asked for: build with `make
+DECDHCP=yes` (CMake: `-DCPPDECNET_DECDHCP=ON`), on the server and on
+each node that asks. Without it a `dhcp` line or `routing dhcp` is a
+configuration error, the DECDHCP page and object are not there, and the
+bootstrap area lets nobody in. Switching it rebuilds everything, so a
+plain `make` afterwards keeps what was asked for only if `DECDHCP=yes`
+is given again. `tools/install-decnetd.sh --dhcp` builds it in itself.
 
 Every DECnet Phase IV node must know its own address before it starts:
 its first message on a link says who it is, and on Ethernet its hardware

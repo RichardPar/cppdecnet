@@ -123,6 +123,7 @@ features:
 	@echo "openssl    = $(HAVE_OPENSSL)"
 	@echo "epoll      = $(HAVE_EPOLL)"
 	@echo "kqueue     = $(HAVE_KQUEUE)"
+	@echo "DECDHCP    = $(DECDHCP)  (make DECDHCP=yes to build it in)"
 	@echo "sources    = $(words $(LIB_SRCS)) library, $(words $(TEST_SRCS)) tests"
 
 # Where the port still has holes.
@@ -154,6 +155,7 @@ help:
 	@echo "variables:"
 	@echo "  BUILD=debug|release|coverage   (now: $(BUILD))"
 	@echo "  SANITIZE=address,undefined     (now: $(if $(SANITIZE),$(SANITIZE),none))"
+	@echo "  DECDHCP=yes                    build in DECDHCP (now: $(DECDHCP))"
 	@echo "  V=1                            echo command lines"
 	@echo "  prefix=/usr/local              install location"
 

@@ -875,10 +875,12 @@ Server::Server (Node *node, unsigned port, unsigned https_port,
         accounts_ = std::make_unique<WebAccounts> (cfg.state_dir () + "/web-users");
         sessions_ = std::make_unique<Sessions> ();
         throttle_ = std::make_unique<LoginThrottle> ();
+#ifdef DN_WITH_DECDHCP
         if (cfg.dhcp_server ()) {
             dhcp_tokens_ = std::make_unique<DhcpTokens> (cfg.state_dir () + "/dhcp-tokens");
             dhcp_ = std::make_unique<DhcpServer> (node_, live_.get (), dhcp_tokens_.get ());
         }
+#endif
     }
 }
 
@@ -920,8 +922,10 @@ void set_timeouts (int fd)
 
 void Server::start ()
 {
+#ifdef DN_WITH_DECDHCP
     // Session control has started by now: the DECDHCP object can go in.
     if (dhcp_) dhcp_->start ();
+#endif
     if (want_http_) {
         listener_ = listen_on (port_);
         if (!listener_) {
@@ -1078,6 +1082,9 @@ void Server::handle (Socket conn, bool secure)
             at = e + 2;
         }
     }
+    // Through a Cloudflare tunnel every visitor comes from the loopback:
+    // the throttle, the home network test and the log want the visitor.
+    req->peer = client_address (req->peer, req->header ("cf-connecting-ip"));
     if (head_end != std::string::npos) {
         std::size_t want = 0;
         try { want = std::stoul (req->header ("content-length")); } catch (...) {}

@@ -15,6 +15,7 @@ set (CMAKE_CXX_STANDARD_REQUIRED ON)
 set (CMAKE_CXX_EXTENSIONS OFF)
 
 option (CPPDECNET_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
+option (CPPDECNET_DECDHCP "Build in DECDHCP, handing out node addresses" OFF)
 
 if (MSVC)
     set (DN_WARN /W4 /permissive- /Zc:__cplusplus /utf-8
@@ -60,6 +61,11 @@ find_package (OpenSSL)
 if (OPENSSL_FOUND)
     target_compile_definitions (decnet PUBLIC DN_HAVE_OPENSSL=1)
     target_link_libraries (decnet PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif ()
+
+# DECDHCP: left out unless asked for (-DCPPDECNET_DECDHCP=ON).
+if (CPPDECNET_DECDHCP)
+    target_compile_definitions (decnet PUBLIC DN_WITH_DECDHCP=1)
 endif ()
 
 # ------------------------------------------------------------ daemon, tools

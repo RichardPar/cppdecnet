@@ -23,7 +23,7 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/tls.h"
 #include "decnet/liveconfig.h"
-#include "decnet/dhcp.h"
+#include "decnet/dhcp.h"         // empty without DN_WITH_DECDHCP
 #include "decnet/node.h"
 #include "decnet/routing/lan.h"
 #include "decnet/routing/ptp.h"
@@ -54,7 +54,9 @@ constexpr Section sections[] = {
     { "nodes",    "Nodes",     Role::user },
     { "circuits", "Circuits",  Role::user },
     { "shares",   "Shares",    Role::user },
+#ifdef DN_WITH_DECDHCP
     { "dhcp",     "DECDHCP",   Role::user },
+#endif
     { "password", "Password",  Role::user },
 };
 
@@ -390,10 +392,12 @@ Response Server::config (const Request &req)
                                                    : req.param ("next"));
         if (s) return Response::redirect (next);
         if (!post) return login_page (req);
-        // By address: a browser uses a new port for every connection.
+        // By address and account: a browser uses a new port for every
+        // connection, and many people may share an address.
         std::string addr = req.peer;
         if (auto c = addr.rfind (':'); c != std::string::npos) addr.erase (c);
-        if (!throttle_->allowed (addr)) {
+        const std::string account = req.form ("name");
+        if (!throttle_->allowed (addr, account)) {
             Response r = login_page (req, "too many failed logins; try again "
                                           "in a few minutes");
             r.status = 429;
@@ -401,12 +405,12 @@ Response Server::config (const Request &req)
         }
         auto who = accounts_->check (req.form ("name"), req.form ("password"));
         if (!who) {
-            throttle_->failed (addr);
+            throttle_->failed (addr, account);
             DN_INFO ("web configuration: failed login for \"{}\" from {}",
                      req.form ("name"), req.peer);
             return login_page (req, "that name and password are not right");
         }
-        throttle_->succeeded (addr);
+        throttle_->succeeded (addr, account);
         DN_INFO ("web configuration: {} signed in from {}", who->name, req.peer);
         const Session &ns = sessions_->open (*who);
         Response r = Response::redirect (next);
@@ -517,7 +521,9 @@ Response Server::config_page (const Request &req, Session *s,
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
         if (s->role < x.least) continue;
+#ifdef DN_WITH_DECDHCP
         if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
+#endif
         b += "<a href=\"/config";
         if (*x.slug) { b += "/"; b += x.slug; }
         b += "\"";
@@ -765,6 +771,7 @@ Response Server::config_page (const Request &req, Session *s,
         }
         if (!any)
             b += "<div class=\"card\"><p class=\"none pad\">This node shares no files.</p></div>";
+#ifdef DN_WITH_DECDHCP
     } else if (section == "dhcp") {
         // ------------------------------------------------------- DECDHCP
         if (!dhcp_) {
@@ -1103,6 +1110,7 @@ Response Server::config_page (const Request &req, Session *s,
                      "</div></section>\n";
             }
         }
+#endif  // DN_WITH_DECDHCP
     } else if (section == "password") {
         // ------------------------------------------------------ password
         b += "<div class=\"narrow\"><section class=\"card pad\">"
@@ -1548,6 +1556,7 @@ Response Server::config_post (const Request &req, Session *s)
             error = live_->remove_share_user (req.form ("name"));
             if (error.empty ()) note = "User " + req.form ("name") + " removed.";
         }
+#ifdef DN_WITH_DECDHCP
     } else if (here == "/config/dhcp" && dhcp_) {
         if (action == "create") {
             Nodeid first, last;
@@ -1574,6 +1583,7 @@ Response Server::config_post (const Request &req, Session *s)
             error = dhcp_->tokens ().revoke (id);
             if (error.empty ()) note = "Token revoked.";
         }
+#endif  // DN_WITH_DECDHCP
     } else {
         error = "unknown change";
     }

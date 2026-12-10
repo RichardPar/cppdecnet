@@ -27,6 +27,13 @@ std::string default_api_socket ()
 
 namespace {
 
+#ifndef DN_WITH_DECDHCP
+// DECDHCP is built in only when asked for.
+constexpr const char *no_decdhcp =
+    "DECDHCP is not built into this decnetd: rebuild with make DECDHCP=yes "
+    "(CMake: -DCPPDECNET_DECDHCP=ON) to use a dhcp line or routing dhcp";
+#endif
+
 unsigned to_uint (const std::string &s, const char *what)
 {
     unsigned v = 0;
@@ -476,6 +483,9 @@ void Config::apply (ConfigLine line)
     }
 
     if (line.command == "dhcp") {
+#ifndef DN_WITH_DECDHCP
+        throw std::runtime_error (no_decdhcp);
+#endif
         if (auto it = line.options.find ("pool"); it != line.options.end ()) {
             for (const std::string &v : it->second) {
                 auto dash = v.find ('-');
@@ -527,9 +537,12 @@ void Config::apply (ConfigLine line)
         if (line.positional.empty ())
             throw std::runtime_error ("routing needs a node address");
         RoutingConfig r;
-        if (line.positional[0] == "dhcp")
+        if (line.positional[0] == "dhcp") {
+#ifndef DN_WITH_DECDHCP
+            throw std::runtime_error (no_decdhcp);
+#endif
             dhcp_client_ = true;        // the address comes from a server
-        else
+        } else
             r.id = Nodeid::parse (line.positional[0]);
         if (has (line, "type")) r.type = node_type (opt (line, "type", empty));
         if (has (line, "maxnodes"))

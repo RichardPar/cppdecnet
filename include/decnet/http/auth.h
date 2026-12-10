@@ -189,18 +189,26 @@ private:
 
 // Failed logins by client address: after five within ten minutes, that
 // address may not try again for five minutes.
+// Failed logins, counted for one account name from one address.  Many
+// people may share an address (CGNAT, an office, a Cloudflare tunnel's
+// visitors from one network), so an address is never locked out as a
+// whole: five failures for an account lock out further tries at that
+// account from that address, and nobody else.
 class LoginThrottle {
 public:
-    bool allowed (const std::string &addr);
-    void failed (const std::string &addr);
-    void succeeded (const std::string &addr);
+    bool allowed (const std::string &addr, const std::string &account);
+    void failed (const std::string &addr, const std::string &account);
+    void succeeded (const std::string &addr, const std::string &account);
 
 private:
     struct Entry {
         unsigned fails = 0;
         std::chrono::steady_clock::time_point first, locked_until;
     };
-    std::map<std::string, Entry> by_addr_;
+    static std::string key (const std::string &addr, const std::string &account);
+    // Forget what no longer counts, so made-up names cannot fill memory.
+    void prune (std::chrono::steady_clock::time_point now);
+    std::map<std::string, Entry> entries_;
 };
 
 // Is the client address (as Endpoint::str gives it, port and all) on the
@@ -209,6 +217,15 @@ private:
 // always is.
 bool on_home_network (const std::string &client,
                       const std::vector<std::string> &networks);
+
+// Who a request is really from.  peer is the connection's address, as
+// Endpoint::str gives it.  A connection from this host's loopback that
+// carries a CF-Connecting-IP header (cf_ip) came through a Cloudflare
+// tunnel's cloudflared, and the visitor is that address, given the
+// connection's port.  From anywhere else the header is ignored, since anyone
+// can send it: peer is returned unchanged, as it is when cf_ip is empty or
+// not an address.
+std::string client_address (const std::string &peer, const std::string &cf_ip);
 
 }   // namespace decnet::http
 

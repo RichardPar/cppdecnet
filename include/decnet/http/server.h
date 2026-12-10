@@ -27,8 +27,10 @@ namespace decnet {
 
 class Node;
 class LiveConfig;
+#ifdef DN_WITH_DECDHCP
 class DhcpTokens;
 class DhcpServer;
+#endif
 namespace datalink { struct Admission; }
 namespace tls { class Session; }
 
@@ -163,8 +165,10 @@ private:
     std::unique_ptr<WebAccounts>   accounts_;
     std::unique_ptr<Sessions>      sessions_;
     std::unique_ptr<LoginThrottle> throttle_;
+#ifdef DN_WITH_DECDHCP
     std::unique_ptr<DhcpTokens>    dhcp_tokens_;
     std::unique_ptr<DhcpServer>    dhcp_;
+#endif
 };
 
 }   // namespace decnet::http

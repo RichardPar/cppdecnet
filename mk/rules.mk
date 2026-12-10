@@ -3,7 +3,7 @@
 # Compile a source file into $(OBJDIR), mirroring its path under src/ or
 # tests/ so that identically named files in different modules cannot
 # collide.
-$(OBJDIR)/%.o: %.cc
+$(OBJDIR)/%.o: %.cc $(FLAGS_STAMP)
 	$(call say,CXX,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CXX) $(ALL_CXXFLAGS) $(DEPFLAGS) -c $< -o $@

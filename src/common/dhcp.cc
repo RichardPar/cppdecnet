@@ -1,5 +1,7 @@
 #include "decnet/dhcp.h"
 
+#ifdef DN_WITH_DECDHCP   // the whole file
+
 #include "decnet/common/logging.h"
 #include "decnet/config.h"
 #include "decnet/datalink/bc.h"
@@ -614,3 +616,5 @@ void DhcpClient::lost ()
 }
 
 }   // namespace decnet
+
+#endif  // DN_WITH_DECDHCP

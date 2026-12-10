@@ -559,29 +559,57 @@ void Sessions::sweep ()
 
 // ------------------------------------------------------------- throttle
 
-bool LoginThrottle::allowed (const std::string &addr)
+namespace {
+constexpr auto throttle_window = std::chrono::minutes (10);    // failures counted in
+constexpr auto throttle_lock   = std::chrono::minutes (5);
+constexpr unsigned throttle_fails = 5;
+constexpr std::size_t throttle_prune_at = 4096;                 // entries
+}
+
+std::string LoginThrottle::key (const std::string &addr, const std::string &account)
 {
-    auto it = by_addr_.find (addr);
-    if (it == by_addr_.end ()) return true;
+    // Account names are case blind; a name too long to be one is still
+    // one name, cut short.
+    return addr + " " + upper (account.substr (0, 64));
+}
+
+void LoginThrottle::prune (std::chrono::steady_clock::time_point now)
+{
+    for (auto it = entries_.begin (); it != entries_.end ();)
+        if (now >= it->second.locked_until && now - it->second.first > throttle_window)
+            it = entries_.erase (it);
+        else
+            ++it;
+}
+
+bool LoginThrottle::allowed (const std::string &addr, const std::string &account)
+{
+    auto it = entries_.find (key (addr, account));
+    if (it == entries_.end ()) return true;
     return std::chrono::steady_clock::now () >= it->second.locked_until;
 }
 
-void LoginThrottle::failed (const std::string &addr)
+void LoginThrottle::failed (const std::string &addr, const std::string &account)
 {
     auto now = std::chrono::steady_clock::now ();
-    Entry &e = by_addr_[addr];
-    if (e.fails == 0 || now - e.first > std::chrono::minutes (10)) {
+    if (entries_.size () >= throttle_prune_at) prune (now);
+    Entry &e = entries_[key (addr, account)];
+    if (e.fails == 0 || now - e.first > throttle_window) {
         e.fails = 0;
         e.first = now;
     }
-    if (++e.fails >= 5) {
-        e.locked_until = now + std::chrono::minutes (5);
+    if (++e.fails >= throttle_fails) {
+        e.locked_until = now + throttle_lock;
         e.fails = 0;
-        DN_WARN ("web configuration: too many failed logins from {}", addr);
+        DN_WARN ("web configuration: too many failed logins for \"{}\" from {}",
+                 upper (account.substr (0, 64)), addr);
     }
 }
 
-void LoginThrottle::succeeded (const std::string &addr) { by_addr_.erase (addr); }
+void LoginThrottle::succeeded (const std::string &addr, const std::string &account)
+{
+    entries_.erase (key (addr, account));
+}
 
 // --------------------------------------------------------- home network
 
@@ -632,7 +660,34 @@ unsigned mask_bits (const unsigned char *m, unsigned len)
     return n;
 }
 
+bool is_loopback (const Ip &ip)
+{
+    if (ip.len == 4) return ip.b[0] == 127;
+    static const unsigned char lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
+    return ip.len == 16 && std::memcmp (ip.b.data (), lo, 16) == 0;
+}
+
 }   // namespace
+
+std::string client_address (const std::string &peer, const std::string &cf_ip)
+{
+    if (cf_ip.empty ()) return peer;
+    std::string addr = peer, port;
+    if (auto c = addr.rfind (':'); c != std::string::npos) {
+        port = addr.substr (c + 1);
+        addr.erase (c);
+    }
+    auto from = parse_ip (addr);
+    if (!from || !is_loopback (*from)) return peer;
+    // Only a plain address: nothing a log line or a later parse could
+    // take for something else.
+    std::string v = cf_ip;
+    while (!v.empty () && (v.back () == ' ' || v.back () == '\t')) v.pop_back ();
+    if (v.empty () || v.size () > 45 || !parse_ip (v)
+        || v.find_first_not_of ("0123456789abcdefABCDEF:.") != std::string::npos)
+        return peer;
+    return v + ":" + port;
+}
 
 bool on_home_network (const std::string &client,
                       const std::vector<std::string> &networks)
@@ -645,11 +700,7 @@ bool on_home_network (const std::string &client,
     if (!ip) return false;
 
     // The loopback: the node itself.
-    if (ip->len == 4 && ip->b[0] == 127) return true;
-    if (ip->len == 16) {
-        static const unsigned char lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
-        if (std::memcmp (ip->b.data (), lo, 16) == 0) return true;
-    }
+    if (is_loopback (*ip)) return true;
 
     if (!networks.empty ()) {
         for (const std::string &n : networks) {

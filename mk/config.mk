@@ -96,6 +96,24 @@ ifeq ($(HAVE_KQUEUE),yes)
   FEATURE_FLAGS += -DDN_HAVE_KQUEUE=1
 endif
 
+# DECDHCP (handing out node addresses; see include/decnet/dhcp.h): left out
+# unless asked for, with `make DECDHCP=yes`.  Without it a dhcp line, or
+# routing dhcp, is a configuration error.
+DECDHCP ?= no
+ifeq ($(DECDHCP),yes)
+  FEATURE_FLAGS += -DDN_WITH_DECDHCP=1
+endif
+
+# Every object depends on this file, which changes only when the compile
+# flags do: switching DECDHCP (or BUILD's flags, or CXXFLAGS) rebuilds
+# everything rather than linking objects built both ways.
+FLAGS_STAMP := $(BUILDDIR)/cxxflags
+$(shell mkdir -p $(BUILDDIR); \
+        printf '%s\n' '$(STDFLAGS) $(OPTFLAGS) $(DEFFLAGS) $(SANFLAGS) $(FEATURE_FLAGS) $(CXXFLAGS)' \
+          | cmp -s - $(FLAGS_STAMP) \
+        || printf '%s\n' '$(STDFLAGS) $(OPTFLAGS) $(DEFFLAGS) $(SANFLAGS) $(FEATURE_FLAGS) $(CXXFLAGS)' \
+          > $(FLAGS_STAMP))
+
 # Pretty printing.  `make V=1` shows the full command lines.
 V ?= 0
 ifeq ($(V),0)

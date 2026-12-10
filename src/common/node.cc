@@ -118,9 +118,11 @@ Node::Node (const Config &config)
             routing_->set_nsp (nsp_.get ());
             session_ = std::make_unique<session::Session> (this, config);
 
+#ifdef DN_WITH_DECDHCP
     // A node with no address yet (routing dhcp): ask for one.
     if (config.dhcp_bootstrapping ())
         dhcp_client_ = std::make_unique<DhcpClient> (this);
+#endif
             session::add_default_objects (*session_);
             nsp_->set_session_control (session_.get ());
             if (config.learn_names ())
@@ -466,7 +468,9 @@ void Node::start ()
     if (nsp_)      nsp_->start ();
     if (session_)  session_->start ();
     if (http_)     http_->start ();
+#ifdef DN_WITH_DECDHCP
     if (dhcp_client_) dhcp_client_->start ();
+#endif
     if (api_)      api_->start ();
     if (name_learner_) name_learner_->start ();
     // Last, and only once the loop below is about to run: it hands its
@@ -480,7 +484,9 @@ void Node::stop_layers ()
     // Reverse start order: session control releases connections before NSP
     // frees them, and remote event sinks close before session control stops.
     if (idle_timer_) timers_.stop (idle_timer_.get ());
+#ifdef DN_WITH_DECDHCP
     if (dhcp_client_) timers_.stop (dhcp_client_.get ());
+#endif
     if (name_learner_) name_learner_->stop ();
     if (event_logger_) event_logger_->stop_remote ();
     if (session_)  session_->stop ();

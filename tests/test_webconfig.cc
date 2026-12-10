@@ -349,6 +349,28 @@ DN_TEST (web, home_network_check)
     DN_ASSERT (!on_home_network ("203.0.113.9:5000", { "10.0.0.0/8" }));
 }
 
+// Through a Cloudflare tunnel cloudflared connects from the loopback and
+// names the visitor in CF-Connecting-IP: believed from there, and only
+// there, so a visitor is never taken for the node itself.
+DN_TEST (web, the_visitor_behind_a_cloudflare_tunnel)
+{
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "203.0.113.9"),
+                  std::string ("203.0.113.9:5000"));
+    DN_ASSERT_EQ (client_address ("::1:5000", "2001:db8::7"), std::string ("2001:db8::7:5000"));
+    DN_ASSERT_EQ (client_address ("::ffff:127.0.0.1:5000", "198.51.100.4 "),
+                  std::string ("198.51.100.4:5000"));
+    DN_ASSERT (!on_home_network (client_address ("127.0.0.1:5000", "203.0.113.9"),
+                                 { "192.168.10.0/24" }));
+    // From anywhere else, or not an address: ignored.
+    DN_ASSERT_EQ (client_address ("192.168.10.7:5000", "127.0.0.1"),
+                  std::string ("192.168.10.7:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", ""), std::string ("127.0.0.1:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "evil\r\nX: y"),
+                  std::string ("127.0.0.1:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "203.0.113.9, 10.0.0.1"),
+                  std::string ("127.0.0.1:5000"));
+}
+
 // ---------------------------------------------------------------- gates
 
 DN_TEST (web, configuration_is_only_over_https)
@@ -823,9 +845,35 @@ DN_TEST (web, failed_logins_are_slowed)
     // Locked out now, even with the right password.
     DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
                                 {}, "192.0.2.1:41000")).status, 429);
-    // Somebody else is not.
+    // Nor in another case.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=BOSS&password=correct+horse",
+                                {}, "192.0.2.1:41001")).status, 429);
+    // The same account from somewhere else is not.
     DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
                                 {}, "192.0.2.2:1")).status, 303);
+}
+
+// Many people may share an address (CGNAT): one of them guessing at one
+// account locks nobody else out, not even from that address.
+DN_TEST (web, a_shared_address_is_never_locked_out)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts",
+                  "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200&csrf="
+                  + csrf, boss));
+    for (int i = 0; i < 6; ++i)
+        s.serve (req ("POST", "/login", "name=boss&password=guess",
+                      {}, "100.64.0.1:" + std::to_string (40000 + i)));
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
+                                {}, "100.64.0.1:41000")).status, 429);
+    // Bob, behind the same address, signs in.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=bob&password=long+enough",
+                                {}, "100.64.0.1:41001")).status, 303);
 }
 
 // ---------------------------------------------------------- share users
