@@ -1145,7 +1145,7 @@ Response Server::serve (const Request &req)
     Response r;
     std::string path = req.path;
     const bool config_path = path == "/config" || path.rfind ("/config/", 0) == 0
-                          || path == "/accounts"
+                          || path == "/accounts" || path == "/invite"
                           || path == "/login" || path == "/logout";
     if (config_path) return config (req);
     Session *who = nullptr;

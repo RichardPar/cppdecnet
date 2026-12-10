@@ -10,6 +10,8 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -294,6 +296,33 @@ WebAccounts::WebAccounts (std::string path) : path_ (std::move (path))
         a.ranges = std::move (al.ranges);
         accounts_.push_back (std::move (a));
     }
+
+    invites_path_ = (std::filesystem::path (path_).parent_path () / "web-invites").string ();
+    std::ifstream fi (invites_path_);
+    while (std::getline (fi, raw)) {
+        if (auto h = raw.find ('#'); h != std::string::npos) raw.erase (h);
+        std::istringstream in (raw);
+        Invite v;
+        std::string code, role, alloc, word;
+        if (!(in >> code >> role >> v.expires >> v.by)) continue;
+        auto c = code.find (':');
+        if (c == std::string::npos) continue;
+        v.hint = code.substr (0, c);
+        v.hash = code.substr (c + 1);
+        auto r = parse_role (role);
+        if (!r) continue;
+        v.role = *r;
+        while (in >> word) {
+            if (word.rfind ("name=", 0) == 0) v.name = upper (word.substr (5));
+            else if (alloc.empty ()) alloc = word;
+        }
+        std::string why;
+        Allocation al = parse_allocation (v.role, alloc, why);
+        if (!why.empty ()) continue;
+        v.areas = std::move (al.areas);
+        v.ranges = std::move (al.ranges);
+        invites_.push_back (std::move (v));
+    }
 }
 
 const WebAccount *WebAccounts::find (const std::string &name) const
@@ -342,6 +371,15 @@ std::string WebAccounts::check_allocation (const std::string &name, Role role,
     if (role == Role::zone && alloc.areas.empty ())
         return "a zone admin needs at least one area";
     if (role != Role::user) return {};
+    const long long now = static_cast<long long> (std::time (nullptr));
+    for (const Invite &v : invites_) {
+        if (v.expires <= now) continue;
+        for (const AddressRange &r : alloc.ranges)
+            for (const AddressRange &theirs : v.ranges)
+                if (r.overlaps (theirs))
+                    return r.str () + " overlaps " + theirs.str ()
+                         + ", which is held for an invite " + v.by + " made";
+    }
     for (const WebAccount &o : accounts_) {
         if (o.name == name || o.role != Role::user) continue;
         for (const AddressRange &r : alloc.ranges)
@@ -513,6 +551,139 @@ std::string WebAccounts::save ()
         o << "\n";
     }
     return write_file_atomic (path_, o.str (), 0600);
+}
+
+// -------------------------------------------------------------- invites
+
+WebAccount Invite::as_account () const
+{
+    WebAccount a;
+    a.name = name;
+    a.role = role;
+    a.areas = areas;
+    a.ranges = ranges;
+    return a;
+}
+
+std::vector<Invite> WebAccounts::invites () const
+{
+    const long long now = static_cast<long long> (std::time (nullptr));
+    std::vector<Invite> out;
+    for (const Invite &v : invites_)
+        if (v.expires > now) out.push_back (v);
+    return out;
+}
+
+std::string WebAccounts::invite (Role role, const Allocation &alloc,
+                                 const std::string &by, const std::string &raw_name,
+                                 std::string &code, long long life)
+{
+    if (life <= 0 || life > invite_life_max)
+        return "an invite lasts from a few minutes to 30 days";
+    std::string name = upper (raw_name);
+    if (!name.empty ()) {
+        if (std::string why = check_name (name); !why.empty ()) return why;
+        if (find (name)) return "there is already an account " + name;
+        for (const Invite &v : invites ())
+            if (v.name == name) return "there is already an invite for " + name;
+    }
+    if (role == Role::user && alloc.ranges.empty ())
+        return "an invite for a user needs a range, as 1.100-1.200";
+    if (std::string why = check_allocation ({}, role, alloc); !why.empty ()) return why;
+    std::string c = random_token (16);
+    std::string h = tls::sha256_hex (c);
+    if (c.empty () || h.empty ())
+        return "this decnetd cannot make invites: it was built without OpenSSL";
+    Invite v;
+    v.hint = c.substr (0, 4);
+    v.hash = h;
+    v.role = role;
+    if (role == Role::zone) v.areas = alloc.areas;
+    if (role == Role::user) v.ranges = alloc.ranges;
+    v.by = upper (by);
+    v.name = name;
+    v.expires = static_cast<long long> (std::time (nullptr)) + life;
+    invites_.push_back (v);
+    if (std::string err = save_invites (); !err.empty ()) {
+        invites_.pop_back ();
+        return err;
+    }
+    DN_INFO ("web configuration: {} made an invite ({}{}{}{}{})", v.by, role_name (role),
+             v.allocation ().empty () ? "" : " ", v.allocation (),
+             name.empty () ? "" : " for ", name);
+    code = c;
+    return {};
+}
+
+std::optional<Invite> WebAccounts::find_invite (const std::string &code) const
+{
+    if (code.empty ()) return std::nullopt;
+    std::string h = tls::sha256_hex (code);
+    if (h.empty ()) return std::nullopt;
+    const long long now = static_cast<long long> (std::time (nullptr));
+    std::optional<Invite> found;
+    for (const Invite &v : invites_)
+        if (same_secret (v.hash, h) && v.expires > now) found = v;
+    return found;
+}
+
+std::string WebAccounts::cancel_invite (const std::string &hash)
+{
+    auto it = std::find_if (invites_.begin (), invites_.end (),
+                            [&] (const Invite &v) { return v.hash == hash; });
+    if (hash.empty () || it == invites_.end ()) return "there is no such invite";
+    Invite gone = *it;
+    invites_.erase (it);
+    if (std::string err = save_invites (); !err.empty ()) {
+        invites_.push_back (gone);
+        return err;
+    }
+    DN_INFO ("web configuration: invite {} cancelled", gone.hint);
+    return {};
+}
+
+std::string WebAccounts::accept_invite (const std::string &code, const std::string &name,
+                                        const std::string &password, std::string *token)
+{
+    auto v = find_invite (code);
+    if (!v) return "that invite is not recognised: it may have been used, cancelled "
+                   "or have expired";
+    // Out of the way, so its own ranges are not held against it.
+    auto it = std::find_if (invites_.begin (), invites_.end (),
+                            [&] (const Invite &x) { return x.hash == v->hash; });
+    invites_.erase (it);
+    Allocation alloc { v->areas, v->ranges };
+    if (std::string why = add (name, password, v->role, alloc, token); !why.empty ()) {
+        invites_.push_back (*v);
+        return why;
+    }
+    if (std::string err = save_invites (); !err.empty ())
+        DN_WARN ("web configuration: invite {} used but still on file: {}", v->hint, err);
+    return {};
+}
+
+std::string WebAccounts::save_invites ()
+{
+    const long long now = static_cast<long long> (std::time (nullptr));
+    invites_.erase (std::remove_if (invites_.begin (), invites_.end (),
+                                    [now] (const Invite &v) { return v.expires <= now; }),
+                    invites_.end ());
+    std::ostringstream o;
+    o << "# web-invites -- invitations to make a web account.\n"
+         "# decnetd writes this file.\n"
+         "#\n"
+         "# The code's first characters and SHA-256; the role and allocation the\n"
+         "# account will have; when it expires (seconds since 1970); who made it.\n"
+         "#\n"
+         "# code    role    expires    by    allocation    name=suggested\n";
+    for (const Invite &v : invites_) {
+        o << v.hint << ":" << v.hash << " " << role_name (v.role) << " " << v.expires
+          << " " << v.by;
+        if (std::string al = v.allocation (); !al.empty ()) o << " " << al;
+        if (!v.name.empty ()) o << " name=" << v.name;
+        o << "\n";
+    }
+    return write_file_atomic (invites_path_, o.str (), 0600);
 }
 
 // ------------------------------------------------------------- sessions

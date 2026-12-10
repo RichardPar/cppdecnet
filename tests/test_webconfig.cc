@@ -17,6 +17,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -711,6 +712,135 @@ DN_TEST (web, a_new_token_shows_the_line_to_paste)
     DN_ASSERT (contains (page, "HUB"));
     DN_ASSERT (!contains (page, token));
 }
+
+// Accounts are made by invite: the role and allocation are decided by who
+// makes it, and whoever has the link chooses a name and password, once.
+DN_TEST (web, an_invite_makes_the_account_it_says)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    auto s = std::make_unique<Server> (&n, 0, 1);
+    std::string boss = setup_admin (*s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s->serve (req ("GET", path, {}, tok)).body);
+        s->serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s->serve (req ("GET", path, {}, tok)).body;
+    };
+    // The link, from the page the invite was made on.
+    auto link_of = [] (const std::string &page) {
+        const std::string head = "https://rtr.example:8443/invite?c=";
+        auto at = page.find (head);
+        return at == std::string::npos ? std::string ()
+                                       : page.substr (at + head.size (), 32);
+    };
+
+    // A zone admin for area 1, by invite.
+    std::string page = post (boss, "/accounts", "action=invite&role=zone&allocation=1&name=zed");
+    DN_ASSERT (contains (page, "Invite made."));
+    std::string zcode = link_of (page);
+    DN_ASSERT_EQ (zcode.size (), std::size_t (32));
+    // Once: the next look lists it, by its first characters only.
+    page = s->serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (!contains (page, zcode));
+    DN_ASSERT (contains (page, zcode.substr (0, 4) + "\xe2\x80\xa6"));
+
+    // Anyone with the link, signed in or not, sees what it gives, the name
+    // filled in.
+    Response r = s->serve (req ("GET", "/invite", {}, {}));
+    DN_ASSERT_EQ (r.status, 404);
+    Request get = req ("GET", "/invite");
+    get.query = "c=" + zcode;
+    r = s->serve (get);
+    DN_ASSERT_EQ (r.status, 200);
+    DN_ASSERT (contains (r.body, "BOSS has invited you"));
+    DN_ASSERT (contains (r.body, "<b>Zone admin</b> for area <b>1</b>"));
+    DN_ASSERT (contains (r.body, "value=\"ZED\""));
+    // Passwords that differ, or too short, leave the invite as it was.
+    r = s->serve (req ("POST", "/invite", "code=" + zcode + "&name=zed&password=long+enough&password2=other"));
+    DN_ASSERT (contains (r.body, "not the same"));
+    r = s->serve (req ("POST", "/invite", "code=" + zcode + "&name=zed&password=short&password2=short"));
+    DN_ASSERT (contains (r.body, "at least 8"));
+    // Taken up, under a name of its own choosing: signed in, with the role.
+    r = s->serve (req ("POST", "/invite",
+                       "code=" + zcode + "&name=zelda&password=long+enough&password2=long+enough"));
+    DN_ASSERT_EQ (header_of (r, "Location"), std::string ("/config"));
+    std::string zelda = token_of (r);
+    DN_ASSERT (!zelda.empty ());
+    page = s->serve (req ("GET", "/config", {}, zelda)).body;
+    DN_ASSERT (contains (page, "Welcome, ZELDA."));
+    DN_ASSERT (contains (page, "Its Multinet token, shown only now: "));
+    DN_ASSERT (contains (page, "Zone admin \xc2\xb7 1"));
+    // Once.
+    r = s->serve (req ("POST", "/invite",
+                       "code=" + zcode + "&name=again&password=long+enough&password2=long+enough"));
+    DN_ASSERT_EQ (r.status, 404);
+    DN_ASSERT (!contains (s->serve (req ("GET", "/accounts", {}, boss)).body, "AGAIN"));
+
+    // The zone admin invites users in its area only; the range is held for
+    // the invite, so no account or other invite may have it meanwhile.
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=2.1-9");
+    DN_ASSERT (contains (page, "outside your areas"));
+    page = post (zelda, "/accounts", "action=invite&role=zone&allocation=1");
+    DN_ASSERT (contains (page, "only users"));
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=1.100-199");
+    DN_ASSERT (contains (page, "Invite made."));
+    std::string ucode = link_of (page);
+    // The expiry is chosen from the form's few, and said.
+    DN_ASSERT (contains (page, "name=\"expires\""));
+    DN_ASSERT (contains (post (zelda, "/accounts",
+        "action=invite&role=user&allocation=1.20-29&expires=99y"), "no such expiry"));
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=1.30-39&expires=1h");
+    DN_ASSERT (contains (page, "Invite made.  It works until "));
+    // As saved: an hour from now.
+    {
+        WebAccounts saved (d.str () + "/web-users");
+        const long long now = static_cast<long long> (std::time (nullptr));
+        bool found = false;
+        for (const Invite &v : saved.invites ())
+            if (v.allocation () == "1.30-1.39") {
+                found = true;
+                DN_ASSERT (v.expires > now + 3500 && v.expires <= now + 3600);
+            } else {
+                DN_ASSERT (v.expires > now + 7 * 24 * 3600 - 100);
+            }
+        DN_ASSERT (found);
+    }
+    DN_ASSERT (contains (post (boss, "/accounts", "action=invite&role=user&allocation=1.150-160"),
+                         "held for an invite ZELDA made"));
+    DN_ASSERT (contains (post (boss, "/accounts",
+        "action=add&name=cuckoo&password=long+enough&role=user&allocation=1.150"),
+        "held for an invite"));
+
+    // Invites last over a restart.
+    s.reset ();
+    s = std::make_unique<Server> (&n, 0, 1);
+    get.query = "c=" + ucode;
+    r = s->serve (get);
+    DN_ASSERT (contains (r.body, "<b>User</b> for <b>1.100-1.199</b>"));
+    DN_ASSERT (contains (r.body, "ZELDA has invited you"));
+
+    // Cancelled, it is gone, and its range free.
+    boss = token_of (s->serve (req ("POST", "/login", "name=boss&password=correct+horse")));
+    page = s->serve (req ("GET", "/accounts", {}, boss)).body;
+    auto at = page.find ("name=\"invite\" value=\"");
+    DN_ASSERT (at != std::string::npos);
+    std::string hash = page.substr (at + 21, 64);
+    page = post (boss, "/accounts", "action=cancel&invite=" + hash);
+    DN_ASSERT (contains (page, "Invite cancelled."));
+    DN_ASSERT_EQ (s->serve (get).status, 404);
+    DN_ASSERT (contains (post (boss, "/accounts", "action=invite&role=user&allocation=1.150-160"),
+                         "Invite made."));
+
+    // Wrong codes, again and again, are held back.
+    int refused = 0;
+    for (int i = 0; i < 8; ++i) {
+        Request bad = req ("GET", "/invite", {}, {}, "198.51.100.7:5000");
+        bad.query = "c=" + std::string (32, 'f');
+        if (s->serve (bad).status == 429) ++refused;
+    }
+    DN_ASSERT (refused > 0);
+}
 #endif
 
 DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
@@ -780,15 +910,15 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
     std::string zpage = s.serve (req ("GET", "/accounts", {}, zed)).body;
     DN_ASSERT (contains (zpage, "BOB"));
     DN_ASSERT (!contains (zpage, "BOSS"));
-    DN_ASSERT (contains (zpage, "Add a user in area 1"));
-    DN_ASSERT (!contains (zpage, "Add a user in area 2"));
+    DN_ASSERT (contains (zpage, "Invite a user in area 1"));
+    DN_ASSERT (!contains (zpage, "Invite a user in area 2"));
     DN_ASSERT (contains (zpage, "1.100-1.200"));
     // And an Accounts tab to get there, for it and the system account.
     DN_ASSERT (contains (zpage, "<a href=\"/accounts\" class=\"on\">Accounts</a>"));
     DN_ASSERT (contains (s.serve (req ("GET", "/nodes", {}, boss)).body, "href=\"/accounts\""));
     // The system account sees every area, and the system accounts.
     std::string spage = s.serve (req ("GET", "/accounts", {}, boss)).body;
-    DN_ASSERT (contains (spage, "Add a user in area 1"));
+    DN_ASSERT (contains (spage, "Invite a user in area 1"));
     DN_ASSERT (contains (spage, ">System</h2>"));
     // The old address still gets there.
     DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/accounts", {}, zed)), "Location"),

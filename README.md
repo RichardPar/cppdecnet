@@ -493,7 +493,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
-| Accounts (its own tab) | web accounts, their roles and allocations (system accounts; zone admins for the users in their areas) | at once |
+| Accounts (its own tab) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
@@ -543,6 +543,7 @@ working, they are moved into the main file once. The state directory is
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
 | `web-users` | web accounts: name, role (`system`, `zone`, `user`), password hash and allocation (mode 600) |
+| `web-invites` | invites not yet used: the code's first characters and SHA-256, role, allocation, expiry, who made it and the name suggested (mode 600) |
 | `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and the token itself, with a hash it is checked against (mode 600: it holds the tokens) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
@@ -569,7 +570,7 @@ certificate the first time.
   | Role | Allocation | May change |
   |---|---|---|
   | System | everything | everything: circuits, shares, DECDHCP, restart, every node's name, every account |
-  | Zone admin | one or more areas, as `1,2` | the names of nodes in those areas, and the users in them: adding them, giving them ranges inside the zone admin's areas, setting their passwords, removing them |
+  | Zone admin | one or more areas, as `1,2` | the names of nodes in those areas, and the users in them: inviting them, giving them ranges inside the zone admin's areas, setting their passwords, removing them |
   | User | one or more ranges in an area, as `1.100-1.200, 1.300-310` | the names of the nodes in those ranges |
 
   Users' ranges never overlap, so each address is one user's at most;
@@ -581,13 +582,34 @@ certificate the first time.
 - **Accounts.** System accounts and zone admins have an **Accounts** tab
   (`/accounts`). It is laid out as addresses are: the system accounts,
   then a card for each area with its zone admins and its users in
-  address order, and at the foot of each a form to add a user there,
-  with the area already filled in. **New account** at the top (system
-  accounts only) makes zone admins and other system accounts. Each row's
-  **Manage** opens its changes: role and allocation, a new password, and
-  removing it. A zone admin sees only its own areas. An account name is
-  up to 16 letters, digits, `$` or `_`, and a password 8 or more
-  characters. Removing an
+  address order. Each row's **Manage** opens its changes: role and
+  allocation, a new password, and removing it. A zone admin sees only
+  its own areas. An account name is up to 16 letters, digits, `$` or
+  `_`, and a password 8 or more characters.
+- **Invites.** Accounts are made by invite. You settle the role and the
+  allocation, and may suggest an account name; you get a link
+  (`https://HOST/invite?c=CODE`), shown once, to send to the person.
+  Opening it, signed in or not, shows what the account will be and who
+  invited them; they choose the name (yours is filled in) and a
+  password, and are signed in with that role and allocation, their
+  Multinet token and circuit line on the page. **New invite** at the top
+  of the Accounts tab (system accounts) makes an invite for any role;
+  **Invite a user in area N** at the foot of each area (system accounts,
+  and that area's zone admins) makes one for a user, the area filled in.
+  A zone admin may invite only users, in its own areas.
+  - An invite works once, until it expires: **Expires after** on the form
+    chooses 1 hour, 1 day, 3 days, 7 days (the default) or 30 days, and
+    the note under the link says when. **Invites** on the Accounts tab
+    lists those waiting, by the code's first four characters, with when
+    each expires and **Cancel**.
+  - A user invite's ranges are held for it: no account or other invite
+    may be given them until it is used, cancelled or expired.
+  - The link is made from the address the page was reached at, so behind
+    a Cloudflare tunnel it carries the public name.
+  - Invites are kept in `web-invites`, beside `web-users`, by the code's
+    first characters and SHA-256, so they last over a restart. Wrong
+    codes are held back as failed logins are.
+- **Removing and passwords.** Removing an
   account, or setting a new password for someone else, ends their
   sessions at once. Everyone can change their own password: click your
   name in the header.

@@ -1,11 +1,12 @@
 // src/http/webconfig.cc -- the web configuration pages, and the sign-in
 // in front of every page.
 //
-// /login, /logout, and everything under /config.  Served only over HTTPS;
-// a plain HTTP request is sent there.  Every page, the monitoring pages
-// too (sign_in_gate), needs a signed-in account, except the login page
-// and, while there is no account at all, the page that makes the first
-// admin, which only a browser on the home network gets.
+// /login, /logout, /invite, /accounts and everything under /config.
+// Served only over HTTPS; a plain HTTP request is sent there.  Every page,
+// the monitoring pages too (sign_in_gate), needs a signed-in account,
+// except the login page, an invite's page (for whoever has its code) and,
+// while there is no account at all, the page that makes the first admin,
+// which only a browser on the home network gets.
 //
 // Forms are plain HTML posts, no scripts.  Each carries the session's form
 // token, and a post whose Origin is another site is refused, so a page
@@ -32,6 +33,7 @@
 #include "pages.h"
 
 #include <algorithm>
+#include <ctime>
 #include <filesystem>
 #include <set>
 
@@ -141,6 +143,102 @@ std::string connect_box (Session *s)
            "secret; it is not shown again.</p>"
            "<textarea class=\"mono copy\" rows=\"3\" readonly spellcheck=\"false\" "
            "aria-label=\"Circuit line\">" + escape (line) + "</textarea></div>\n";
+}
+
+// The address this site was reached at, host and port, as the browser
+// asked for it (behind a tunnel, the public name, with no port): for a link
+// to send to someone else.
+std::string site_of (const Request &req)
+{
+    std::string h = req.header ("host");
+    for (char c : h)
+        if (!std::isalnum (static_cast<unsigned char> (c))
+            && c != '.' && c != '-' && c != ':' && c != '[' && c != ']')
+            return "localhost";
+    return h.empty () ? std::string ("localhost") : h;
+}
+
+// The link to an invite just made, once, to copy and send.
+std::string invite_box (Session *s)
+{
+    if (!s || s->invite_link.empty ()) return {};
+    std::string link = std::move (s->invite_link);
+    s->invite_link.clear ();
+    return "<div class=\"flash ok\"><p>The invite link, ready to copy and send.  "
+           "Whoever opens it chooses an account name and password, and gets the "
+           "role and allocation it says, once.  It works until it expires, is used "
+           "or is cancelled below; it is not shown again.</p>"
+           "<textarea class=\"mono copy\" rows=\"2\" readonly spellcheck=\"false\" "
+           "aria-label=\"Invite link\">" + escape (link) + "</textarea></div>\n";
+}
+
+// A time as a date for the pages: "17 Dec 2026 21:30 UTC".
+std::string when_text (long long t)
+{
+    std::time_t tt = static_cast<std::time_t> (t);
+    std::tm tm {};
+#ifdef _WIN32
+    gmtime_s (&tm, &tt);
+#else
+    gmtime_r (&tt, &tm);
+#endif
+    char buf[40];
+    std::strftime (buf, sizeof buf, "%d %b %Y %H:%M UTC", &tm);
+    return buf;
+}
+
+// How long an invite lasts: the choices on the forms, in seconds.
+struct Lifetime { const char *value; const char *title; long long seconds; };
+constexpr Lifetime lifetimes[] = {
+    { "1h",  "1 hour",  3600 },
+    { "1d",  "1 day",   24 * 3600 },
+    { "3d",  "3 days",  3 * 24 * 3600 },
+    { "7d",  "7 days",  7 * 24 * 3600 },
+    { "30d", "30 days", 30 * 24 * 3600 },
+};
+
+std::string expiry_select ()
+{
+    std::string h = "<label><span>Expires after</span><select name=\"expires\">";
+    for (const Lifetime &l : lifetimes) {
+        h += "<option value=\"";
+        h += l.value;
+        h += "\"";
+        if (l.seconds == WebAccounts::invite_life) h += " selected";
+        h += ">";
+        h += l.title;
+        h += "</option>";
+    }
+    return h + "</select></label>";
+}
+
+// The lifetime a form chose, in seconds; 0 if none of them.  Nothing
+// chosen is the usual seven days.
+long long chosen_lifetime (const std::string &v)
+{
+    if (v.empty ()) return WebAccounts::invite_life;
+    for (const Lifetime &l : lifetimes)
+        if (v == l.value) return l.seconds;
+    return 0;
+}
+
+// What an account with this role and allocation may do, in a sentence.
+std::string what_role_gives (const WebAccount &a)
+{
+    switch (a.role) {
+    case Role::system:
+        return "a <b>System</b> account: it may change everything on this node, "
+               "and every account";
+    case Role::zone:
+        return "a <b>Zone admin</b> for area" + std::string (a.areas.size () == 1 ? " " : "s ")
+             + "<b>" + escape (a.allocation ()) + "</b>: it may name the nodes there, "
+               "and invite and look after the users there";
+    case Role::user:
+        return "a <b>User</b> for <b>" + escape (a.allocation ()) + "</b>: it may name "
+               "the nodes in that range, and connect a cppdecnet node of its own, with "
+               "an address there, to this one by Multinet over TLS";
+    }
+    return {};
 }
 
 // A circuit line as shown on the page: the value of --token hidden.
@@ -385,6 +483,8 @@ Response Server::config (const Request &req)
         return r;
     }
 
+    if (req.path == "/invite") return invite (req);
+
     Session *s = signed_in (req);
 
     if (req.path == "/login") {
@@ -487,6 +587,90 @@ Response Server::setup_page (const Request &req, const std::string &error)
     Response r;
     r.body = page (node_->name () + " \xc2\xb7 Setup",
                    site_head (node_, nullptr, false), b);
+    return r;
+}
+
+// ------------------------------------------------------------- invites
+
+Response Server::invite (const Request &req)
+{
+    const bool post = req.method == "POST";
+    const std::string code = post ? req.form ("code") : req.param ("c");
+    const std::string head = site_head (node_, nullptr, false);
+    // Codes are not guessable, but a stream of wrong ones is held back as
+    // failed logins are, by address.
+    std::string addr = req.peer;
+    if (auto c = addr.rfind (':'); c != std::string::npos) addr.erase (c);
+    const std::string key = "(invite)";
+    if (!throttle_->allowed (addr, key)) {
+        Response r;
+        r.status = 429;
+        r.body = message_page ("Invite", "too many invites that were not right; "
+                               "try again in a few minutes", head);
+        return r;
+    }
+    auto inv = accounts_->find_invite (code);
+    if (!inv) {
+        if (!code.empty ()) throttle_->failed (addr, key);
+        Response r;
+        r.status = 404;
+        r.body = message_page ("Invite", "that invite is not recognised: it may have "
+                               "been used, cancelled or have expired.  Ask whoever "
+                               "sent it for a new one", head);
+        return r;
+    }
+    if (!post) return invite_page (req, *inv, code);
+
+    if (req.form ("password") != req.form ("password2"))
+        return invite_page (req, *inv, code, "the two passwords are not the same");
+    std::string name = trim (req.form ("name")), token;
+    if (std::string why = accounts_->accept_invite (code, name, req.form ("password"), &token);
+        !why.empty ())
+        return invite_page (req, *inv, code, why);
+    throttle_->succeeded (addr, key);
+    name = WebAccounts::normal (name);
+    DN_INFO ("web configuration: {} joined from {}, by {}'s invite", name, req.peer, inv->by);
+
+    // Signed in as the new account, whoever was before.
+    const Session &made = sessions_->open (*accounts_->find (name));
+    if (Session *ns = sessions_->find (made.token)) {
+        ns->note = "Welcome, " + name + ".  Your account is ready.";
+        if (!token.empty ()) {
+            ns->note += "  Its Multinet token, shown only now: " + token + ".";
+            if (tls_)
+                ns->connect_line = "circuit HUB Multinet " + host_of (req) + ":"
+                    + std::to_string (https_port_) + ":connect --tls --tls-peer "
+                    + tls_->fingerprint () + " --token " + token;
+        }
+    }
+    Response r = Response::redirect ("/config");
+    r.headers.push_back ({ "Set-Cookie", session_cookie (made.token) });
+    return r;
+}
+
+Response Server::invite_page (const Request &req, const Invite &inv,
+                              const std::string &code, const std::string &error)
+{
+    const std::string node = node_->name ();
+    std::string b = "<div class=\"narrow\"><h1>Join " + escape (node) + "</h1>\n"
+        + notice ({}, error)
+        + "<div class=\"card pad\"><p>" + escape (inv.by) + " has invited you to an "
+          "account on " + escape (node) + "'s pages.  It will be "
+        + what_role_gives (inv.as_account ()) + ".</p>"
+          "<p class=\"none small\">Choose a name and a password for it.  The invite "
+          "works once, until " + when_text (inv.expires) + ".</p>"
+          "<form method=\"post\" action=\"/invite\" class=\"stack\">"
+          "<input type=\"hidden\" name=\"code\" value=\"" + escape (code) + "\">"
+        + input ("name", "Account name", "text",
+                 req.method == "POST" ? req.form ("name") : inv.name,
+                 "autocomplete=\"username\" maxlength=\"16\" autofocus required")
+        + input ("password", "Password (8 or more characters)", "password", {},
+                 "autocomplete=\"new-password\" required")
+        + input ("password2", "Password again", "password", {},
+                 "autocomplete=\"new-password\" required")
+        + "<button class=\"btn\">Make my account</button></form></div></div>\n";
+    Response r;
+    r.body = page (node + " \xc2\xb7 Invite", site_head (node_, nullptr, false), b);
     return r;
 }
 
@@ -1242,23 +1426,56 @@ Response Server::accounts_page (const Request &req, Session *s,
     else
         b += std::string ("Zone admin for area") + (me->areas.size () == 1 ? " " : "s ")
            + escape (me->allocation ());
-    b += "</span></div>\n" + notice (note, error) + connect_box (s);
+    b += "</span></div>\n" + notice (note, error) + invite_box (s) + connect_box (s);
 
-    // ------------------------------------------- a new account, at top
+    // ------------------------------------------------ an invite, at top
+    // Accounts are made by invite: the role and allocation are settled
+    // here, and whoever opens the link chooses a name and password.
     if (admin) {
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-             "<span class=\"kind\">New</span>Account</h2></div><div class=\"pad\">"
-           + form_open (here, "add", s)
-           + "<label><span>Role</span>" + role_select (Role::zone) + "</label>"
-           + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
-           + input ("password", "Password", "password", {},
-                    "autocomplete=\"new-password\" required")
+             "<span class=\"kind\">New</span>Invite</h2></div><div class=\"pad\">"
+           + form_open (here, "invite", s)
+           + "<label><span>Role</span>" + role_select (Role::user) + "</label>"
            + input ("allocation", "Allocation", "text", {}, "placeholder=\"29 or 29.100-29.199\"")
-           + "<button class=\"btn\">Add</button></form>"
-             "<p class=\"none small\">A <b>zone admin</b>'s allocation is its areas "
-             "(<code>29</code>, <code>29,30</code>); a <b>user</b>'s is its ranges "
-             "(<code>29.100-199</code>). A <b>system</b> account needs none. Users "
-             "are easiest added from their area below.</p></div></section>\n";
+           + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
+           + expiry_select ()
+           + "<button class=\"btn\">Make invite</button></form>"
+             "<p class=\"none small\">A <b>user</b>'s allocation is its ranges "
+             "(<code>29.100-199</code>); a <b>zone admin</b>'s, its areas "
+             "(<code>29</code>, <code>29,30</code>); a <b>system</b> account needs none. "
+             "You get a link to send: whoever opens it chooses the name (the one given "
+             "here is filled in) and a password, and gets that role and allocation.</p>"
+             "</div></section>\n";
+    }
+
+    // ------------------------------------------------ invites waiting
+    {
+        std::vector<Invite> waiting;
+        for (const Invite &v : accounts_->invites ())
+            if (admin || v.by == me->name || me->manages (v.as_account ()))
+                waiting.push_back (v);
+        if (!waiting.empty ()) {
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Not used yet</span>Invites</h2><span class=\"meta\">"
+               + plural (waiting.size (), "invite", "invites") + "</span></div>"
+                 "<table class=\"list\"><thead><tr><th>Invite</th><th>Role</th>"
+                 "<th>Allocation</th><th>Name</th><th>Made by</th><th>Until</th><th></th>"
+                 "</tr></thead><tbody>";
+            for (const Invite &v : waiting) {
+                const std::string al = v.allocation ();
+                b += "<tr><td class=\"mono\">" + escape (v.hint) + "\xe2\x80\xa6</td><td>"
+                   + badge (role_title (v.role)) + "</td><td class=\"addr\">"
+                   + (v.role == Role::system ? std::string ("the whole node") : escape (al))
+                   + "</td><td>"
+                   + (v.name.empty () ? std::string ("<span class=\"none\">their choice</span>")
+                                      : escape (v.name))
+                   + "</td><td>" + escape (v.by) + "</td><td>" + when_text (v.expires)
+                   + "</td><td>" + form_open (here, "cancel", s, "inline")
+                   + hidden ("invite", v.hash)
+                   + "<button class=\"btn small danger\">Cancel</button></form></td></tr>";
+            }
+            b += "</tbody></table></section>\n";
+        }
     }
 
     // ---------------------------------------------- system accounts
@@ -1287,7 +1504,7 @@ Response Server::accounts_page (const Request &req, Session *s,
     }
     if (areas.empty () && admin)
         b += "<section class=\"card wide\"><p class=\"none\">No area is allocated yet: "
-             "add a zone admin above, with the areas it looks after.</p></section>\n";
+             "invite a zone admin above, with the areas it looks after.</p></section>\n";
 
     for (unsigned area : areas) {
         std::vector<const WebAccount *> zones, users;
@@ -1341,16 +1558,15 @@ Response Server::accounts_page (const Request &req, Session *s,
             }
             b += "</tbody></table>";
         }
-        // A user for this area, with its range filled in the right area.
+        // An invite for a user here, with its range begun in this area.
         if (admin || me->covers (Nodeid (area, 1))) {
-            b += "<div class=\"card-foot\"><h3>Add a user in area " + an + "</h3>"
-               + form_open (here, "add", s) + hidden ("role", "user")
-               + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
-               + input ("password", "Password", "password", {},
-                        "autocomplete=\"new-password\" required")
+            b += "<div class=\"card-foot\"><h3>Invite a user in area " + an + "</h3>"
+               + form_open (here, "invite", s) + hidden ("role", "user")
                + input ("allocation", "Range", "text", an + ".",
                         ("placeholder=\"" + an + ".100-" + an + ".199\" required").c_str ())
-               + "<button class=\"btn\">Add user</button></form></div>";
+               + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
+               + expiry_select ()
+               + "<button class=\"btn\">Make invite</button></form></div>";
         }
         b += "</section>\n";
     }
@@ -1438,7 +1654,7 @@ Response Server::config_post (const Request &req, Session *s)
         const WebAccount *them = accounts_->find (name);
         Role role = Role::user;
         Allocation alloc;
-        if (action == "add" || action == "role") {
+        if (action == "add" || action == "role" || action == "invite") {
             auto r = parse_role (req.form ("role"));
             if (!r) error = "no such role";
             else role = *r;
@@ -1454,7 +1670,8 @@ Response Server::config_post (const Request &req, Session *s)
                         error = rg.str () + " is outside your areas";
             }
         }
-        if (error.empty () && action != "add" && !admin && !(them && me->manages (*them)))
+        if (error.empty () && action != "add" && action != "invite" && action != "cancel"
+            && !admin && !(them && me->manages (*them)))
             error = "only a system account can change " + WebAccounts::normal (name);
         if (!error.empty ()) {
             // Said already.
@@ -1467,6 +1684,25 @@ Response Server::config_post (const Request &req, Session *s)
                         : "  Its Multinet token, shown only now: " + token + ".");
                 if (!token.empty ()) s->connect_line = connect_line (req, token);
             }
+        } else if (action == "invite") {
+            std::string code;
+            const long long life = chosen_lifetime (req.form ("expires"));
+            if (!life) error = "no such expiry";
+            else error = accounts_->invite (role, alloc, s->user, trim (name), code, life);
+            if (error.empty ()) {
+                note = "Invite made.  It works until "
+                     + when_text (static_cast<long long> (std::time (nullptr)) + life) + ".";
+                s->invite_link = "https://" + site_of (req) + "/invite?c=" + code;
+            }
+        } else if (action == "cancel") {
+            const std::string hash = req.form ("invite");
+            std::optional<Invite> v;
+            for (const Invite &x : accounts_->invites ()) if (x.hash == hash) v = x;
+            if (!v) error = "there is no such invite";
+            else if (!admin && v->by != s->user && !me->manages (v->as_account ()))
+                error = "only a system account can cancel that invite";
+            else if ((error = accounts_->cancel_invite (hash)).empty ())
+                note = "Invite cancelled.";
         } else if (action == "remove") {
             error = accounts_->remove (name);
             if (error.empty ()) {

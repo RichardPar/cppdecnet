@@ -107,8 +107,32 @@ struct Allocation {
 };
 Allocation parse_allocation (Role role, const std::string &text, std::string &why);
 
+// An invitation to make an account, with its role and allocation decided
+// already: whoever has its code chooses a name (one may be suggested) and
+// a password, once, before it expires.  Kept in <state>/web-invites, beside
+// web-users, by its code's first characters and SHA-256, like a token:
+//
+//     # code            role  expires     by       allocation     name
+//     3f9a:9c2e...      user  1797465600  ALICE    1.100-1.200    name=BOB
+struct Invite {
+    std::string hint;                   // the code's first characters
+    std::string hash;                   // its SHA-256, hex: names it in forms
+    Role        role = Role::user;
+    std::vector<unsigned>     areas;
+    std::vector<AddressRange> ranges;
+    std::string by;                     // the account that made it
+    std::string name;                   // the account name suggested, or empty
+    long long   expires = 0;            // seconds since 1970
+
+    // The account it will make, without name or password: for covers,
+    // manages and allocation.
+    WebAccount as_account () const;
+    std::string allocation () const { return as_account ().allocation (); }
+};
+
 class WebAccounts {
 public:
+    // Accounts in path; invites in web-invites in the same directory.
     explicit WebAccounts (std::string path);
 
     const std::vector<WebAccount> &all () const noexcept { return accounts_; }
@@ -140,19 +164,46 @@ public:
     // How many system accounts: the last one may not go.
     std::size_t systems () const;
 
+    // ------------------------------------------------------- invites
+    static constexpr long long invite_life = 7 * 24 * 3600;     // seconds, unless said
+    static constexpr long long invite_life_max = 30 * 24 * 3600;
+
+    // The invites not yet used, cancelled or expired.
+    std::vector<Invite> invites () const;
+    // A new invite, made by account by, for role and alloc, suggesting
+    // name if not empty: code is set to the code, shown once.  It works for
+    // life seconds (at most invite_life_max).  Empty when done and saved,
+    // or why not.  Its ranges are held for it: no account or other invite
+    // may have them while it waits.
+    std::string invite (Role role, const Allocation &alloc, const std::string &by,
+                        const std::string &name, std::string &code,
+                        long long life = invite_life);
+    // The live invite with this code, or nothing.
+    std::optional<Invite> find_invite (const std::string &code) const;
+    // The invite whose hash is given goes.
+    std::string cancel_invite (const std::string &hash);
+    // Use the invite: account name with password, as the invite says.
+    // The invite is gone once it has worked.  token as add gives it.
+    std::string accept_invite (const std::string &code, const std::string &name,
+                               const std::string &password, std::string *token = nullptr);
+
     // An account name as stored: upper case.
     static std::string normal (const std::string &name);
 
 private:
     std::string save ();
+    std::string save_invites ();
     static std::string check_name (const std::string &name);
     static std::string check_password (const std::string &password);
-    // Why role and alloc will not do for account name, or empty.
+    // Why role and alloc will not do for account name, or empty.  The
+    // ranges held by waiting invites count as taken.
     std::string check_allocation (const std::string &name, Role role,
                                   const Allocation &alloc) const;
 
     std::string             path_;
+    std::string             invites_path_;
     std::vector<WebAccount> accounts_;
+    std::vector<Invite>     invites_;
 };
 
 struct Session {
@@ -167,6 +218,8 @@ struct Session {
     // A Multinet over TLS circuit line with a token just made, for another
     // node to copy: shown once, like note.
     std::string connect_line;
+    // The link to an invite just made, shown once, like connect_line.
+    std::string invite_link;
 };
 
 class Sessions {

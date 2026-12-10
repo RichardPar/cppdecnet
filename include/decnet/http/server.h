@@ -74,6 +74,7 @@ struct Response {
 class Tls;
 class WebAccounts;
 struct WebAccount;
+struct Invite;
 class Sessions;
 class LoginThrottle;
 struct Session;
@@ -127,7 +128,7 @@ private:
     std::string files_page (const Session *who = nullptr) const;
 
     // The web configuration (webconfig.cc).  Every path under /config, and
-    // /accounts, /login and /logout.
+    // /accounts, /invite, /login and /logout.
     Response config (const Request &req);
     Response config_page (const Request &req, Session *s,
                           const std::string &note = {},
@@ -139,6 +140,10 @@ private:
                             const std::string &error = {});
     Response login_page (const Request &req, const std::string &error = {});
     Response setup_page (const Request &req, const std::string &error = {});
+    // /invite?c=CODE: making an account from an invite, signed in or not.
+    Response invite (const Request &req);
+    Response invite_page (const Request &req, const Invite &inv,
+                          const std::string &code, const std::string &error = {});
     bool can_set_up (const Request &req) const;
     // Why who may not set or remove the name of the node at id, or empty.
     std::string may_name (const WebAccount &who, Nodeid id) const;
