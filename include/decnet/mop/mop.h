@@ -36,6 +36,7 @@ namespace datalink { class DatalinkLayer; }
 namespace decnet::mop {
 
 class MopCircuit;
+class Mop;
 #ifdef DN_WITH_MOPAUTO
 class AutoConfig;
 #endif
@@ -132,6 +133,13 @@ public:
 
     void dispatch (Work &w) override;
 
+    MopCircuit *circuit () const noexcept { return parent_; }
+
+    // For this node's own AUTOCONFIG client: send on 60-01, and send from
+    // (and listen on) its DECnet address, which a renewal must come from.
+    void send (Bytes msg, Macaddr dest);
+    void set_source (Macaddr a);
+
 private:
     struct Sent {
         Bytes                                 frame;
@@ -144,6 +152,42 @@ private:
     // The file each station was last sent, by MAC, until it says it has
     // it, or a minute passes.
     std::map<std::string, Sent> sent_;
+};
+
+// This node's own address by MOP AUTOCONFIG (routing mop).  It asks for
+// CONFIG_xxxx on every circuit with MOP: CONFIG_FFFF on a temporary
+// address, after which it stores the answer and restarts on it; with an
+// address, to renew it, at once and each hour after.  Given another
+// address than its own (CHANGED), it stores that and restarts.
+class AutoConfigClient : public Element, public Timer {
+public:
+    AutoConfigClient (Mop *mop, const Config &config);
+
+    void start ();
+    void stop ();
+    void dispatch (Work &) override {}
+    void timeout () override;
+    Element *timer_owner () noexcept override { return this; }
+
+    // A volunteer or a memory load, from a load handler.
+    void received (LoadHandler *via, Macaddr from, MopPacketBase &pkt);
+
+    // The ADDRESS and NAME in a file a server sent.  False if it has no
+    // address.
+    static bool parse_file (const std::string &text, Nodeid &address,
+                            std::string &name);
+
+private:
+    void ask ();
+    void again (double secs);
+
+    Mop        *mop_;
+    std::string path_;
+    bool        bootstrapping_;
+    bool        done_ = false;          // restarting
+    // The server that volunteered this round, and where it was heard.
+    LoadHandler *via_ = nullptr;
+    Macaddr      server_;
 };
 #endif
 
@@ -172,6 +216,9 @@ public:
 
     SysIdHandler *sysid () const noexcept { return sysid_.get (); }
     LoopHandler *loop () const noexcept { return loop_.get (); }
+#ifdef DN_WITH_MOPAUTO
+    LoadHandler *load () const noexcept { return load_.get (); }
+#endif
 
     // Traffic on the system id port arrives here and is passed on; see
     // the constructor for why.
@@ -261,11 +308,14 @@ public:
 #ifdef DN_WITH_MOPAUTO
     // MOP AUTOCONFIG's settings and leases; see autoconfig.h.
     AutoConfig *autoconfig () const noexcept { return autoconfig_.get (); }
+    // This node's own client (routing mop), or null.
+    AutoConfigClient *autoconfig_client () const noexcept { return client_.get (); }
 #endif
 
 private:
 #ifdef DN_WITH_MOPAUTO
     std::unique_ptr<AutoConfig> autoconfig_;
+    std::unique_ptr<AutoConfigClient> client_;
 #endif
     std::map<std::string, std::unique_ptr<MopCircuit>> circuits_;
     std::vector<MopCircuit *>                          order_;

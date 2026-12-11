@@ -31,10 +31,54 @@ namespace {
 constexpr std::size_t  vxlan_hdr_len = 8;
 constexpr std::uint8_t vxlan_vni_valid = 0x08;
 constexpr std::uint32_t vxlan_default_vni = 1;
+// A client with nothing to send sends a bare header this often, which is
+// well inside the server's idle time and most NATs' UDP timeouts.
+constexpr std::chrono::seconds vxlan_keepalive (20);
 // A peer silent this long is forgotten, which frees its --max slot.
 constexpr std::chrono::seconds vxlan_peer_idle (300);
 // Bound on the address table, so a peer inventing sources cannot grow it.
 constexpr std::size_t vxlan_max_stations = 4096;
+
+bool to_vni (std::string_view s, std::uint32_t &out)
+{
+    auto [p, ec] = std::from_chars (s.data (), s.data () + s.size (), out);
+    return ec == std::errc () && p == s.data () + s.size () && out <= 0xffffff;
+}
+
+// The header, then the frame.
+Bytes vxlan_encapsulate (std::uint32_t vni, ByteView frame)
+{
+    Bytes p = { vxlan_vni_valid, 0, 0, 0,
+                static_cast<std::uint8_t> (vni >> 16),
+                static_cast<std::uint8_t> (vni >> 8),
+                static_cast<std::uint8_t> (vni), 0 };
+    p.insert (p.end (), frame.begin (), frame.end ());
+    return p;
+}
+
+// Is this a header for our VNI?  Then frame is what follows it: nothing,
+// for a keepalive, or else a whole Ethernet frame.  False for anything
+// else, including a frame too short or too long to be one.
+bool vxlan_decapsulate (const std::uint8_t *buf, ssize_t n, std::uint32_t vni,
+                        ByteView &frame)
+{
+    if (n < static_cast<ssize_t> (vxlan_hdr_len)) return false;
+    std::uint32_t got = (std::uint32_t (buf[4]) << 16)
+                      | (std::uint32_t (buf[5]) << 8) | buf[6];
+    if (!(buf[0] & vxlan_vni_valid) || got != vni) return false;
+    std::size_t len = static_cast<std::size_t> (n) - vxlan_hdr_len;
+    if (len != 0 && (len <= ETH_HDR_LEN || len > ETH_HDR_LEN + ETH_MTU))
+        return false;
+    frame = ByteView (buf + vxlan_hdr_len, len);
+    return true;
+}
+
+bool all_digits (std::string_view s)
+{
+    if (s.empty ()) return false;
+    for (char ch : s) if (ch < '0' || ch > '9') return false;
+    return true;
+}
 
 bool to_port (std::string_view s, std::uint16_t &out)
 {
@@ -89,6 +133,41 @@ EthernetDevice EthernetDevice::parse (const std::string &device)
                                          + " needs a peer host in " + device);
         return d;
     }
+    if (api == "vxlan" && !all_digits (parts[1])) {
+        // vxlan:<host>:<port>[:<vni>], the host in brackets if it is an
+        // IPv6 address.  A server's device starts with its port instead.
+        d.mode = Mode::vxlan_client;
+        std::string rest = device.substr (6), port, vni;
+        if (!rest.empty () && rest[0] == '[') {
+            auto close = rest.find (']');
+            if (close == std::string::npos || close + 1 >= rest.size ()
+                || rest[close + 1] != ':')
+                throw std::invalid_argument ("invalid VXLAN server address in "
+                                             + device);
+            d.destination = rest.substr (1, close - 1);
+            rest = rest.substr (close + 2);
+        } else {
+            auto colon = rest.find (':');
+            if (colon == std::string::npos)
+                throw std::invalid_argument ("Ethernet vxlan needs host:port in "
+                                             + device);
+            d.destination = rest.substr (0, colon);
+            rest = rest.substr (colon + 1);
+        }
+        std::vector<std::string> pv = split (rest, ':');
+        if (d.destination.empty () || pv.size () > 2)
+            throw std::invalid_argument ("Ethernet vxlan needs host:port[:vni] in "
+                                         + device + " (an IPv6 host goes in "
+                                         "brackets)");
+        if (!to_port (pv[0], d.dest_port) || d.dest_port == 0)
+            throw std::invalid_argument ("invalid port in Ethernet device: "
+                                         + device);
+        d.vni = vxlan_default_vni;
+        if (pv.size () == 2 && !to_vni (pv[1], d.vni))
+            throw std::invalid_argument ("invalid VNI in Ethernet device: "
+                                         + device);
+        return d;
+    }
     if (api == "vxlan") {
         // vxlan:<port>[:<vni>[:<address>]].  The address is last because
         // an IPv6 one has colons of its own.
@@ -98,15 +177,9 @@ EthernetDevice EthernetDevice::parse (const std::string &device)
                                          + device);
         d.dest_port = d.source_port;
         d.vni = vxlan_default_vni;
-        if (parts.size () > 2) {
-            const std::string &v = parts[2];
-            auto [p, ec] = std::from_chars (v.data (), v.data () + v.size (),
-                                            d.vni);
-            if (ec != std::errc () || p != v.data () + v.size ()
-                || d.vni > 0xffffff)
-                throw std::invalid_argument ("invalid VNI in Ethernet device: "
-                                             + device);
-        }
+        if (parts.size () > 2 && !to_vni (parts[2], d.vni))
+            throw std::invalid_argument ("invalid VNI in Ethernet device: "
+                                         + device);
         for (std::size_t i = 3; i < parts.size (); ++i)
             d.destination += (i > 3 ? ":" : "") + parts[i];
         return d;
@@ -129,6 +202,9 @@ std::string EthernetDevice::str () const
         return "vxlan server " + (destination.empty () ? "*" : destination)
              + ":" + std::to_string (source_port) + " vni "
              + std::to_string (vni);
+    case Mode::vxlan_client:
+        return "vxlan client of " + destination + ":"
+             + std::to_string (dest_port) + " vni " + std::to_string (vni);
     }
     return {};
 }
@@ -207,6 +283,8 @@ std::unique_ptr<Datalink> Ethernet::create (
         return std::make_unique<VxlanEthernet> (owner, name, dev,
                                                 random_address, allow,
                                                 max_peers);
+    case EthernetDevice::Mode::vxlan_client:
+        return std::make_unique<VxlanClientEthernet> (owner, name, dev);
     case EthernetDevice::Mode::pcap:
 #if DN_HAVE_PCAP
         return std::make_unique<PcapEthernet> (owner, name, dev,
@@ -539,18 +617,6 @@ void VxlanEthernet::expire (Clock::time_point now)
     }
 }
 
-Bytes VxlanEthernet::encapsulate (ByteView frame) const
-{
-    Bytes p;
-    p.reserve (vxlan_hdr_len + frame.size ());
-    p = { vxlan_vni_valid, 0, 0, 0,
-          static_cast<std::uint8_t> (dev_.vni >> 16),
-          static_cast<std::uint8_t> (dev_.vni >> 8),
-          static_cast<std::uint8_t> (dev_.vni), 0 };
-    p.insert (p.end (), frame.begin (), frame.end ());
-    return p;
-}
-
 void VxlanEthernet::forward (ByteView packet, const Bytes &dest,
                              const PeerKey &except)
 {
@@ -581,32 +647,15 @@ void VxlanEthernet::receive_loop ()
 
         Endpoint from;
         ssize_t n = recv_datagram (socket_.fd (), buf, sizeof buf, from);
-        if (n <= static_cast<ssize_t> (vxlan_hdr_len + ETH_HDR_LEN)
-            || n > static_cast<ssize_t> (vxlan_hdr_len + ETH_HDR_LEN
-                                         + ETH_MTU))
-            continue;
-        std::uint32_t vni = (std::uint32_t (buf[4]) << 16)
-                          | (std::uint32_t (buf[5]) << 8) | buf[6];
-        if (!(buf[0] & vxlan_vni_valid) || vni != dev_.vni) continue;
-
-        ByteView frame (buf + vxlan_hdr_len,
-                        static_cast<std::size_t> (n) - vxlan_hdr_len);
+        ByteView frame;
+        if (!vxlan_decapsulate (buf, n, dev_.vni, frame)) continue;
+        // A header alone is a client keeping its place.
+        const bool keepalive = frame.empty ();
         // A group source address is not a station.
-        if (frame[6] & 1) continue;
+        if (!keepalive && (frame[6] & 1)) continue;
         if (!allowed (from)) {
             DN_TRACE ("{}: VXLAN from {} is not allowed", name_, from.str ());
             continue;
-        }
-
-        Bytes dest (frame.begin (), frame.begin () + 6);
-        Bytes src (frame.begin () + 6, frame.begin () + 12);
-        // Is it for this node alone?  Then there is nothing to relay.
-        bool ours = std::equal (dest.begin (), dest.end (),
-                                hwaddr_.view ().begin ());
-        for (const auto &port : ports_) {
-            Macaddr m = port->macaddr ();
-            ours = ours || std::equal (dest.begin (), dest.end (),
-                                       m.view ().begin ());
         }
 
         PeerKey key = from.str ();
@@ -624,6 +673,18 @@ void VxlanEthernet::receive_loop ()
                 it = peers_.emplace (key, Peer { from, {} }).first;
             }
             it->second.heard = Clock::now ();
+            if (keepalive) continue;
+
+            Bytes dest (frame.begin (), frame.begin () + 6);
+            Bytes src (frame.begin () + 6, frame.begin () + 12);
+            // Is it for this node alone?  Then there is nothing to relay.
+            bool ours = std::equal (dest.begin (), dest.end (),
+                                    hwaddr_.view ().begin ());
+            for (const auto &port : ports_) {
+                Macaddr m = port->macaddr ();
+                ours = ours || std::equal (dest.begin (), dest.end (),
+                                           m.view ().begin ());
+            }
             if (stations_.size () < vxlan_max_stations
                 || stations_.count (src))
                 stations_[src] = key;
@@ -638,10 +699,109 @@ void VxlanEthernet::receive_loop ()
 void VxlanEthernet::send_frame (const Bytes &frame)
 {
     if (frame.size () < ETH_HDR_LEN) return;
-    Bytes packet = encapsulate (ByteView (frame.data (), frame.size ()));
+    Bytes packet = vxlan_encapsulate (dev_.vni,
+                                      ByteView (frame.data (), frame.size ()));
     Bytes dest (frame.begin (), frame.begin () + 6);
     std::lock_guard lock (mutex_);
     forward (ByteView (packet.data (), packet.size ()), dest, PeerKey ());
+}
+
+// --------------------------------------------------- VxlanClientEthernet
+
+namespace {
+
+std::int64_t now_seconds ()
+{
+    return std::chrono::duration_cast<std::chrono::seconds> (
+        std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+}
+
+}   // namespace
+
+VxlanClientEthernet::VxlanClientEthernet (Element *owner, std::string name,
+                                          EthernetDevice dev)
+    // Always a made-up address: there is no hardware here to take one
+    // from, and MOP and the server's switching both need one.
+    : Ethernet (owner, std::move (name), dev, true),
+      // Looked up again each minute, so a server named before the network
+      // is up is found once it is.
+      dest_ (dev.destination, dev.dest_port, std::chrono::seconds (60))
+{
+}
+
+bool VxlanClientEthernet::start_transport ()
+{
+    std::lock_guard lock (mutex_);
+    const Endpoint *e = dest_.destination ();
+    int family = e ? e->family : AF_INET;
+    // Any local port, the same for as long as the circuit is open: the
+    // server answers wherever we send from.
+    socket_ = SourceAddress ("", 0).bind_socket (family, SOCK_DGRAM);
+    if (!socket_) {
+        DN_ERROR ("{}: cannot open a UDP socket", name_);
+        return false;
+    }
+    if (!e)
+        DN_WARN ("{}: cannot find VXLAN server {} yet; trying again each "
+                 "minute", name_, dest_.str ());
+    DN_DEBUG ("Ethernet {} is a VXLAN client of {}, vni {}", name_,
+              dest_.str (), dev_.vni);
+    last_sent_.store (0);           // say hello at once
+    return true;
+}
+
+void VxlanClientEthernet::stop_transport ()
+{
+    std::lock_guard lock (mutex_);
+    socket_.close ();
+}
+
+void VxlanClientEthernet::send_packet (ByteView packet)
+{
+    std::lock_guard lock (mutex_);
+    if (!socket_) return;
+    const Endpoint *to = dest_.destination ();
+    if (!to) return;
+    // Errors are a lost frame, as on any Ethernet.
+    (void) send_datagram (socket_.fd (), packet, *to);
+    last_sent_.store (now_seconds ());
+}
+
+void VxlanClientEthernet::receive_loop ()
+{
+    std::uint8_t buf[vxlan_hdr_len + ETH_MTU + 128];
+    for (;;) {
+        if (now_seconds () - last_sent_.load () >= vxlan_keepalive.count ()) {
+            Bytes hello = vxlan_encapsulate (dev_.vni, ByteView ());
+            send_packet (ByteView (hello.data (), hello.size ()));
+        }
+        PollResult p = poll_socket (socket_.fd (), true, false,
+                                    poll_timeout_ms);
+        if (stopping ()) return;
+        // An ICMP error from a server not up yet: carry on.
+        if (p.error || p.timeout || !p.readable) continue;
+
+        Endpoint from;
+        ssize_t n = recv_datagram (socket_.fd (), buf, sizeof buf, from);
+        {
+            // Only from the server.
+            std::lock_guard lock (mutex_);
+            if (n < 0 || !dest_.valid (from)) continue;
+        }
+        ByteView frame;
+        if (!vxlan_decapsulate (buf, n, dev_.vni, frame) || frame.empty ())
+            continue;
+        if (frame[6] & 1) continue;     // a group source is not a station
+        receive_frame (frame);
+    }
+}
+
+void VxlanClientEthernet::send_frame (const Bytes &frame)
+{
+    if (frame.size () < ETH_HDR_LEN) return;
+    Bytes packet = vxlan_encapsulate (dev_.vni,
+                                      ByteView (frame.data (), frame.size ()));
+    send_packet (ByteView (packet.data (), packet.size ()));
 }
 
 // ----------------------------------------------------------- TapEthernet

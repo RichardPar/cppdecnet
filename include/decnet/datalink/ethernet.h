@@ -9,6 +9,8 @@
 //                                         available
 //   vxlan:<port>[:<vni>[:<address>]]      VXLAN server (RFC 7348): remote
 //                                         VTEPs join one LAN with us
+//   vxlan:<host>:<port>[:<vni>]           VXLAN client of such a server;
+//                                         an IPv6 host goes in brackets
 //
 // pcap needs CAP_NET_RAW.  It sends with the DECnet address
 // AA-00-04-00-xx-xx as source without changing the interface address.
@@ -27,15 +29,15 @@ namespace decnet::datalink {
 
 // The parsed --device argument.
 struct EthernetDevice {
-    enum class Mode { udp, tap, pcap, vxlan };
+    enum class Mode { udp, tap, pcap, vxlan, vxlan_client };
 
     Mode          mode = Mode::udp;
-    // udp: peer host; tap/pcap: the device; vxlan: local address to bind,
-    // empty for any IPv4 address.
+    // udp and vxlan_client: peer host; tap/pcap: the device; vxlan: local
+    // address to bind, empty for any IPv4 address.
     std::string   destination;
     std::uint16_t dest_port = 0;
     std::uint16_t source_port = 0;
-    std::uint32_t vni = 0;          // vxlan only
+    std::uint32_t vni = 0;          // vxlan and vxlan_client
 
     static EthernetDevice parse (const std::string &device);
     std::string str () const;
@@ -145,13 +147,39 @@ private:
     // Send to the peer that has dest, or to all of them, but never back to
     // the one named except.  Caller holds mutex_.
     void forward (ByteView packet, const Bytes &dest, const PeerKey &except);
-    Bytes encapsulate (ByteView frame) const;
 
     std::vector<HostAddress> allow_;
     unsigned                 max_peers_;
     std::mutex               mutex_;     // peers_ and stations_
     std::map<PeerKey, Peer>  peers_;
     std::map<Bytes, PeerKey> stations_;  // MAC address to peer
+};
+
+// A VXLAN client: this node's Ethernet is a LAN that a VXLAN server, such
+// as a VxlanEthernet on another node, keeps.  Everything goes to the
+// server and comes from it, through one socket on a port of the system's
+// choosing, so it works from behind NAT.  A header with no frame is sent
+// when the link has been quiet for a while, and at once on opening: it
+// keeps a NAT mapping open, and our server takes it as joining, so frames
+// reach us before we have sent any.
+class VxlanClientEthernet : public Ethernet {
+public:
+    VxlanClientEthernet (Element *owner, std::string name, EthernetDevice dev);
+    ~VxlanClientEthernet () override { shutdown (); }
+
+    void send_frame (const Bytes &frame) override;
+
+protected:
+    bool start_transport () override;
+    void stop_transport () override;
+    void receive_loop () override;
+
+private:
+    void send_packet (ByteView packet);
+
+    std::mutex   mutex_;                // dest_ and the socket's sends
+    HostAddress  dest_;
+    std::atomic<std::int64_t> last_sent_ { 0 };   // steady clock, seconds
 };
 
 // A real interface via libpcap.  Port of ethernet._PcapEth.

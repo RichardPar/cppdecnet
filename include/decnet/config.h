@@ -249,6 +249,22 @@ public:
     // The file this configuration was read from, if it was (from_file).
     const std::string &main_path () const noexcept { return main_path_; }
 
+    // ---------------------------------------------- MOP AUTOCONFIG client
+    //
+    // routing mop --type endnode
+    // The address comes from a MOP AUTOCONFIG server on an Ethernet circuit
+    // with --mop (built with MOPAUTO=yes).  The answer is kept in
+    // <state>/mop-address and used from then on, renewed while running.
+    // Without one, start on a temporary address in area 63, ask, store the
+    // answer and restart on it.  The name is the file's NAME, the one a
+    // node line gives the address, or else N<hex address> (N74A0).
+    bool mop_client () const noexcept { return mop_client_; }
+    bool mop_bootstrapping () const noexcept { return mop_bootstrapping_; }
+    std::string mop_address_path () const { return state_dir_ + "/mop-address"; }
+    // Take the stored address, or a temporary one.  from_file does this;
+    // tests may call it after from_string.
+    void finish_mop_client ();
+
     // ------------------------------------------------------------ DECDHCP
     //
     // Server: dhcp --pool FIRST-LAST [--pool ...] [--bootstrap-area 63]
@@ -347,6 +363,8 @@ private:
     std::vector<DhcpPool>        dhcp_pools_;
     unsigned                     dhcp_area_ = 63;
     bool                         dhcp_client_ = false;
+    bool                         mop_client_ = false;
+    bool                         mop_bootstrapping_ = false;
     bool                         dhcp_bootstrapping_ = false;
     Nodeid                       dhcp_server_addr_;
     std::string                  dhcp_name_, dhcp_token_, dhcp_hwaddr_;

@@ -119,6 +119,36 @@ DN_TEST (eth, device_vxlan)
                       EthernetDevice::parse ("vxlan:4789:16777216"));
 }
 
+DN_TEST (eth, device_vxlan_client)
+{
+    // A host first, not a port: a client.
+    EthernetDevice d = EthernetDevice::parse ("vxlan:hub.example.org:4789");
+    DN_ASSERT (d.mode == Mode::vxlan_client);
+    DN_ASSERT_EQ (d.destination, std::string ("hub.example.org"));
+    DN_ASSERT_EQ (d.dest_port, 4789);
+    DN_ASSERT_EQ (d.vni, 1u);
+
+    EthernetDevice e = EthernetDevice::parse ("vxlan:192.0.2.1:8472:100");
+    DN_ASSERT (e.mode == Mode::vxlan_client);
+    DN_ASSERT_EQ (e.destination, std::string ("192.0.2.1"));
+    DN_ASSERT_EQ (e.vni, 100u);
+
+    EthernetDevice six = EthernetDevice::parse ("vxlan:[2001:db8::1]:4789:7");
+    DN_ASSERT (six.mode == Mode::vxlan_client);
+    DN_ASSERT_EQ (six.destination, std::string ("2001:db8::1"));
+    DN_ASSERT_EQ (six.dest_port, 4789);
+    DN_ASSERT_EQ (six.vni, 7u);
+
+    DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("vxlan:host"));
+    DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("vxlan:host:0"));
+    DN_ASSERT_THROWS (std::invalid_argument,
+                      EthernetDevice::parse ("vxlan:host:4789:1:2"));
+    DN_ASSERT_THROWS (std::invalid_argument,
+                      EthernetDevice::parse ("vxlan:2001:db8::1:4789"));
+    DN_ASSERT_THROWS (std::invalid_argument,
+                      EthernetDevice::parse ("vxlan:[::1]4789"));
+}
+
 DN_TEST (eth, device_errors)
 {
     DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("udp"));
@@ -400,6 +430,44 @@ DN_TEST (eth, a_vxlan_server_switches_between_its_peers)
     DN_ASSERT_EQ (next (b), 6);
 
     n.stop ();
+}
+
+DN_TEST (eth, a_vxlan_client_joins_a_vxlan_server)
+{
+    std::uint16_t port = free_udp_port ();
+    Config scfg = Config::from_string (
+        "node 1.1 NODEA\ncircuit eth-0 Ethernet vxlan:" + std::to_string (port)
+        + ":5:127.0.0.1 --random-address\n");
+    // No --random-address: a client makes one up anyway.
+    Config ccfg = Config::from_string (
+        "node 1.2 NODEB\ncircuit eth-0 Ethernet vxlan:127.0.0.1:"
+        + std::to_string (port) + ":5\n");
+    Node s (scfg), c (ccfg);
+    auto *ds = dynamic_cast<VxlanEthernet *> (s.datalink ()->circuit ("eth-0"));
+    auto *dc = dynamic_cast<VxlanClientEthernet *> (c.datalink ()->circuit ("eth-0"));
+    DN_ASSERT (ds != nullptr && dc != nullptr);
+    DN_ASSERT (dc->hwaddr () != Macaddr ());
+    Sink ss (&s), sc (&c);
+    BcPort *ps = ds->create_bc_port (&ss, ROUTING_PROTO);
+    BcPort *pc = dc->create_bc_port (&sc, ROUTING_PROTO);
+    pc->add_multicast (all_routers ());
+    s.start ();
+    c.start ();
+
+    // The client's keepalive makes it a peer before it sends any frame, so
+    // the server's multicast reaches it.
+    DN_ASSERT (wait_until ([&] { return ds->peer_count () == 1; }));
+    ps->send (bytes_of ({ 7 }), all_routers ());
+    DN_ASSERT (wait_until ([&] { return sc.count () >= 1; }));
+    DN_ASSERT_EQ (sc.got ().at (0), bytes_of ({ 7 }));
+
+    // And back.
+    pc->send (bytes_of ({ 8 }), ps->macaddr ());
+    DN_ASSERT (wait_until ([&] { return ss.count () >= 1; }));
+    DN_ASSERT_EQ (ss.got ().at (0), bytes_of ({ 8 }));
+
+    c.stop ();
+    s.stop ();
 }
 
 // ------------------------------------------------------- the packet filter

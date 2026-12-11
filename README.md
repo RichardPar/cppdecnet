@@ -153,6 +153,7 @@ circuit <name> <Multinet|Ethernet|DDCMP> <device> [options]
 | `Ethernet tap:<dev>` | Linux TAP device | root, or a tap owned by the user |
 | `Ethernet pcap:<iface>` | real Ethernet | `CAP_NET_RAW`, `CAP_NET_ADMIN` |
 | `Ethernet vxlan:<port>[:<vni>[:<address>]]` | VXLAN server, any number of peers on one LAN | none |
+| `Ethernet vxlan:<host>:<port>[:<vni>]` | VXLAN client: joins a VXLAN server's LAN | none |
 | `DDCMP udp:<lport>:<host>:<rport>` | DDCMP over UDP | none |
 | `DDCMP tcp:<lport>:<host>:<rport>` | DDCMP over TCP (SIMH compatible) | none |
 | `DDCMP telnet:<lport>:<host>:<rport>` | DDCMP over a telnet connection | none |
@@ -310,9 +311,32 @@ Ethernet.
   only on `dstport`. `srcport 4789 4790` above fixes it to 4789.
 - A peer has to send something before the server can send to it. One that
   is silent for five minutes is forgotten.
+- A cppdecnet VXLAN client (below) sends a bare header when it starts
+  and whenever it has been quiet for 20 seconds, so it joins at once and
+  stays joined.
 - `--max` limits the peers (default 16).
 - VXLAN has no authentication or encryption. Use `--allow`, a firewall or
   a VPN on any network you do not trust.
+
+**VXLAN client.** A host first, where a server has its port: the node's
+Ethernet is the LAN of a VXLAN server, such as another cppdecnet's.
+
+```
+circuit eth-0 Ethernet vxlan:hub.example.org:4789:100 --mop
+```
+
+The VNI defaults to 1; an IPv6 server goes in brackets,
+`vxlan:[2001:db8::1]:4789`. No privileges, no TAP device and no
+promiscuous mode are needed, so it works on Wi-Fi and from behind NAT:
+everything goes through one UDP socket on a port of the system's
+choosing, and the server answers there. The circuit's hardware address
+is always made up (locally administered). A name that cannot be looked
+up yet, at boot before the network is up, is tried again each minute.
+
+With `routing mop` (below, built with `MOPAUTO=yes`) a node needs
+nothing more than this circuit to join a network: it gets its address
+from the server's MOP AUTOCONFIG, and it is then an ordinary node on
+that LAN, with no Multinet link.
 
 **TAP.** The device must already exist:
 
@@ -782,8 +806,8 @@ on a VT340 or a sixel terminal emulator, through `TYPE`.
 MOP AUTOCONFIG hands out Phase IV addresses to stations on an Ethernet,
 using MOP load (protocol 60-01) with decnetd as the load server. It is
 left out of the build unless asked for: `make MOPAUTO=yes` (CMake:
-`-DCPPDECNET_MOPAUTO=ON`). Switching it rebuilds everything. Only the
-server is built; the stations are other programs.
+`-DCPPDECNET_MOPAUTO=ON`). Switching it rebuilds everything. decnetd is
+the server, and can also be a station itself (`routing mop`, below).
 
 **How a station asks.** It asks for the program `CONFIG_xxxx`, the
 `xxxx` being its present address as four hex digits of the 16-bit
@@ -852,6 +876,31 @@ Changes apply at once. A lease outside a narrowed range lasts until it
 expires but is not renewed; that station is given a new address. MOP must
 be on for the Ethernet circuit (`--mop`), and the tab warns if no circuit
 has it.
+
+**This node as a station.** A node's address is normally set in the
+configuration (`routing 29.160 ...`). Given as `mop` instead, it comes
+from a MOP AUTOCONFIG server on the LAN:
+
+```
+routing mop --type endnode
+circuit eth-0 Ethernet vxlan:hub.example.org:4789 --mop
+```
+
+At least one Ethernet circuit needs `--mop`; the request goes out on
+every one that has it. Any Ethernet does, VXLAN client or not.
+
+1. With no address yet, the node starts on a temporary one in area 63
+   and asks for `CONFIG_FFFF`. It keeps the file it is given as
+   `mop-address` in the state directory and restarts on that address.
+2. From then on it starts on the stored address, and renews it at once
+   and each hour after, asking for `CONFIG_xxxx` from that address's
+   DECnet MAC, as a renewal must. If the server cannot be reached it
+   carries on with the address it has.
+3. Given another address (`CHANGED`), it stores that and restarts on it.
+
+The node's name is the file's `NAME`, the one the configuration gives
+its address, or else one made from the address: `N74A0` for 29.160.
+Delete `mop-address` to ask for a new address.
 
 ### DECDHCP: handing out addresses
 
