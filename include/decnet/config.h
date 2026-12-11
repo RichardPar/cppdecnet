@@ -46,9 +46,10 @@ struct CircuitConfig {
     unsigned    maxrouters = 0;
     std::string console;
     std::string verify;
-    // Multinet server mode (host:port:server) only: how many connections
-    // may be live at once (--max), and which hosts may connect (--allow,
-    // comma separated, may be repeated; empty means any).
+    // Multinet server mode (host:port:server) and Ethernet vxlan: only:
+    // how many connections or VXLAN peers may be live at once (--max), and
+    // which hosts may connect (--allow, comma separated, may be repeated;
+    // empty means any).
     unsigned    max_connections = 16;
     std::vector<std::string> allow;
     // Multinet over TLS, with another cppdecnet (--tls).  A connect circuit

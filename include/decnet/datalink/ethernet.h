@@ -7,6 +7,8 @@
 //   tap:/dev/tapN                         TAP device
 //   pcap:<interface>                      real interface, if libpcap is
 //                                         available
+//   vxlan:<port>[:<vni>[:<address>]]      VXLAN server (RFC 7348): remote
+//                                         VTEPs join one LAN with us
 //
 // pcap needs CAP_NET_RAW.  It sends with the DECnet address
 // AA-00-04-00-xx-xx as source without changing the interface address.
@@ -16,18 +18,24 @@
 
 #include "decnet/datalink/bc.h"
 
+#include <chrono>
+#include <map>
 #include <mutex>
+#include <vector>
 
 namespace decnet::datalink {
 
 // The parsed --device argument.
 struct EthernetDevice {
-    enum class Mode { udp, tap, pcap };
+    enum class Mode { udp, tap, pcap, vxlan };
 
     Mode          mode = Mode::udp;
-    std::string   destination;      // udp: peer host; tap/pcap: the device
+    // udp: peer host; tap/pcap: the device; vxlan: local address to bind,
+    // empty for any IPv4 address.
+    std::string   destination;
     std::uint16_t dest_port = 0;
     std::uint16_t source_port = 0;
+    std::uint32_t vni = 0;          // vxlan only
 
     static EthernetDevice parse (const std::string &device);
     std::string str () const;
@@ -50,10 +58,11 @@ public:
     // derived object is destroyed.
     void shutdown ();
 
-    static std::unique_ptr<Datalink> create (Element *owner,
-                                             const std::string &name,
-                                             const std::string &device,
-                                             bool random_address);
+    // allow and max_peers apply to vxlan only (--allow and --max).
+    static std::unique_ptr<Datalink> create (
+        Element *owner, const std::string &name, const std::string &device,
+        bool random_address, const std::vector<std::string> &allow = {},
+        unsigned max_peers = 16);
 
 protected:
     // Open and close whatever carries the frames.  Return false if the
@@ -94,6 +103,55 @@ protected:
 private:
     SourceAddress source_;
     HostAddress   dest_;
+};
+
+// A VXLAN server.  The circuit is one LAN made of this node and every
+// remote VTEP that sends to our port with our VNI.  It switches frames
+// between them, since DECnet needs every station on a LAN to hear the
+// others.
+//
+// There is one UDP port.  A peer is whatever address and source port sends
+// to it, and is answered there, so several can share a host or sit behind
+// NAT.  A peer must therefore receive on the port it sends from, and keep
+// to one: Linux's vxlan device needs "srcport" set to do that.
+class VxlanEthernet : public Ethernet {
+public:
+    VxlanEthernet (Element *owner, std::string name, EthernetDevice dev,
+                   bool random_address,
+                   const std::vector<std::string> &allow, unsigned max_peers);
+    ~VxlanEthernet () override { shutdown (); }
+
+    void send_frame (const Bytes &frame) override;
+
+    std::size_t peer_count ();
+
+protected:
+    bool start_transport () override;
+    void stop_transport () override;
+    void receive_loop () override;
+
+private:
+    using Clock = std::chrono::steady_clock;
+    // Address and port, as text.
+    using PeerKey = std::string;
+
+    struct Peer {
+        Endpoint          to;
+        Clock::time_point heard;
+    };
+
+    bool allowed (const Endpoint &from);
+    void expire (Clock::time_point now);
+    // Send to the peer that has dest, or to all of them, but never back to
+    // the one named except.  Caller holds mutex_.
+    void forward (ByteView packet, const Bytes &dest, const PeerKey &except);
+    Bytes encapsulate (ByteView frame) const;
+
+    std::vector<HostAddress> allow_;
+    unsigned                 max_peers_;
+    std::mutex               mutex_;     // peers_ and stations_
+    std::map<PeerKey, Peer>  peers_;
+    std::map<Bytes, PeerKey> stations_;  // MAC address to peer
 };
 
 // A real interface via libpcap.  Port of ethernet._PcapEth.

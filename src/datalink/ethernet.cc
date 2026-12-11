@@ -27,6 +27,15 @@ namespace decnet::datalink {
 
 namespace {
 
+// VXLAN header: flags, three reserved bytes, VNI, one reserved byte.
+constexpr std::size_t  vxlan_hdr_len = 8;
+constexpr std::uint8_t vxlan_vni_valid = 0x08;
+constexpr std::uint32_t vxlan_default_vni = 1;
+// A peer silent this long is forgotten, which frees its --max slot.
+constexpr std::chrono::seconds vxlan_peer_idle (300);
+// Bound on the address table, so a peer inventing sources cannot grow it.
+constexpr std::size_t vxlan_max_stations = 4096;
+
 bool to_port (std::string_view s, std::uint16_t &out)
 {
     unsigned v = 0;
@@ -80,6 +89,28 @@ EthernetDevice EthernetDevice::parse (const std::string &device)
                                          + " needs a peer host in " + device);
         return d;
     }
+    if (api == "vxlan") {
+        // vxlan:<port>[:<vni>[:<address>]].  The address is last because
+        // an IPv6 one has colons of its own.
+        d.mode = Mode::vxlan;
+        if (!to_port (parts[1], d.source_port) || d.source_port == 0)
+            throw std::invalid_argument ("invalid port in Ethernet device: "
+                                         + device);
+        d.dest_port = d.source_port;
+        d.vni = vxlan_default_vni;
+        if (parts.size () > 2) {
+            const std::string &v = parts[2];
+            auto [p, ec] = std::from_chars (v.data (), v.data () + v.size (),
+                                            d.vni);
+            if (ec != std::errc () || p != v.data () + v.size ()
+                || d.vni > 0xffffff)
+                throw std::invalid_argument ("invalid VNI in Ethernet device: "
+                                             + device);
+        }
+        for (std::size_t i = 3; i < parts.size (); ++i)
+            d.destination += (i > 3 ? ":" : "") + parts[i];
+        return d;
+    }
     if (api == "tap")  { d.mode = Mode::tap;  d.destination = parts[1]; return d; }
     if (api == "pcap") { d.mode = Mode::pcap; d.destination = parts[1]; return d; }
 
@@ -94,6 +125,10 @@ std::string EthernetDevice::str () const
              + destination + ":" + std::to_string (dest_port);
     case Mode::tap:  return "tap " + destination;
     case Mode::pcap: return "pcap " + destination;
+    case Mode::vxlan:
+        return "vxlan server " + (destination.empty () ? "*" : destination)
+             + ":" + std::to_string (source_port) + " vni "
+             + std::to_string (vni);
     }
     return {};
 }
@@ -155,10 +190,10 @@ void Ethernet::run ()
     DN_TRACE ("Ethernet receive thread for {} exiting", name_);
 }
 
-std::unique_ptr<Datalink> Ethernet::create (Element *owner,
-                                            const std::string &name,
-                                            const std::string &device,
-                                            bool random_address)
+std::unique_ptr<Datalink> Ethernet::create (
+    Element *owner, const std::string &name, const std::string &device,
+    bool random_address, const std::vector<std::string> &allow,
+    unsigned max_peers)
 {
     EthernetDevice dev = EthernetDevice::parse (device);
     switch (dev.mode) {
@@ -168,6 +203,10 @@ std::unique_ptr<Datalink> Ethernet::create (Element *owner,
     case EthernetDevice::Mode::tap:
         return std::make_unique<TapEthernet> (owner, name, dev,
                                               random_address);
+    case EthernetDevice::Mode::vxlan:
+        return std::make_unique<VxlanEthernet> (owner, name, dev,
+                                                random_address, allow,
+                                                max_peers);
     case EthernetDevice::Mode::pcap:
 #if DN_HAVE_PCAP
         return std::make_unique<PcapEthernet> (owner, name, dev,
@@ -434,6 +473,175 @@ void BridgeEthernet::send_frame (const Bytes &frame)
     if (!to) return;
     (void) send_datagram (socket_.fd (),
                           ByteView (frame.data (), frame.size ()), *to);
+}
+
+// --------------------------------------------------------- VxlanEthernet
+
+VxlanEthernet::VxlanEthernet (Element *owner, std::string name,
+                              EthernetDevice dev, bool random_address,
+                              const std::vector<std::string> &allow,
+                              unsigned max_peers)
+    : Ethernet (owner, std::move (name), dev, random_address),
+      max_peers_ (max_peers)
+{
+    for (const std::string &h : allow)
+        allow_.emplace_back (h, 0);
+}
+
+bool VxlanEthernet::start_transport ()
+{
+    HostAddress local (dev_.destination, dev_.source_port);
+    SourceAddress source (dev_.destination, dev_.source_port);
+    socket_ = create_udp (local, source);
+    if (!socket_) {
+        DN_ERROR ("{}: cannot bind UDP {}", name_, source.str ());
+        return false;
+    }
+    DN_DEBUG ("Ethernet {} serving VXLAN on {}, vni {}", name_, source.str (),
+              dev_.vni);
+    return true;
+}
+
+void VxlanEthernet::stop_transport ()
+{
+    std::lock_guard lock (mutex_);
+    socket_.close ();
+    peers_.clear ();
+    stations_.clear ();
+}
+
+std::size_t VxlanEthernet::peer_count ()
+{
+    std::lock_guard lock (mutex_);
+    return peers_.size ();
+}
+
+bool VxlanEthernet::allowed (const Endpoint &from)
+{
+    if (allow_.empty ()) return true;
+    for (HostAddress &a : allow_) {
+        a.resolve ();
+        if (a.valid (from)) return true;
+    }
+    return false;
+}
+
+void VxlanEthernet::expire (Clock::time_point now)
+{
+    std::lock_guard lock (mutex_);
+    for (auto it = peers_.begin (); it != peers_.end (); ) {
+        if (now - it->second.heard < vxlan_peer_idle) { ++it; continue; }
+        DN_DEBUG ("{}: VXLAN peer {} timed out", name_, it->first);
+        std::erase_if (stations_, [&] (const auto &s) {
+            return s.second == it->first;
+        });
+        it = peers_.erase (it);
+    }
+}
+
+Bytes VxlanEthernet::encapsulate (ByteView frame) const
+{
+    Bytes p;
+    p.reserve (vxlan_hdr_len + frame.size ());
+    p = { vxlan_vni_valid, 0, 0, 0,
+          static_cast<std::uint8_t> (dev_.vni >> 16),
+          static_cast<std::uint8_t> (dev_.vni >> 8),
+          static_cast<std::uint8_t> (dev_.vni), 0 };
+    p.insert (p.end (), frame.begin (), frame.end ());
+    return p;
+}
+
+void VxlanEthernet::forward (ByteView packet, const Bytes &dest,
+                             const PeerKey &except)
+{
+    if (!socket_) return;
+    // Group addresses are never learned, so they are flooded.
+    if (auto s = stations_.find (dest); s != stations_.end ()) {
+        if (s->second == except) return;
+        if (auto p = peers_.find (s->second); p != peers_.end ())
+            (void) send_datagram (socket_.fd (), packet, p->second.to);
+        return;
+    }
+    for (const auto &[key, peer] : peers_)
+        if (key != except)
+            (void) send_datagram (socket_.fd (), packet, peer.to);
+}
+
+void VxlanEthernet::receive_loop ()
+{
+    // Room to spare, so an oversize frame is seen as such, not truncated.
+    std::uint8_t buf[vxlan_hdr_len + ETH_MTU + 128];
+    for (;;) {
+        PollResult p = poll_socket (socket_.fd (), true, false,
+                                    poll_timeout_ms);
+        if (stopping ()) return;
+        expire (Clock::now ());
+        // Transient datagram errors (a peer gone away) are not fatal.
+        if (p.error || p.timeout || !p.readable) continue;
+
+        Endpoint from;
+        ssize_t n = recv_datagram (socket_.fd (), buf, sizeof buf, from);
+        if (n <= static_cast<ssize_t> (vxlan_hdr_len + ETH_HDR_LEN)
+            || n > static_cast<ssize_t> (vxlan_hdr_len + ETH_HDR_LEN
+                                         + ETH_MTU))
+            continue;
+        std::uint32_t vni = (std::uint32_t (buf[4]) << 16)
+                          | (std::uint32_t (buf[5]) << 8) | buf[6];
+        if (!(buf[0] & vxlan_vni_valid) || vni != dev_.vni) continue;
+
+        ByteView frame (buf + vxlan_hdr_len,
+                        static_cast<std::size_t> (n) - vxlan_hdr_len);
+        // A group source address is not a station.
+        if (frame[6] & 1) continue;
+        if (!allowed (from)) {
+            DN_TRACE ("{}: VXLAN from {} is not allowed", name_, from.str ());
+            continue;
+        }
+
+        Bytes dest (frame.begin (), frame.begin () + 6);
+        Bytes src (frame.begin () + 6, frame.begin () + 12);
+        // Is it for this node alone?  Then there is nothing to relay.
+        bool ours = std::equal (dest.begin (), dest.end (),
+                                hwaddr_.view ().begin ());
+        for (const auto &port : ports_) {
+            Macaddr m = port->macaddr ();
+            ours = ours || std::equal (dest.begin (), dest.end (),
+                                       m.view ().begin ());
+        }
+
+        PeerKey key = from.str ();
+
+        {
+            std::lock_guard lock (mutex_);
+            auto it = peers_.find (key);
+            if (it == peers_.end ()) {
+                if (peers_.size () >= max_peers_) {
+                    DN_TRACE ("{}: VXLAN peer {} refused, already {} (--max)",
+                              name_, key, peers_.size ());
+                    continue;
+                }
+                DN_DEBUG ("{}: new VXLAN peer {}", name_, key);
+                it = peers_.emplace (key, Peer { from, {} }).first;
+            }
+            it->second.heard = Clock::now ();
+            if (stations_.size () < vxlan_max_stations
+                || stations_.count (src))
+                stations_[src] = key;
+            if (!ours)
+                forward (ByteView (buf, static_cast<std::size_t> (n)), dest,
+                         key);
+        }
+        receive_frame (frame);
+    }
+}
+
+void VxlanEthernet::send_frame (const Bytes &frame)
+{
+    if (frame.size () < ETH_HDR_LEN) return;
+    Bytes packet = encapsulate (ByteView (frame.data (), frame.size ()));
+    Bytes dest (frame.begin (), frame.begin () + 6);
+    std::lock_guard lock (mutex_);
+    forward (ByteView (packet.data (), packet.size ()), dest, PeerKey ());
 }
 
 // ----------------------------------------------------------- TapEthernet
