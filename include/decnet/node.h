@@ -228,6 +228,10 @@ public:
 
     // All known nodes, in address order.
     std::vector<const Nodeinfo *> known_nodes () const;
+    // Did the operator name id (the configuration file, or the web)?  Not
+    // a fetched or learned name.
+    bool named_by_operator (Nodeid id) const
+    { return config_named_.count (id.value ()) != 0; }
 
     void dispatch (Work &w) override;
 

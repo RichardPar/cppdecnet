@@ -6,8 +6,9 @@
 // their counters, to loop a message -- and wait for the answer, which is
 // what the API's "mop" requests use.
 //
-// PORT: no console carrier.  Load and dump are not implemented (nor are
-// they in PyDECnet).
+// PORT: no console carrier.  Dump is not implemented, nor load beyond
+// what MOP AUTOCONFIG needs (DN_WITH_MOPAUTO): answering requests for its
+// CONFIG_xxxx files, with LoadHandler on 60-01.
 
 #ifndef DECNET_MOP_MOP_H
 #define DECNET_MOP_MOP_H
@@ -35,6 +36,9 @@ namespace datalink { class DatalinkLayer; }
 namespace decnet::mop {
 
 class MopCircuit;
+#ifdef DN_WITH_MOPAUTO
+class AutoConfig;
+#endif
 
 // What we have heard from another station.
 struct HeardSystem {
@@ -115,6 +119,34 @@ private:
     Bytes             last_reply_;
 };
 
+#ifdef DN_WITH_MOPAUTO
+// Load server for MOP AUTOCONFIG, on 60-01.  A RequestProgram for
+// CONFIG_xxxx multicast to the load assistance address is answered with a
+// volunteer, if an address can be given; one sent here is answered with
+// the file, in one memory load with transfer address, sent again until
+// the station acknowledges it.  Other programs are left to real load
+// servers.
+class LoadHandler : public Element {
+public:
+    LoadHandler (MopCircuit *parent, datalink::BcDatalink *dl);
+
+    void dispatch (Work &w) override;
+
+private:
+    struct Sent {
+        Bytes                                 frame;
+        std::chrono::steady_clock::time_point at;
+    };
+    void prune ();
+
+    MopCircuit                 *parent_;
+    datalink::BcPort           *port_;
+    // The file each station was last sent, by MAC, until it says it has
+    // it, or a minute passes.
+    std::map<std::string, Sent> sent_;
+};
+#endif
+
 // Answers to requests, each called once, on the node thread: with the
 // answer and who sent it, or with nothing if no answer came in time.
 using SysIdDone    = std::function<void (const SysId *, Macaddr from)>;
@@ -191,6 +223,9 @@ private:
     datalink::BcDatalink         *datalink_;
     std::unique_ptr<SysIdHandler> sysid_;
     std::unique_ptr<LoopHandler>  loop_;
+#ifdef DN_WITH_MOPAUTO
+    std::unique_ptr<LoadHandler>  load_;
+#endif
     std::uint16_t                 receipt_ = 0;
     // One timer for all of them: a timer must outlive any expiry already
     // queued for it, which a timer per request would not.
@@ -223,7 +258,15 @@ public:
     void add_circuit (const std::string &name, datalink::BcDatalink *dl);
     std::unique_ptr<MopCircuit> remove_circuit (const std::string &name);
 
+#ifdef DN_WITH_MOPAUTO
+    // MOP AUTOCONFIG's settings and leases; see autoconfig.h.
+    AutoConfig *autoconfig () const noexcept { return autoconfig_.get (); }
+#endif
+
 private:
+#ifdef DN_WITH_MOPAUTO
+    std::unique_ptr<AutoConfig> autoconfig_;
+#endif
     std::map<std::string, std::unique_ptr<MopCircuit>> circuits_;
     std::vector<MopCircuit *>                          order_;
 };

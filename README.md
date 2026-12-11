@@ -52,6 +52,9 @@ Implemented:
   into the configuration file
 - DECDHCP (built in only with `make DECDHCP=yes`): new cppdecnet nodes
   ask for their address, with a token made on the web configuration pages
+- MOP AUTOCONFIG (built in only with `make MOPAUTO=yes`): a station on the
+  Ethernet asks for the file `CONFIG_xxxx` by MOP load and is sent a free
+  Phase IV address, leased to its MAC address
 - PyDECnet's JSON API over a Unix socket: the session API, for programs
   that open or accept logical links, and the mop API, for system ids,
   counters and loop tests from a program
@@ -96,6 +99,7 @@ make check             # build and run the tests
 make BUILD=debug       # debug build with ASan and UBSan
 make features          # show optional features detected
 make DECDHCP=yes       # build in DECDHCP (left out by default)
+make MOPAUTO=yes       # build in MOP AUTOCONFIG (left out by default)
 make todo              # list PORT: markers in the source
 make help              # all targets
 ```
@@ -493,6 +497,7 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
+| MOP | MOP AUTOCONFIG: on or off, the address range and lease length, and the leases given, with **Release** (built with `MOPAUTO=yes`); see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) | at once |
 | Accounts (its own tab) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
@@ -546,6 +551,7 @@ working, they are moved into the main file once. The state directory is
 | `web-invites` | invites not yet used: the code's first characters and SHA-256, role, allocation, expiry, who made it and the name suggested (mode 600) |
 | `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and the token itself, with a hash it is checked against (mode 600: it holds the tokens) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
+| `mop-autoconfig` | MOP AUTOCONFIG's settings (on or off, range, lease length) and its leases: MAC address, address, expiry, when given and renewed (mode 600) |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
 
@@ -733,6 +739,74 @@ A program can also hold a conversation, reading what the caller sends
 and answering, as `TIMESTAMP` does; see the object protocol in PyDECnet's
 documentation. A program that writes sixel graphics can even play video
 on a VT340 or a sixel terminal emulator, through `TYPE`.
+
+### MOP AUTOCONFIG: addresses by MOP load
+
+MOP AUTOCONFIG hands out Phase IV addresses to stations on an Ethernet,
+using MOP load (protocol 60-01) with decnetd as the load server. It is
+left out of the build unless asked for: `make MOPAUTO=yes` (CMake:
+`-DCPPDECNET_MOPAUTO=ON`). Switching it rebuilds everything. Only the
+server is built; the stations are other programs.
+
+**How a station asks.** It asks for the program `CONFIG_xxxx`, the
+`xxxx` being its present address as four hex digits of the 16-bit
+address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
+`CONFIG_FFFF` means it has none.
+
+1. It multicasts a Request Program to the load assistance address
+   AB-00-00-01-00-00. decnetd volunteers if it has an address to give.
+   It never answers requests for other programs, so real load servers on
+   the LAN carry on as before.
+2. It sends the Request Program again, straight to decnetd. The answer is
+   one Memory Load with Transfer Address, load number 0, holding the
+   file.
+3. It acknowledges with a Request Memory Load for load number 1. Load
+   number 0, or an error, gets the same file again.
+
+**The file.** ASCII lines ending in CR LF:
+
+```
+ADDRESS 29.160
+NAME FOO                       (only if the node has a name here)
+EXPIRES 2026-12-18T21:00:00Z   (or NEVER)
+SERVER 29.150 CPPNOD
+```
+
+**Which address.**
+
+- **Renew:** `CONFIG_xxxx` with the station's own address renews its
+  lease. That works from the MAC address the lease was given to, or from
+  the DECnet address (AA-00-04-00-…) the station has since taken.
+- **Reclaim:** an address in the range that nobody else holds is given
+  back to the station that names it, so nothing changes if the lease
+  file is lost.
+- **Refresh:** `CONFIG_FFFF` from a station that has a lease returns that
+  lease, renewed.
+- **New:** anything else gets the lowest free address in the range.
+  Addresses never given out are used first; lapsed leases come last, so
+  a station returning late usually gets its old address back.
+- **Never given out:** this node's own address, an address with an
+  adjacency up, and an address the operator named (in the configuration
+  file or on the Nodes page). Names from a fetched list, or learned from
+  the network, do not count, since a full HECnet list names nearly every
+  address.
+
+**Leases** last a set time (any number of minutes, hours or days) or
+never expire. They are kept, with the settings, in `mop-autoconfig` in
+the state directory, so they last over a restart.
+
+**The MOP tab** on the web configuration pages (all can look; system
+accounts change it):
+
+- turns AUTOCONFIG on and off;
+- sets the range (`29.160-29.199`, or `29.160-199`) and the lease
+  length;
+- lists the leases, with **Release**.
+
+Changes apply at once. A lease outside a narrowed range lasts until it
+expires but is not renewed; that station is given a new address. MOP must
+be on for the Ethernet circuit (`--mop`), and the tab warns if no circuit
+has it.
 
 ### DECDHCP: handing out addresses
 

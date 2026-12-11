@@ -9,6 +9,7 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/server.h"
 #include "decnet/liveconfig.h"
+#include "decnet/mop/autoconfig.h"
 #include "decnet/mop/mop.h"
 #include "decnet/routing/lan.h"
 #include "decnet/node.h"
@@ -840,6 +841,65 @@ DN_TEST (web, an_invite_makes_the_account_it_says)
         if (s->serve (bad).status == 429) ++refused;
     }
     DN_ASSERT (refused > 0);
+}
+#endif
+
+#ifdef DN_WITH_MOPAUTO
+// The MOP tab: anyone sees MOP AUTOCONFIG; only a system account changes it.
+DN_TEST (web, the_mop_tab_sets_up_autoconfig)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str (),
+        "circuit eth-0 Ethernet udp:" + std::to_string (free_port ()) + ":127.0.0.1:"
+        + std::to_string (free_port ()) + " --mop\n"));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", "/config/mop", {}, tok)).body);
+        s.serve (req ("POST", "/config/mop", body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", "/config/mop", {}, tok)).body;
+    };
+    std::string page = s.serve (req ("GET", "/config/mop", {}, boss)).body;
+    DN_ASSERT (contains (page, ">MOP</a>"));
+    DN_ASSERT (contains (page, "Disabled"));
+    DN_ASSERT (contains (page, "Answering on ETH-0"));
+
+    page = post (boss, "action=settings&range=1.160-199&lease_kind=for&amount=3&unit=hours");
+    DN_ASSERT (contains (page, "AUTOCONFIG settings saved."));
+    mop::AutoConfig *ac = n.mop ()->autoconfig ();
+    DN_ASSERT (ac->settings ().first == Nodeid::parse ("1.160"));
+    DN_ASSERT (ac->settings ().last == Nodeid::parse ("1.199"));
+    DN_ASSERT_EQ (ac->settings ().lease, 3 * 3600LL);
+    DN_ASSERT (contains (page, "value=\"3\""));
+    DN_ASSERT (contains (post (boss, "action=settings&range=1.199-1.160&lease_kind=never"),
+                         "low to high"));
+    page = post (boss, "action=settings&range=1.160-1.199&lease_kind=never");
+    DN_ASSERT_EQ (ac->settings ().lease, 0LL);
+    page = post (boss, "action=toggle");
+    DN_ASSERT (contains (page, "AUTOCONFIG is on."));
+    DN_ASSERT (ac->settings ().enabled);
+    DN_ASSERT (contains (page, "40 of 40 free"));
+
+    // A lease, listed, and released.
+    std::string why;
+    DN_ASSERT (ac->allocate (Macaddr::parse ("08-00-2b-01-02-03"), std::nullopt, why));
+    page = s.serve (req ("GET", "/config/mop", {}, boss)).body;
+    DN_ASSERT (contains (page, "1.160") && contains (page, "08-00-2b-01-02-03"));
+    page = post (boss, "action=release&mac=08-00-2b-01-02-03");
+    DN_ASSERT (contains (page, "Lease released."));
+    DN_ASSERT (ac->leases ().empty ());
+
+    // A user looks, but may not change it.
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts", "action=add&name=bob&password=long+enough&role=user"
+                  "&allocation=1.100-1.150&csrf=" + csrf, boss));
+    std::string bob = token_of (s.serve (req ("POST", "/login", "name=bob&password=long+enough",
+                                              {}, "127.0.0.1:9")));
+    page = s.serve (req ("GET", "/config/mop", {}, bob)).body;
+    DN_ASSERT (contains (page, "AUTOCONFIG") && !contains (page, "Release</button>"));
+    DN_ASSERT (contains (post (bob, "action=toggle"), "only a system account"));
+    DN_ASSERT (ac->settings ().enabled);
 }
 #endif
 

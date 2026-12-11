@@ -25,6 +25,8 @@
 #include "decnet/http/tls.h"
 #include "decnet/liveconfig.h"
 #include "decnet/dhcp.h"         // empty without DN_WITH_DECDHCP
+#include "decnet/mop/autoconfig.h"  // empty without DN_WITH_MOPAUTO
+#include "decnet/mop/mop.h"
 #include "decnet/node.h"
 #include "decnet/routing/lan.h"
 #include "decnet/routing/ptp.h"
@@ -58,6 +60,9 @@ constexpr Section sections[] = {
     { "shares",   "Shares",    Role::user },
 #ifdef DN_WITH_DECDHCP
     { "dhcp",     "DECDHCP",   Role::user },
+#endif
+#ifdef DN_WITH_MOPAUTO
+    { "mop",      "MOP",       Role::user },
 #endif
     { "password", "Password",  Role::user },
 };
@@ -1295,6 +1300,116 @@ Response Server::config_page (const Request &req, Session *s,
             }
         }
 #endif  // DN_WITH_DECDHCP
+#ifdef DN_WITH_MOPAUTO
+    } else if (section == "mop") {
+        // --------------------------------------------- MOP AUTOCONFIG
+        mop::AutoConfig *ac = node_->mop () ? node_->mop ()->autoconfig () : nullptr;
+        if (!ac) {
+            b += "<div class=\"card\"><p class=\"none pad\">MOP is not running on this "
+                 "node.</p></div>\n";
+        } else {
+            const mop::AutoConfigSettings &st = ac->settings ();
+            const long long now = mop::AutoConfig::clock ();
+            std::string circuits;
+            for (const mop::MopCircuit *c : node_->mop ()->circuits ())
+                circuits += (circuits.empty () ? "" : ", ") + c->name ();
+
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">MOP</span>AUTOCONFIG</h2><span class=\"meta\">"
+               + badge (st.enabled ? "Enabled" : "Disabled");
+            if (st.has_range ())
+                b += " " + std::to_string (ac->free_count (now)) + " of "
+                   + std::to_string (ac->range_size ()) + " free";
+            b += "</span></div><div class=\"pad\">"
+                 "<p>A station asks for the file <code>CONFIG_xxxx</code> by MOP load, "
+                 "<code>xxxx</code> being its present address as four hex digits "
+                 "(<code>CONFIG_74A0</code> is 29.160), or <code>CONFIG_FFFF</code> for "
+                 "none.  This node sends it the next free address in the range, leased "
+                 "to its MAC address; asking again with its address renews the lease.</p>";
+            if (circuits.empty ())
+                b += "<p class=\"flash bad\">No circuit has MOP on: give the Ethernet "
+                     "circuit <code>--mop</code>, or no station can ask.</p>";
+            else
+                b += "<p class=\"none small\">Answering on " + escape (circuits) + ".</p>";
+            if (admin) {
+                // The lease in its largest whole unit.
+                long long amount = 7;
+                std::string unit = "days";
+                if (st.lease) {
+                    if (st.lease % 86400 == 0) { amount = st.lease / 86400; unit = "days"; }
+                    else if (st.lease % 3600 == 0) { amount = st.lease / 3600; unit = "hours"; }
+                    else { amount = std::max (1LL, st.lease / 60); unit = "minutes"; }
+                }
+                auto unit_option = [&] (const char *u) {
+                    return std::string ("<option value=\"") + u + "\""
+                         + (unit == u ? " selected" : "") + ">" + u + "</option>";
+                };
+                b += form_open (here, "toggle", s, "inline")
+                   + "<button class=\"btn" + (st.enabled ? " danger" : "") + "\">"
+                   + (st.enabled ? "Disable" : "Enable") + " AUTOCONFIG</button></form>"
+                   + form_open (here, "settings", s)
+                   + input ("range", "Address range", "text",
+                            st.has_range () ? st.first.str () + "-" + st.last.str ()
+                                            : std::string (),
+                            "placeholder=\"29.160-29.199\" required")
+                   + "<label><span>Lease</span><select name=\"lease_kind\">"
+                     "<option value=\"for\"" + (st.lease ? " selected" : "") + ">for</option>"
+                     "<option value=\"never\"" + (st.lease ? "" : " selected")
+                   + ">never expires</option></select></label>"
+                   + input ("amount", "Length", "number", std::to_string (amount),
+                            "min=\"1\" max=\"100000\"")
+                   + "<label><span>Unit</span><select name=\"unit\">"
+                   + unit_option ("minutes") + unit_option ("hours") + unit_option ("days")
+                   + "</select></label><button class=\"btn\">Save</button></form>"
+                     "<p class=\"none small\">Changes apply at once.  A lease outside a "
+                     "narrowed range lasts until it expires, but is not renewed: that "
+                     "station gets a new address.</p>";
+            } else {
+                b += "<p>Range <b>"
+                   + (st.has_range () ? escape (st.first.str () + "-" + st.last.str ())
+                                      : std::string ("none"))
+                   + "</b>, leases " + (st.lease ? "of " + std::to_string (st.lease / 60)
+                                                   + " minutes" : std::string ("that never expire"))
+                   + ".</p>";
+            }
+            b += "</div></section>\n";
+
+            // ------------------------------------------------- leases
+            std::vector<mop::Lease> leases = ac->leases ();
+            std::sort (leases.begin (), leases.end (),
+                       [] (const mop::Lease &x, const mop::Lease &y) { return x.address < y.address; });
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Given</span>Leases</h2><span class=\"meta\">"
+               + std::to_string (leases.size ()) + (leases.size () == 1 ? " lease" : " leases")
+               + "</span></div>";
+            if (leases.empty ()) {
+                b += "<p class=\"none pad\">No station has asked yet.</p>";
+            } else {
+                b += "<table class=\"list\"><thead><tr><th>Address</th><th>Name</th>"
+                     "<th>MAC address</th><th>Given</th><th>Expires</th><th></th></tr>"
+                     "</thead><tbody>";
+                for (const mop::Lease &l : leases) {
+                    const Nodeinfo *ni = node_->find_node (l.address, false);
+                    std::string exp = l.expires == 0 ? badge ("never")
+                                    : l.live (now) ? escape (mop::AutoConfig::iso_time (l.expires))
+                                                   : badge ("expired");
+                    b += "<tr><td class=\"addr\">" + escape (l.address.str ()) + "</td><td>"
+                       + (ni && !ni->name.empty () ? escape (ni->name) : std::string ())
+                       + "</td><td class=\"mono\">" + escape (l.mac.str ()) + "</td><td>"
+                       + escape (mop::AutoConfig::iso_time (l.granted)) + "</td><td>" + exp
+                       + "</td><td>";
+                    if (admin)
+                        b += form_open (here, "release", s, "inline")
+                           + "<input type=\"hidden\" name=\"mac\" value=\""
+                           + escape (l.mac.str ())
+                           + "\"><button class=\"btn small danger\">Release</button></form>";
+                    b += "</td></tr>";
+                }
+                b += "</tbody></table>";
+            }
+            b += "</section>\n";
+        }
+#endif  // DN_WITH_MOPAUTO
     } else if (section == "password") {
         // ------------------------------------------------------ password
         b += "<div class=\"narrow\"><section class=\"card pad\">"
@@ -1792,6 +1907,46 @@ Response Server::config_post (const Request &req, Session *s)
             error = live_->remove_share_user (req.form ("name"));
             if (error.empty ()) note = "User " + req.form ("name") + " removed.";
         }
+#ifdef DN_WITH_MOPAUTO
+    } else if (here == "/config/mop") {
+        mop::AutoConfig *ac = node_->mop () ? node_->mop ()->autoconfig () : nullptr;
+        if (!ac) {
+            error = "MOP is not running on this node";
+        } else if (action == "toggle") {
+            const bool on = !ac->settings ().enabled;
+            if ((error = ac->set_enabled (on)).empty ())
+                note = on ? "AUTOCONFIG is on." : "AUTOCONFIG is off.";
+        } else if (action == "settings") {
+            mop::AutoConfigSettings st = ac->settings ();
+            error = mop::AutoConfig::parse_range (req.form ("range"), st.first, st.last);
+            if (error.empty ()) {
+                if (req.form ("lease_kind") == "never") {
+                    st.lease = 0;
+                } else {
+                    long long amount = 0;
+                    try { amount = std::stoll (req.form ("amount")); } catch (...) {}
+                    const std::string unit = req.form ("unit");
+                    const long long per = unit == "minutes" ? 60 : unit == "hours" ? 3600
+                                        : unit == "days" ? 86400 : 0;
+                    if (amount < 1 || amount > 100000 || !per)
+                        error = "give the lease as a number of minutes, hours or days";
+                    else
+                        st.lease = amount * per;
+                }
+            }
+            if (error.empty () && (error = ac->set_settings (st)).empty ())
+                note = "AUTOCONFIG settings saved.";
+        } else if (action == "release") {
+            try {
+                if ((error = ac->release (Macaddr::parse (req.form ("mac")))).empty ())
+                    note = "Lease released.";
+            } catch (const std::exception &e) {
+                error = e.what ();
+            }
+        } else {
+            error = "unknown change";
+        }
+#endif  // DN_WITH_MOPAUTO
 #ifdef DN_WITH_DECDHCP
     } else if (here == "/config/dhcp" && dhcp_) {
         if (action == "create") {

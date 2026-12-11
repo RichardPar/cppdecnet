@@ -96,6 +96,14 @@ ifeq ($(HAVE_KQUEUE),yes)
   FEATURE_FLAGS += -DDN_HAVE_KQUEUE=1
 endif
 
+# MOP AUTOCONFIG (handing out Phase IV addresses by MOP load of CONFIG_xxxx;
+# see include/decnet/mop/autoconfig.h): left out unless asked for, with
+# `make MOPAUTO=yes`.
+MOPAUTO ?= no
+ifeq ($(MOPAUTO),yes)
+  FEATURE_FLAGS += -DDN_WITH_MOPAUTO=1
+endif
+
 # DECDHCP (handing out node addresses; see include/decnet/dhcp.h): left out
 # unless asked for, with `make DECDHCP=yes`.  Without it a dhcp line, or
 # routing dhcp, is a configuration error.
@@ -105,7 +113,7 @@ ifeq ($(DECDHCP),yes)
 endif
 
 # Every object depends on this file, which changes only when the compile
-# flags do: switching DECDHCP (or BUILD's flags, or CXXFLAGS) rebuilds
+# flags do: switching DECDHCP or MOPAUTO (or BUILD's flags, or CXXFLAGS) rebuilds
 # everything rather than linking objects built both ways.
 FLAGS_STAMP := $(BUILDDIR)/cxxflags
 $(shell mkdir -p $(BUILDDIR); \
