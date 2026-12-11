@@ -165,24 +165,35 @@ DN_TEST (autoconfig, a_station_renews_and_keeps_its_address)
     DN_ASSERT (l && l->address == at ("29.170"));
     up = true;
 
-    // By its hardware address, or by the DECnet address it now has.
-    l = ac.allocate (hw, at ("29.170"), why, 1500);
-    DN_ASSERT (l && l->address == at ("29.170") && l->renewed == 1500);
+    // A renewal counts only from the MAC address that goes with the
+    // address: the station's DECnet one.  Anyone else naming 29.170 is
+    // answered as if it had asked with FFFF: a new address.
+    l = ac.allocate (mac ("08-00-2b-00-00-09"), at ("29.170"), why, 1500);
+    DN_ASSERT (l && l->address == at ("29.171"));
+    DN_ASSERT (ac.release (mac ("08-00-2b-00-00-09")).empty ());
     l = ac.allocate (Macaddr::from_nodeid (at ("29.170")), at ("29.170"), why, 1800);
     DN_ASSERT (l && l->address == at ("29.170") && l->expires == 1800 + 3600LL);
+    DN_ASSERT (l->renewed == 1800);
     DN_ASSERT (l->mac == hw);           // still the hardware address's
     DN_ASSERT_EQ (ac.leases ().size (), std::size_t (1));
+    // FFFF from the hardware address still finds its lease.
+    l = ac.allocate (hw, std::nullopt, why, 1850);
+    DN_ASSERT (l && l->address == at ("29.170"));
 
-    // Another station claiming it gets another address.
-    l = ac.allocate (mac ("08-00-2b-00-00-09"), at ("29.170"), why, 1900);
+    // A station keeps a free address it is using, if the leases were lost.
+    l = ac.allocate (Macaddr::from_nodeid (at ("29.175")), at ("29.175"), why, 1900);
+    DN_ASSERT (l && l->address == at ("29.175"));
+    // One running with an address outside the range is given a new one.
+    l = ac.allocate (Macaddr::from_nodeid (at ("29.300")), at ("29.300"), why, 1900);
     DN_ASSERT (l && l->address == at ("29.171"));
 
-    // A station keeps a free address it already has, if the leases were lost.
-    l = ac.allocate (mac ("08-00-2b-00-00-0a"), at ("29.175"), why, 1900);
-    DN_ASSERT (l && l->address == at ("29.175"));
-    // One outside the range is given a new one.
-    l = ac.allocate (mac ("08-00-2b-00-00-0b"), at ("29.300"), why, 1900);
-    DN_ASSERT (l && l->address == at ("29.172"));
+    // The file says when the address is not the one asked for.
+    const std::string f = AutoConfig::file_text (*l, {}, at ("29.150"), "SERVER", at ("29.300"));
+    DN_ASSERT (f.find ("ADDRESS 29.171\r\nCHANGED 29.300\r\n") == 0);
+    DN_ASSERT (AutoConfig::file_text (*l, {}, at ("29.150"), "SERVER", at ("29.171"))
+                   .find ("CHANGED") == std::string::npos);
+    DN_ASSERT (AutoConfig::file_text (*l, {}, at ("29.150"), "SERVER")
+                   .find ("CHANGED") == std::string::npos);
 }
 
 DN_TEST (autoconfig, leases_expire_or_never)
@@ -362,24 +373,40 @@ DN_TEST (autoconfig, a_station_gets_its_file_by_mop_load)
     st.send (server, hw, again.encode_packet ());
     DN_ASSERT (!st.next (from, 600));
 
+    // 29.160 named from a MAC address that is not its own: another
+    // address, and the file says it changed.
+    const Macaddr other = mac ("08-00-2b-00-00-66");
+    st.send (load_multicast (), other, request ("CONFIG_74A0"));
+    m = st.next (from);
+    DN_ASSERT (m && dynamic_cast<AssistanceVolunteer *> (m.get ()));
+    st.send (server, other, request ("CONFIG_74A0"));
+    m = st.next (from);
+    ml = dynamic_cast<MemoryLoadTransfer *> (m.get ());
+    DN_ASSERT (ml);
+    img = ml->image ();
+    DN_ASSERT (std::string (img.begin (), img.end ())
+                   .find ("ADDRESS 29.161\r\nCHANGED 29.160\r\n") == 0);
     // Renewed from its new DECnet address.
     const Macaddr dn = Macaddr::from_nodeid (at ("29.160"));
+    st.send (load_multicast (), dn, request ("CONFIG_74A0"));
+    m = st.next (from);
+    DN_ASSERT (m && dynamic_cast<AssistanceVolunteer *> (m.get ()));
     st.send (server, dn, request ("CONFIG_74A0"));
     m = st.next (from);
     ml = dynamic_cast<MemoryLoadTransfer *> (m.get ());
     DN_ASSERT (ml);
     img = ml->image ();
-    DN_ASSERT (std::string (img.begin (), img.end ()).find ("ADDRESS 29.160") == 0);
+    DN_ASSERT (std::string (img.begin (), img.end ()).find ("ADDRESS 29.160\r\nEXPIRES") == 0);
 
-    // Another station: the next, past the one the operator named.
+    // Another station: the next free.
     st.send (server, mac ("08-00-2b-00-00-77"), request ("CONFIG_FFFF"));
     m = st.next (from);
     ml = dynamic_cast<MemoryLoadTransfer *> (m.get ());
     DN_ASSERT (ml);
     img = ml->image ();
-    DN_ASSERT (std::string (img.begin (), img.end ()).find ("ADDRESS 29.161") == 0);
+    DN_ASSERT (std::string (img.begin (), img.end ()).find ("ADDRESS 29.162") == 0);
     DN_ASSERT_EQ (on_node (n, [&] { return n.mop ()->autoconfig ()->leases ().size (); }),
-                  std::size_t (2));
+                  std::size_t (3));
 
     // Turned off: silence.
     on_node (n, [&] { return n.mop ()->autoconfig ()->set_enabled (false); });

@@ -767,6 +767,7 @@ address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
 
 ```
 ADDRESS 29.160
+CHANGED 29.170                 (only if it asked for another address)
 NAME FOO                       (only if the node has a name here)
 EXPIRES 2026-12-18T21:00:00Z   (or NEVER)
 SERVER 29.150 CPPNOD
@@ -775,14 +776,21 @@ SERVER 29.150 CPPNOD
 **Which address.**
 
 - **Renew:** `CONFIG_xxxx` with the station's own address renews its
-  lease. That works from the MAC address the lease was given to, or from
-  the DECnet address (AA-00-04-00-…) the station has since taken.
-- **Reclaim:** an address in the range that nobody else holds is given
-  back to the station that names it, so nothing changes if the lease
-  file is lost.
+  lease. The MAC address and the Phase IV address must match: the request
+  has to come from that address's DECnet MAC (AA-00-04-00-…, the one a
+  station running with the address uses). From any other MAC the address
+  it named does not count, so nobody can renew an address they are not
+  using; it is answered as if it had asked with `CONFIG_FFFF`.
+- **Changed:** whenever the station is given an address other than the
+  one it asked for (the MAC did not match, the address is taken or
+  outside the range), the file has a `CHANGED` line with the address it
+  asked for. `ADDRESS` is the new one, leased like any other.
+- **Reclaim:** a station renewing an address in the range that has no
+  lease (if the lease file was lost) is given it back.
 - **Refresh:** `CONFIG_FFFF` from a station that has a lease returns that
   lease, renewed.
-- **New:** anything else gets the lowest free address in the range.
+- **New:** anything else, including a renewal of an address outside the
+  range, gets the lowest free address in the range.
   Addresses never given out are used first; lapsed leases come last, so
   a station returning late usually gets its old address back.
 - **Never given out:** this node's own address, an address with an
