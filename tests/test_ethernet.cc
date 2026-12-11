@@ -100,6 +100,25 @@ DN_TEST (eth, device_tap_and_pcap)
     DN_ASSERT (EthernetDevice::parse ("pcap:en0").mode == Mode::pcap);
 }
 
+DN_TEST (eth, device_vxlan)
+{
+    EthernetDevice d = EthernetDevice::parse ("vxlan:4789");
+    DN_ASSERT (d.mode == Mode::vxlan);
+    DN_ASSERT_EQ (d.source_port, 4789);
+    DN_ASSERT_EQ (d.vni, 1u);
+    DN_ASSERT (d.destination.empty ());
+
+    EthernetDevice e = EthernetDevice::parse ("vxlan:8472:100:::1");
+    DN_ASSERT_EQ (e.source_port, 8472);
+    DN_ASSERT_EQ (e.vni, 100u);
+    DN_ASSERT_EQ (e.destination, std::string ("::1"));
+
+    DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("vxlan:0"));
+    DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("vxlan:x"));
+    DN_ASSERT_THROWS (std::invalid_argument,
+                      EthernetDevice::parse ("vxlan:4789:16777216"));
+}
+
 DN_TEST (eth, device_errors)
 {
     DN_ASSERT_THROWS (std::invalid_argument, EthernetDevice::parse ("udp"));
@@ -303,6 +322,84 @@ DN_TEST (eth, random_addresses_are_local_unicast)
     // otherwise several nodes on one host would collide.
     DN_ASSERT (a.is_local ());
     DN_ASSERT (!a.is_multicast ());
+}
+
+DN_TEST (eth, a_vxlan_server_switches_between_its_peers)
+{
+    std::uint16_t port = free_udp_port ();
+    Config cfg = Config::from_string (
+        "node 1.1 NODEA\ncircuit eth-0 Ethernet vxlan:" + std::to_string (port)
+        + ":100:127.0.0.1 --random-address --max 2\n");
+    Node n (cfg);
+    auto *dl = dynamic_cast<VxlanEthernet *> (n.datalink ()->circuit ("eth-0"));
+    DN_ASSERT (dl != nullptr);
+    Sink sink (&n);
+    BcPort *bcport = dl->create_bc_port (&sink, ROUTING_PROTO);
+    bcport->add_multicast (all_routers ());
+    n.start ();
+
+    // All on one address: peers are told apart by their source ports.
+    auto peer = [] {
+        return SourceAddress ("127.0.0.1", 0).bind_socket (AF_INET, SOCK_DGRAM);
+    };
+    Socket a = peer (), b = peer (), c = peer ();
+    DN_ASSERT (a.valid () && b.valid () && c.valid ());
+    HostAddress server ("127.0.0.1", port);
+    const Endpoint *to = server.destination ();
+    DN_ASSERT (to != nullptr);
+
+    auto send = [to] (Socket &s, Macaddr dest, const char *src,
+                      std::uint8_t data, std::uint8_t vni = 100) {
+        Bytes payload { data };
+        Bytes f = build_frame (dest, Macaddr::parse (src), ROUTING_PROTO,
+                               ByteView (payload.data (), payload.size ()));
+        Bytes p { 0x08, 0, 0, 0, 0, 0, vni, 0 };
+        p.insert (p.end (), f.begin (), f.end ());
+        DN_ASSERT (send_datagram (s.fd (), ByteView (p.data (), p.size ()),
+                                  *to));
+    };
+    // The payload byte of the next packet, or -1 if none comes.
+    auto next = [] (Socket &s) {
+        PollResult r = poll_socket (s.fd (), true, false, 300);
+        if (r.timeout || !r.readable) return -1;
+        std::uint8_t buf[2000];
+        Endpoint from;
+        ssize_t len = recv_datagram (s.fd (), buf, sizeof buf, from);
+        if (len < 8 + 17 || buf[0] != 0x08 || buf[6] != 100) return -2;
+        return static_cast<int> (buf[8 + 16]);
+    };
+    const char *mac_a = "02-00-00-00-00-0a", *mac_b = "02-00-00-00-00-0b";
+
+    // The wrong VNI is not a peer.
+    send (a, all_routers (), mac_a, 9, 101);
+    send (a, all_routers (), mac_a, 1);
+    DN_ASSERT (wait_until ([&] { return sink.count () >= 1; }));
+    DN_ASSERT_EQ (dl->peer_count (), 1u);
+
+    // B's multicast reaches both this node and A.
+    send (b, all_routers (), mac_b, 2);
+    DN_ASSERT_EQ (next (a), 2);
+    DN_ASSERT (wait_until ([&] { return sink.count () >= 2; }));
+
+    // Unicast between peers is relayed, and not echoed to the sender.
+    send (a, Macaddr::parse (mac_b), mac_a, 3);
+    DN_ASSERT_EQ (next (b), 3);
+    DN_ASSERT_EQ (next (a), -1);
+
+    // A third peer is over --max.
+    send (c, all_routers (), "02-00-00-00-00-0c", 4);
+    DN_ASSERT_EQ (next (a), -1);
+    DN_ASSERT_EQ (dl->peer_count (), 2u);
+
+    // The node's own traffic: unicast to one peer, multicast to all.
+    bcport->send (Bytes { 5 }, Macaddr::parse (mac_a));
+    DN_ASSERT_EQ (next (a), 5);
+    DN_ASSERT_EQ (next (b), -1);
+    bcport->send (Bytes { 6 }, all_routers ());
+    DN_ASSERT_EQ (next (a), 6);
+    DN_ASSERT_EQ (next (b), 6);
+
+    n.stop ();
 }
 
 // ------------------------------------------------------- the packet filter

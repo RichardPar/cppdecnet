@@ -152,6 +152,7 @@ circuit <name> <Multinet|Ethernet|DDCMP> <device> [options]
 | `Ethernet udp:<lport>:<host>:<rport>` | Ethernet frames in UDP | none |
 | `Ethernet tap:<dev>` | Linux TAP device | root, or a tap owned by the user |
 | `Ethernet pcap:<iface>` | real Ethernet | `CAP_NET_RAW`, `CAP_NET_ADMIN` |
+| `Ethernet vxlan:<port>[:<vni>[:<address>]]` | VXLAN server, any number of peers on one LAN | none |
 | `DDCMP udp:<lport>:<host>:<rport>` | DDCMP over UDP | none |
 | `DDCMP tcp:<lport>:<host>:<rport>` | DDCMP over TCP (SIMH compatible) | none |
 | `DDCMP telnet:<lport>:<host>:<rport>` | DDCMP over a telnet connection | none |
@@ -280,6 +281,38 @@ synchronous framer is not implemented.
 
 **Ethernet over UDP.** One Ethernet frame per datagram, for LAN testing
 without privileges. `bridge:` is accepted as a synonym for `udp:`.
+
+**VXLAN server.** The circuit listens on the UDP port in the
+configuration and speaks VXLAN (RFC 7348). Every host that sends to it
+with the right VNI joins one LAN with this node, and frames are switched
+between the hosts as well as to the node.
+
+```
+circuit eth-0 Ethernet vxlan:4789:100 --allow 192.0.2.10,192.0.2.11
+```
+
+The VNI defaults to 1, and the address to listen on to any IPv4 address.
+A Linux host joins with:
+
+```sh
+sudo ip link add vxlan0 type vxlan id 100 remote <server> \
+    dstport 4789 srcport 4789 4790
+sudo ip link set vxlan0 up
+```
+
+A DECnet node or simulator on that host then uses `vxlan0` as its
+Ethernet.
+
+- A peer is an address and source port, and is answered there. Several
+  can share one address, and peers behind NAT work.
+- A peer must receive on the port it sends from, and always use the same
+  one. By default Linux does not: it varies the source port and receives
+  only on `dstport`. `srcport 4789 4790` above fixes it to 4789.
+- A peer has to send something before the server can send to it. One that
+  is silent for five minutes is forgotten.
+- `--max` limits the peers (default 16).
+- VXLAN has no authentication or encryption. Use `--allow`, a firewall or
+  a VPN on any network you do not trust.
 
 **TAP.** The device must already exist:
 

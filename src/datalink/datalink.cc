@@ -55,7 +55,8 @@ std::unique_ptr<Datalink> DatalinkLayer::create (Element *owner,
             return Multinet::create (owner, c);
         if (c.type == "Ethernet")
             return Ethernet::create (owner, c.name, c.device,
-                                     c.random_address);
+                                     c.random_address, c.allow,
+                                     c.max_connections);
         if (c.type == "DDCMP")
             return Ddcmp::create (owner, c.name, c.device);
         // PORT: GRE joins this switch as it is ported.
