@@ -214,16 +214,19 @@ std::optional<AutoConfig::Plan> AutoConfig::plan (Macaddr from, std::optional<No
     if (!settings_.enabled) { why = "MOP AUTOCONFIG is disabled"; return std::nullopt; }
     if (!settings_.has_range ()) { why = "no address range is set"; return std::nullopt; }
 
-    // Its present address, kept: renewed if the lease is its own (asked
-    // from the hardware address it was given to, or from the DECnet
-    // address the station now has), or taken back if nobody has it.
-    if (current && settings_.in_range (*current)) {
-        const bool decnet_mac = from == Macaddr::from_nodeid (*current);
-        int l = lease_on (*current);
-        if (l >= 0 && (leases_[l].mac == from || decnet_mac)
-            && !(hooks_.self && *current == hooks_.self ()))
-            return Plan { *current, l };
-        if (free_for (*current, from, now, decnet_mac)) return Plan { *current, -1 };
+    // A renewal: its present address, asked for from the MAC address that
+    // goes with it (AA-00-04-00-xx-xx), which a station running with the
+    // address has.  From any other MAC address the address it named does
+    // not count -- nobody renews an address they are not using -- and it
+    // is answered as if it had none, below; the file then says the address
+    // changed.  The lease on it is renewed, or, with none (the leases
+    // lost), the address is taken back.  One outside the range gets a new
+    // address, below.
+    if (current && from == Macaddr::from_nodeid (*current)) {
+        if (settings_.in_range (*current) && !(hooks_.self && *current == hooks_.self ())) {
+            if (int l = lease_on (*current); l >= 0) return Plan { *current, l };
+            if (free_for (*current, from, now, true)) return Plan { *current, -1 };
+        }
     }
     // Its own lease, still good, or lapsed but nobody else's since.
     if (int m = lease_of (from); m >= 0) {
@@ -255,6 +258,9 @@ std::optional<Lease> AutoConfig::allocate (Macaddr from, std::optional<Nodeid> c
                                            std::string &why, long long now)
 {
     auto p = plan (from, current, now, why);
+    if (p && current && p->address != *current)
+        DN_INFO ("MOP AUTOCONFIG: {} asked for {}, which it may not have; given {}",
+                 from.str (), current->str (), p->address.str ());
     if (!p) {
         DN_INFO ("MOP AUTOCONFIG: nothing for {} (asked {}): {}", from.str (),
                  current ? current->str () : std::string ("none"), why);
@@ -327,9 +333,12 @@ std::string AutoConfig::program_name (std::optional<Nodeid> current)
 }
 
 std::string AutoConfig::file_text (const Lease &l, const std::string &name,
-                                   Nodeid server, const std::string &server_name)
+                                   Nodeid server, const std::string &server_name,
+                                   std::optional<Nodeid> asked)
 {
     std::string f = "ADDRESS " + l.address.str () + "\r\n";
+    // It asked for another, and was not given it.
+    if (asked && *asked != l.address) f += "CHANGED " + asked->str () + "\r\n";
     if (!name.empty ()) f += "NAME " + name + "\r\n";
     f += "EXPIRES " + (l.expires ? iso_time (l.expires) : std::string ("NEVER")) + "\r\n";
     f += "SERVER " + server.str ();

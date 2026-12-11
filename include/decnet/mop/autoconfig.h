@@ -7,7 +7,10 @@
 // load server, makes the file on the spot: the address it is to have, from
 // a range set on the web MOP tab, leased to the station's MAC address
 // until an expiry (or never).  Asking again with its address renews the
-// lease; with FFFF, a station that has a lease gets it back.
+// lease, but only from the MAC address that goes with that address
+// (AA-00-04-00-xx-xx): the MAC and the Phase IV address must match.  With
+// FFFF, a station that has a lease gets it back.  A station not given the
+// address it asked for gets another, and the file says CHANGED.
 //
 // The settings and the leases are kept in <state>/mop-autoconfig:
 //
@@ -101,9 +104,12 @@ public:
     static std::string program_name (std::optional<Nodeid> current);
     // A range as typed: "29.160-29.199", "29.160-199" or "29.5".
     static std::string parse_range (const std::string &text, Nodeid &first, Nodeid &last);
-    // The file a station is sent.  name is the address's node name, if any.
+    // The file a station is sent.  name is the address's node name, if
+    // any; asked, the address the station asked for, which if it is not the
+    // one given adds a CHANGED line.
     static std::string file_text (const Lease &l, const std::string &name,
-                                  Nodeid server, const std::string &server_name);
+                                  Nodeid server, const std::string &server_name,
+                                  std::optional<Nodeid> asked = std::nullopt);
     // A time as the file and the pages give it: "2026-12-18T21:00:00Z".
     static std::string iso_time (long long t);
 

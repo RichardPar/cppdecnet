@@ -326,7 +326,7 @@ void LoadHandler::dispatch (Work &w)
         const Nodeinfo *named = n->find_node (lease->address, false);
         const std::string text = AutoConfig::file_text (
             *lease, named ? named->name : std::string (), n->nicenode ().id,
-            n->nicenode ().name);
+            n->nicenode ().name, want.current);
         MemoryLoadTransfer m = MemoryLoadTransfer::of (
             0, ByteView (reinterpret_cast<const std::uint8_t *> (text.data ()), text.size ()));
         Bytes frame = m.encode_packet ();
