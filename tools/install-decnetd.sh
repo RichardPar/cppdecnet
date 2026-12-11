@@ -463,12 +463,20 @@ if [ "$packaged" = yes ]; then
 else
     # Build, as the person running this rather than as root.
     decnetd_bin=$repo/build/release/bin/decnetd
-    if [ ! -x "$decnetd_bin" ]; then
-        say "  decnetd isn't built yet; building it."
-        if [ "$(id -u)" -eq 0 ] && [ "$me" != root ]; then
-            sudo -u "$me" make -C "$repo" -j "$(nproc)"
+    # A DECDHCP client needs DECDHCP built in, which it is not by default;
+    # make rebuilds only if the decnetd there was built without it.
+    make_args=()
+    [ -n "$dhcp_token" ] && make_args+=(DECDHCP=yes)
+    if [ ! -x "$decnetd_bin" ] || [ -n "$dhcp_token" ]; then
+        if [ -n "$dhcp_token" ]; then
+            say "  building decnetd with DECDHCP."
         else
-            make -C "$repo" -j "$(nproc)"
+            say "  decnetd isn't built yet; building it."
+        fi
+        if [ "$(id -u)" -eq 0 ] && [ "$me" != root ]; then
+            sudo -u "$me" make -C "$repo" -j "$(nproc)" "${make_args[@]}"
+        else
+            make -C "$repo" -j "$(nproc)" "${make_args[@]}"
         fi
     fi
     for b in decnetd dnfal dnping; do

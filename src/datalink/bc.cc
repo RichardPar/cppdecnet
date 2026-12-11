@@ -238,7 +238,7 @@ void BcDatalink::receive_frame (ByteView frame)
         if (node ())
             node ()->add_work (std::make_unique<Received> (
                 port->owner (), Bytes (p.payload.begin (), p.payload.end ()),
-                p.src));
+                p.src, p.dest));
         return;
     }
     // Nothing wanted it.  On a shared segment that is ordinary -- a pcap

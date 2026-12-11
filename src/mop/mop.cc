@@ -1,9 +1,11 @@
 #include "decnet/mop/mop.h"
+#include "decnet/mop/autoconfig.h"       // empty without DN_WITH_MOPAUTO
 
 #include "decnet/common/logging.h"
 #include "decnet/config.h"
 #include "decnet/datalink/datalink.h"
 #include "decnet/node.h"
+#include "decnet/routing/routing.h"
 #include "decnet/version.h"
 
 #include <random>
@@ -274,6 +276,77 @@ void LoopHandler::dispatch (Work &w)
     }
 }
 
+#ifdef DN_WITH_MOPAUTO
+// ----------------------------------------------------------- LoadHandler
+
+LoadHandler::LoadHandler (MopCircuit *parent, datalink::BcDatalink *dl)
+    : Element (parent), parent_ (parent)
+{
+    // Its own port, so what comes in on 60-01 comes straight here.
+    port_ = dl->create_bc_port (this, datalink::MOPDL_PROTO);
+    port_->add_multicast (load_multicast ());
+}
+
+void LoadHandler::prune ()
+{
+    auto old = std::chrono::steady_clock::now () - std::chrono::seconds (60);
+    for (auto it = sent_.begin (); it != sent_.end ();)
+        it = it->second.at < old ? sent_.erase (it) : std::next (it);
+}
+
+void LoadHandler::dispatch (Work &w)
+{
+    auto *r = dynamic_cast<Received *> (&w);
+    if (!r || parent_->retired ()) return;
+    Node *n = node ();
+    AutoConfig *ac = n && n->mop () ? n->mop ()->autoconfig () : nullptr;
+    const Macaddr src = r->src ();
+    if (!ac || src == Macaddr () || src.is_multicast ()) return;
+    auto pkt = MopPacketBase::parse_frame (
+        ByteView (r->packet ().data (), r->packet ().size ()));
+    if (!pkt) return;
+    prune ();
+
+    if (auto *q = dynamic_cast<RequestProgram *> (pkt.get ())) {
+        if (q->software.is_code) return;
+        ConfigRequest want = AutoConfig::parse_program (q->software.text);
+        if (!want.ok) return;               // for some other load server
+        if (r->dst ().is_multicast ()) {
+            // Looking for a server: offer, if there is something to give.
+            if (ac->can_allocate (src, want.current)) {
+                DN_DEBUG ("MOP AUTOCONFIG: {} asks for {} on {}: volunteering",
+                          src.str (), q->software.text, parent_->name ());
+                port_->send (AssistanceVolunteer ().encode_packet (), src);
+            }
+            return;
+        }
+        std::string why;
+        auto lease = ac->allocate (src, want.current, why);
+        if (!lease) return;                 // logged; it will ask elsewhere
+        const Nodeinfo *named = n->find_node (lease->address, false);
+        const std::string text = AutoConfig::file_text (
+            *lease, named ? named->name : std::string (), n->nicenode ().id,
+            n->nicenode ().name);
+        MemoryLoadTransfer m = MemoryLoadTransfer::of (
+            0, ByteView (reinterpret_cast<const std::uint8_t *> (text.data ()), text.size ()));
+        Bytes frame = m.encode_packet ();
+        sent_[src.str ()] = Sent { frame, std::chrono::steady_clock::now () };
+        port_->send (frame, src);
+        return;
+    }
+    if (auto *a = dynamic_cast<RequestMemoryLoad *> (pkt.get ())) {
+        auto it = sent_.find (src.str ());
+        if (it == sent_.end ()) return;
+        if (a->load_number == 1 && a->error == 0) {
+            DN_DEBUG ("MOP AUTOCONFIG: {} has its file", src.str ());
+            sent_.erase (it);
+        } else {
+            port_->send (it->second.frame, src);
+        }
+    }
+}
+#endif  // DN_WITH_MOPAUTO
+
 // ------------------------------------------------------------ MopCircuit
 
 MopCircuit::MopCircuit (Element *parent, std::string name,
@@ -285,6 +358,9 @@ MopCircuit::MopCircuit (Element *parent, std::string name,
     datalink::BcPort *p = dl->create_bc_port (this, MOPCONS_PROTO);
     sysid_ = std::make_unique<SysIdHandler> (this, p);
     loop_  = std::make_unique<LoopHandler> (this, dl);
+#ifdef DN_WITH_MOPAUTO
+    load_  = std::make_unique<LoadHandler> (this, dl);
+#endif
     DN_DEBUG ("MOP initialized on circuit {}", name_);
 }
 
@@ -450,6 +526,21 @@ Mop::Mop (Element *parent, const Config &config)
     : Element (parent)
 {
     DN_DEBUG ("initializing MOP layer");
+#ifdef DN_WITH_MOPAUTO
+    // In use, for MOP AUTOCONFIG: an adjacency is up there, or the
+    // operator gave the address a name.  Fetched and learned names do not
+    // count: a full HECnet list names nearly every address.
+    AutoConfig::Hooks hooks;
+    hooks.in_use = [this] (Nodeid a) {
+        Node *n = node ();
+        if (!n) return false;
+        if (routing::BaseRouter *rt = n->routing (); rt && rt->find_adjacency (a)) return true;
+        return n->named_by_operator (a);
+    };
+    hooks.self = [this] { return node () ? node ()->nicenode ().id : Nodeid (); };
+    autoconfig_ = std::make_unique<AutoConfig> (config.state_dir () + "/mop-autoconfig",
+                                                std::move (hooks));
+#endif
     datalink::DatalinkLayer *dll = node () ? node ()->datalink () : nullptr;
     if (!dll) return;
 

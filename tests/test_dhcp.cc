@@ -27,6 +27,28 @@
 using namespace decnet;
 namespace fs = std::filesystem;
 
+#ifndef DN_WITH_DECDHCP
+
+// Built without DECDHCP (the default): asking for it is a configuration
+// error that says how to build it in.
+DN_TEST (dhcp, is_refused_unless_built_in)
+{
+    auto refused = [] (const std::string &text) {
+        try {
+            Config::from_string (text);
+        } catch (const std::exception &e) {
+            return std::string (e.what ()).find ("DECDHCP=yes") != std::string::npos;
+        }
+        return false;
+    };
+    DN_ASSERT (refused ("routing 1.1 --type l1router\nnode 1.1 RTR\n"
+                        "dhcp --pool 1.150-1.159\n"));
+    DN_ASSERT (refused ("routing dhcp --type endnode\n"
+                        "dhcp --server 1.1 --name NEW --token t\n"));
+}
+
+#else   // DN_WITH_DECDHCP
+
 namespace {
 
 bool contains (const std::string &hay, const std::string &needle)
@@ -577,3 +599,5 @@ DN_TEST (dhcp, a_named_system_comes_back_for_its_address)
     std::string mine = tokens.create ("Eve", A ("1.158"), A ("1.159"), srv.allowed (), why);
     DN_ASSERT (contains (srv.request (boot, "REQUEST RTR " + mine + " 08-00-2B-12-12-12"), "ERR"));
 }
+
+#endif  // DN_WITH_DECDHCP

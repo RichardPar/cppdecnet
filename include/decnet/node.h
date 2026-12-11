@@ -27,7 +27,7 @@ namespace decnet {
 
 class Config;
 
-namespace datalink { class DatalinkLayer; }
+namespace datalink { class DatalinkLayer; struct Admission; }
 namespace routing  { class BaseRouter; }
 namespace nsp      { class NSP; }
 namespace session  { class Session; }
@@ -36,7 +36,9 @@ namespace events   { class Event; class EventLogger; }
 namespace http     { class Server; }
 namespace api      { class Server; }
 class NodeFetcher;
+#ifdef DN_WITH_DECDHCP
 class DhcpClient;
+#endif
 class NameLearner;
 
 // The NSP counters kept for every node we have talked to.  Port of
@@ -125,6 +127,12 @@ public:
     mop::Mop *mop () const noexcept { return mop_.get (); }
     events::EventLogger *event_logger () const noexcept
     { return event_logger_.get (); }
+    http::Server *http () const noexcept { return http_.get (); }
+
+    // Which nodes a Multinet over TLS caller giving token may be: those of
+    // the web account it belongs to.  False if it is no account's, or
+    // there are no web accounts.  Node thread only.
+    bool admit_token (const std::string &token, datalink::Admission &out) const;
 
     // Raise an event.  The source node is filled in here, so a caller only
     // has to say what happened and to what.  Port of Node.logevent.
@@ -220,6 +228,10 @@ public:
 
     // All known nodes, in address order.
     std::vector<const Nodeinfo *> known_nodes () const;
+    // Did the operator name id (the configuration file, or the web)?  Not
+    // a fetched or learned name.
+    bool named_by_operator (Nodeid id) const
+    { return config_named_.count (id.value ()) != 0; }
 
     void dispatch (Work &w) override;
 
@@ -267,7 +279,9 @@ private:
     std::unique_ptr<session::Session>        session_;
     std::unique_ptr<mop::Mop>                mop_;
     std::unique_ptr<http::Server>            http_;
+#ifdef DN_WITH_DECDHCP
     std::unique_ptr<DhcpClient>              dhcp_client_;
+#endif
     std::function<void ()>                   restart_hook_;
     std::unique_ptr<api::Server>             api_;
     std::unique_ptr<NodeFetcher>             node_fetcher_;

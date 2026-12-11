@@ -564,13 +564,18 @@ std::string LiveConfig::add_circuit (const std::string &text)
     CircuitConfig c;
     std::string line = trim (text);
     try {
-        Config probe = Config::from_string ("circuit " + line, "web");
+        // With this node's HTTPS port, which a TLS server line takes.
+        const unsigned https = node_->config ().https_port ();
+        std::string head = https ? "http --https-port " + std::to_string (https) + "\n"
+                                 : std::string ();
+        Config probe = Config::from_string (head + "circuit " + line, "web");
         if (probe.circuits ().size () != 1) return "not a circuit";
         c = probe.circuits ().front ();
-        if (c.type == "Multinet") datalink::MultinetDevice::parse (c.device);
+        if (c.type == "Multinet") datalink::MultinetDevice::from (c);
     } catch (const std::exception &e) {
         std::string why = e.what ();
-        if (why.rfind ("web:1: ", 0) == 0) why.erase (0, 7);
+        if (why.rfind ("web:", 0) == 0)
+            if (auto sp = why.find (": "); sp != std::string::npos) why.erase (0, sp + 2);
         return why;
     }
     if (c.type != "Multinet" && c.type != "Ethernet" && c.type != "DDCMP")

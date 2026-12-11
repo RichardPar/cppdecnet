@@ -268,6 +268,10 @@ These are intentional and are also commented at the relevant code.
   never encoded. PyDECnet carries the source adjacency the same way. It is
   what lets the forwarding path tell terminating from transit traffic, and
   what lets the class 4 packet loss events name their circuit.
+- **Web pages need a sign-in.** PyDECnet serves its pages to anyone.
+  Here `http --http-port` also turns on HTTPS (port 8443 unless
+  `--https-port` says), every page needs a web account, and the plain
+  port only redirects. `--https-port 0` gives PyDECnet's open pages.
 
 ## Porting order
 

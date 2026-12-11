@@ -79,7 +79,10 @@ known defects in [BUGS.md](BUGS.md).
 - [x] Delete `src/http/monitor.cc`, an older monitoring interface nothing used
 - [ ] `logging` pages are empty: `EventLogger::nice_read` is a stub
 - [ ] Per-connection NSP page, event display, bridge page
-- [ ] HTTPS
+- [x] HTTPS, with every page behind a sign-in
+- [x] Multinet over TLS between cppdecnet nodes: key fingerprint pinning,
+      web account tokens limiting the caller to the account's allocation,
+      sharing the HTTPS port by ALPN
 - [x] `apiserver`: JSON API over a Unix socket, session API
 - [x] Nested JSON objects and numbers with fractions
 - [x] The API's mop requests: `get`, `sysid`, `counters`, `loop`

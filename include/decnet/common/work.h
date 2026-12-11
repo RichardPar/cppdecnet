@@ -65,16 +65,22 @@ public:
     // in PyDECnet).  Empty for point to point circuits.
     Received (Element *owner, Bytes packet, Macaddr src) noexcept
         : Work (owner), packet_ (std::move (packet)), src_ (src) {}
+    // And the address it was sent to: this station's, or a multicast.
+    Received (Element *owner, Bytes packet, Macaddr src, Macaddr dst) noexcept
+        : Work (owner), packet_ (std::move (packet)), src_ (src), dst_ (dst) {}
 
     const char *kind () const noexcept override { return "Received"; }
 
     const Bytes &packet () const noexcept { return packet_; }
     Bytes &packet () noexcept { return packet_; }
     Macaddr src () const noexcept { return src_; }
+    // Empty where the circuit did not say (not an Ethernet).
+    Macaddr dst () const noexcept { return dst_; }
 
 private:
     Bytes packet_;
     Macaddr src_ {};
+    Macaddr dst_ {};
 };
 
 // Run a function on the node thread.  Helper threads use this to touch

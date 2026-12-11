@@ -11,6 +11,7 @@
 #include "decnet/common/work.h"
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
+#include "decnet/datalink/multinet.h"
 #include "decnet/nice/nml.h"
 #include "decnet/nice/packets.h"
 #include "decnet/node.h"
@@ -137,6 +138,14 @@ header.bar { background: linear-gradient(120deg, var(--bar1), var(--bar2));
 .brand .addr { font: 13px var(--mono); padding: 2px 8px; border-radius: 999px;
                background: rgba(255,255,255,.14); }
 .brand .soft { margin-left: auto; font-size: 12.5px; opacity: .7; }
+.brand .user { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.brand .user .acct { font-weight: 600; }
+.brand .user a.acct:hover { text-decoration: underline; }
+.brand .user .role { opacity: .7; font-size: 12px; }
+.brand .user button { font: 600 12.5px var(--sans); color: #fff; cursor: pointer;
+                      background: rgba(255,255,255,.12); border: 0;
+                      border-radius: 8px; padding: 6px 12px; }
+.brand .user button:hover { background: rgba(255,255,255,.22); }
 nav.tabs { display: flex; gap: 2px; margin-top: 16px; overflow-x: auto; }
 nav.tabs a { color: rgba(255,255,255,.75); padding: 9px 14px 11px;
              border-radius: 9px 9px 0 0; font-weight: 550; font-size: 14px;
@@ -223,6 +232,7 @@ table.status th { width: auto; }
   main { padding: 18px 14px 36px; }
   .grid { grid-template-columns: 1fr; }
   .brand .soft { display: none; }
+  .brand .user { margin-left: auto; }
   td, th { padding: 7px 12px; }
   .seg { margin-left: 0; }
 }
@@ -302,12 +312,15 @@ form.stack { display: flex; flex-direction: column; gap: 12px; }
 form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
 form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;
              color: var(--muted); font-weight: 550; }
-input, select { font: 14px var(--sans); color: var(--ink); background: var(--panel);
-                border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
-                min-width: 0; }
+input, select, textarea { font: 14px var(--sans); color: var(--ink);
+                          background: var(--panel); border: 1px solid var(--line);
+                          border-radius: 8px; padding: 7px 10px; min-width: 0; }
+textarea.mono { font: 13px var(--mono); width: 100%; box-sizing: border-box;
+                resize: vertical; }
+textarea.copy { margin-top: 8px; word-break: break-all; }
 form.row input, form.row select { width: 170px; }
 form.row input[type=number] { width: 100px; }
-input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 button.btn { font: 600 13.5px var(--sans); border: 0; border-radius: 8px;
              padding: 8px 14px; background: var(--accent); color: var(--accent-ink);
              cursor: pointer; }
@@ -320,9 +333,25 @@ button.btn.small { padding: 5px 10px; font-size: 12.5px; }
          font-weight: 550; }
 .flash.ok { background: var(--ok-bg); color: var(--ok); }
 .flash.bad { background: var(--bad-bg); color: var(--bad); }
-.who { margin-left: auto; display: flex; gap: 10px; align-items: center;
-       font-weight: 600; }
 .seg.sub { margin: 0 0 16px; }
+.toolbar .counts { color: var(--muted); font-size: 13.5px; }
+.card-foot { padding: 12px 16px 14px; border-top: 1px solid var(--line);
+             background: var(--head); }
+.card-foot h3 { margin: 0 0 2px; font-size: 13px; font-weight: 650; }
+.card-foot form.row { margin-top: 6px; }
+.card-head .meta { color: var(--muted); font-size: 12.5px; }
+table.list td.addr { font-family: var(--mono); white-space: normal; }
+table.list td.addr .also { font-family: var(--sans); color: var(--muted);
+                           font-size: 12.5px; }
+details.manage > summary { cursor: pointer; color: var(--accent); font-weight: 600;
+                           font-size: 13px; list-style: none; user-select: none; }
+details.manage > summary::-webkit-details-marker { display: none; }
+.mono { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+details.manage > summary::after { content: " \25be"; }
+details.manage[open] > summary::after { content: " \25b4"; }
+details.manage .forms { display: flex; flex-direction: column; gap: 8px;
+                        margin-top: 8px; }
+details.manage .forms input[type=text] { width: 200px; }
 pre.code { font: 12.5px var(--mono); background: var(--head); padding: 10px 12px;
            border-radius: 8px; white-space: pre-wrap; margin: 8px 0; }
 ul.pending { margin: 10px 0; padding-left: 34px; }
@@ -388,7 +417,8 @@ const char *favicon =
 
 std::string header (const std::string &brand, const std::string &addr,
                     const std::string &soft, const char *active,
-                    bool config_tab)
+                    bool config_tab, bool nav = true,
+                    const Session *who = nullptr)
 {
     std::string h = "<header class=\"bar\"><div class=\"brand\">";
     h += logo_svg;
@@ -405,7 +435,26 @@ std::string header (const std::string &brand, const std::string &addr,
         h += escape (soft);
         h += "</span>";
     }
-    h += "</div>\n<nav class=\"tabs\"><a href=\"/\"";
+    if (who) {
+        // A post, with the session's form token: a link elsewhere cannot
+        // sign anyone out.
+        h += "<form class=\"user\" method=\"post\" action=\"/logout\">"
+             "<a class=\"acct\" href=\"/config/password\" title=\"Change your password\">";
+        h += escape (who->user);
+        h += "</a><span class=\"role\">";
+        h += role_title (who->role);
+        if (!who->allocation.empty ()) {
+            h += " \xc2\xb7 ";
+            h += escape (who->allocation);
+        }
+        h += "</span><input type=\"hidden\" name=\"csrf\" value=\"";
+        h += escape (who->csrf);
+        h += "\"><input type=\"hidden\" name=\"action\" value=\"logout\">"
+             "<button>Sign out</button></form>";
+    }
+    h += "</div>\n";
+    if (!nav) return h + "</header>\n";
+    h += "<nav class=\"tabs\"><a href=\"/\"";
     if (active && !*active) h += " class=\"on\"";
     h += ">Overview</a>";
     for (const PageDef &d : pages) {
@@ -420,6 +469,12 @@ std::string header (const std::string &brand, const std::string &addr,
     h += "<a href=\"/files\"";
     if (active && std::strcmp (active, "files") == 0) h += " class=\"on\"";
     h += ">Files</a>";
+    // Accounts: for those who look after some, a tab of its own.
+    if (config_tab && who && who->role >= Role::zone) {
+        h += "<a href=\"/accounts\"";
+        if (active && std::strcmp (active, "accounts") == 0) h += " class=\"on\"";
+        h += ">Accounts</a>";
+    }
     if (config_tab) {
         h += "<a href=\"/config\"";
         if (active && std::strcmp (active, "config") == 0) h += " class=\"on\"";
@@ -483,12 +538,13 @@ std::string entity_title (const std::string &s)
 }
 
 // The header for a page of this node's, with tab active marked.
-std::string site_head (const Node *n, const char *active)
+std::string site_head (const Node *n, const char *active, bool nav,
+                       const Session *who)
 {
-    if (!n) return header ("", "", "", active, false);
+    if (!n) return header ("", "", "", active, false, nav, who);
     return header (n->name (), n->nicenode ().id.str (),
                    n->software_identification (), active,
-                   n->config ().web_config ());
+                   n->config ().web_config (), nav, who);
 }
 
 // A page that is only a message, for errors.
@@ -677,6 +733,14 @@ std::string stats_text (const DirStats &d)
     return t;
 }
 
+std::string tls_account (const Node *n, const std::string &circuit)
+{
+    if (!n || !n->datalink ()) return {};
+    const datalink::Datalink *dl = n->datalink ()->circuit (circuit);
+    const datalink::Admission *adm = dl ? dl->admission () : nullptr;
+    return adm ? adm->account : std::string ();
+}
+
 }   // namespace detail
 
 using namespace detail;
@@ -811,10 +875,12 @@ Server::Server (Node *node, unsigned port, unsigned https_port,
         accounts_ = std::make_unique<WebAccounts> (cfg.state_dir () + "/web-users");
         sessions_ = std::make_unique<Sessions> ();
         throttle_ = std::make_unique<LoginThrottle> ();
+#ifdef DN_WITH_DECDHCP
         if (cfg.dhcp_server ()) {
             dhcp_tokens_ = std::make_unique<DhcpTokens> (cfg.state_dir () + "/dhcp-tokens");
             dhcp_ = std::make_unique<DhcpServer> (node_, live_.get (), dhcp_tokens_.get ());
         }
+#endif
     }
 }
 
@@ -856,8 +922,10 @@ void set_timeouts (int fd)
 
 void Server::start ()
 {
+#ifdef DN_WITH_DECDHCP
     // Session control has started by now: the DECDHCP object can go in.
     if (dhcp_) dhcp_->start ();
+#endif
     if (want_http_) {
         listener_ = listen_on (port_);
         if (!listener_) {
@@ -874,6 +942,9 @@ void Server::start ()
         } else {
             DN_INFO ("https: monitoring{} on port {}",
                      live_ ? " and configuration" : "", https_port_);
+            if (!tls_->fingerprint ().empty ())
+                DN_INFO ("tls: this node's key fingerprint is {}",
+                         tls_->fingerprint ());
             tls_thread_ = std::thread ([this] { run (tls_listener_, true); });
         }
     }
@@ -889,6 +960,53 @@ void Server::stop ()
     }
     if (thread_.joinable ()) thread_.join ();
     if (tls_thread_.joinable ()) tls_thread_.join ();
+}
+
+void Server::hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s)
+{
+    Endpoint peer = peer_of (conn.fd ());
+    std::optional<std::string> token = datalink::read_multinet_hello (*s, 10000);
+    if (!token) {
+        DN_INFO ("https: Multinet caller {} gave no token", peer.str ());
+        return;
+    }
+    datalink::DatalinkLayer *dll = node_ ? node_->datalink () : nullptr;
+    std::string why = "no Multinet server here";
+    if (dll) {
+        conn.set_nonblocking ();
+        why = dll->adopt_tls (https_port_, conn, s, peer, *token);
+        if (why.empty ()) return;
+    }
+    DN_INFO ("https: Multinet caller {} refused: {}", peer.str (), why);
+    s->write_all ("NO " + why + "\n", 1000);
+}
+
+bool Server::admit_token (const std::string &token, datalink::Admission &out) const
+{
+    if (!accounts_) return false;
+    const WebAccount *a = accounts_->by_token (token);
+    if (!a) return false;
+    out = {};
+    out.account = a->name;
+    switch (a->role) {
+    case Role::system:
+        out.any = true;
+        break;
+    case Role::zone:
+        for (unsigned area : a->areas)
+            out.ranges.emplace_back (Nodeid (area, 1), Nodeid (area, 1023));
+        break;
+    case Role::user:
+        for (const AddressRange &r : a->ranges)
+            out.ranges.emplace_back (r.first, r.last);
+        break;
+    }
+    return true;
+}
+
+std::string Server::fingerprint () const
+{
+    return tls_ ? tls_->fingerprint () : std::string ();
 }
 
 void Server::run (Socket &listener, bool secure)
@@ -908,9 +1026,18 @@ void Server::run (Socket &listener, bool secure)
 void Server::handle (Socket conn, bool secure)
 {
     set_timeouts (conn.fd ());
-    std::unique_ptr<Stream> io = secure ? tls_->accept (conn.fd ())
-                                        : plain_stream (conn.fd ());
-    if (!io) return;
+    std::unique_ptr<Stream> io;
+    if (secure) {
+        std::unique_ptr<tls::Session> s = tls_->handshake (conn.fd ());
+        if (!s) return;
+        if (s->alpn () == tls::multinet_alpn) {
+            hand_to_multinet (std::move (conn), std::move (s));
+            return;
+        }
+        io = tls_stream (std::move (s));
+    } else {
+        io = plain_stream (conn.fd ());
+    }
 
     // Read the headers, then as much body as they say there is.
     constexpr std::size_t max_head = 32 * 1024, max_body = 64 * 1024;
@@ -955,6 +1082,9 @@ void Server::handle (Socket conn, bool secure)
             at = e + 2;
         }
     }
+    // Through a Cloudflare tunnel every visitor comes from the loopback:
+    // the throttle, the home network test and the log want the visitor.
+    req->peer = client_address (req->peer, req->header ("cf-connecting-ip"));
     if (head_end != std::string::npos) {
         std::size_t want = 0;
         try { want = std::stoul (req->header ("content-length")); } catch (...) {}
@@ -1015,8 +1145,11 @@ Response Server::serve (const Request &req)
     Response r;
     std::string path = req.path;
     const bool config_path = path == "/config" || path.rfind ("/config/", 0) == 0
+                          || path == "/accounts" || path == "/invite"
                           || path == "/login" || path == "/logout";
     if (config_path) return config (req);
+    Session *who = nullptr;
+    if (auto gate = sign_in_gate (req, who)) return std::move (*gate);
 
     if (!req.method.empty () && req.method != "GET" && req.method != "HEAD") {
         r.status = 400;
@@ -1025,7 +1158,7 @@ Response Server::serve (const Request &req)
     }
 
     if (path.empty () || path == "/") {
-        r.body = index_page ();
+        r.body = index_page (who);
         return r;
     }
     if (!path.empty () && path[0] == '/') path.erase (0, 1);
@@ -1036,22 +1169,22 @@ Response Server::serve (const Request &req)
         if (want == i.slug) info = i.code;
 
     if (path == "files") {
-        r.body = files_page ();
+        r.body = files_page (who);
         return r;
     }
     for (const PageDef &pd : pages) {
         if (path != pd.slug) continue;
-        r.body = entity_page (pd.kind, info, !req.param ("all").empty ());
+        r.body = entity_page (pd.kind, info, !req.param ("all").empty (), who);
         return r;
     }
 
     r.status = 404;
     r.body = message_page ("Not found", "no such page",
-                           site_head (node_, nullptr));
+                           site_head (node_, nullptr, true, who));
     return r;
 }
 
-std::string Server::index_page () const
+std::string Server::index_page (const Session *who) const
 {
     static const char *const blurbs[] = {
         "Names, reachability and routes",
@@ -1111,6 +1244,8 @@ std::string Server::index_page () const
                 ? node_->routing ()->lan_circuit (name) : nullptr;
             if (!adj.empty ()) {
                 b += escape (adj);
+                if (std::string acct = tls_account (node_, name); !acct.empty ())
+                    b += " <span class=\"none\">\xc2\xb7 account " + escape (acct) + "</span>";
             } else if (lan) {
                 std::size_t n = lan->adjacency_count ();
                 if (n == 0) {
@@ -1143,11 +1278,11 @@ std::string Server::index_page () const
          "directories and who may use them</span></a>\n";
     b += "</div>\n";
     return page (node_ ? node_->name () + " \xc2\xb7 Overview" : "DECnet",
-                 site_head (node_, ""), b);
+                 site_head (node_, "", true, who), b);
 }
 
 std::string Server::entity_page (std::uint8_t kind, unsigned info,
-                                 bool all) const
+                                 bool all, const Session *who) const
 {
     const PageDef *pd = nullptr;
     for (const PageDef &d : pages) if (d.kind == kind) pd = &d;
@@ -1155,7 +1290,7 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
 
     // The header with this entity's tab marked, then a toolbar: the
     // title and the information levels, the current one marked.
-    const std::string nav = site_head (node_, pd->slug);
+    const std::string nav = site_head (node_, pd->slug, true, who);
     const std::string title = (node_ ? node_->name () + " \xc2\xb7 " : std::string ())
                             + pd->title;
     std::string toolbar = "<div class=\"toolbar\"><h1>";
@@ -1282,6 +1417,14 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
                 b += breaks (escape (v));
                 b += "</td></tr>\n";
             }
+            // A Multinet over TLS caller: whose token it gave.  Not a NICE
+            // parameter, so NCP does not show it; the page does.
+            if (kind == nice::Entity::circuit && !counters) {
+                std::string cn = rep->entity.str ();
+                if (auto eq = cn.find (" = "); eq != std::string::npos) cn.erase (0, eq + 3);
+                if (std::string acct = tls_account (node_, cn); !acct.empty ())
+                    b += "<tr><th>Account</th><td>" + escape (acct) + "</td></tr>\n";
+            }
             b += "</table></section>\n";
         }
     }
@@ -1321,9 +1464,9 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
     return page (title, nav, b);
 }
 
-std::string Server::files_page () const
+std::string Server::files_page (const Session *who) const
 {
-    const std::string head = site_head (node_, "files");
+    const std::string head = site_head (node_, "files", true, who);
     const std::string title = (node_ ? node_->name () + " \xc2\xb7 " : std::string ())
                             + "Files";
     std::string b = "<div class=\"toolbar\"><h1>File access</h1></div>\n";

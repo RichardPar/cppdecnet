@@ -1,6 +1,7 @@
 // src/main/main.cc -- the decnetd entry point.  Port of main.py.
 
 #include "decnet/common/logging.h"
+#include "decnet/common/tls.h"
 #include "decnet/config.h"
 #include "decnet/liveconfig.h"
 #include "decnet/node.h"
@@ -59,6 +60,8 @@ void usage (const char *argv0)
         "  -e, --log-file FILE     log to FILE instead of stderr\n"
         "  -V, --version           print the version and exit\n"
         "      --fetch-nodes       refresh the node name caches and exit\n"
+        "      --tls-fingerprint   print this node's key fingerprint, for\n"
+        "                          Multinet over TLS, and exit\n"
         "  -h, --help              print this message\n",
         argv0);
 }
@@ -69,6 +72,7 @@ int main (int argc, char **argv)
 {
     std::vector<std::string> config_files;
     bool fetch_nodes = false;
+    bool fingerprint = false;
     std::string log_file;
 
     for (int i = 1; i < argc; ++i) {
@@ -95,6 +99,7 @@ int main (int argc, char **argv)
         }
         else if (a == "-e" || a == "--log-file") log_file = next ("--log-file");
         else if (a == "--fetch-nodes") fetch_nodes = true;
+        else if (a == "--tls-fingerprint") fingerprint = true;
         else if (!a.empty () && a[0] == '-') {
             std::fprintf (stderr, "%s: unknown option %s\n", argv[0], a.c_str ());
             usage (argv[0]);
@@ -123,6 +128,23 @@ int main (int argc, char **argv)
         decnet::Config cfg = decnet::Config::from_file (config_files.front ());
         if (config_files.size () > 1)
             DN_WARN ("only the first configuration file is used so far");
+
+        if (fingerprint) {
+            // The certificate the HTTPS pages use, made now if there is none
+            // yet: what the other end of a TLS circuit gives as --tls-peer.
+            std::string cert, key, why;
+            std::string name = cfg.node_name ().empty () ? "cppdecnet" : cfg.node_name ();
+            why = decnet::tls::identity (cfg.https_cert (), cfg.https_key (),
+                                         cfg.state_dir (), name, cert, key);
+            std::string fp;
+            if (why.empty ()) fp = decnet::tls::key_fingerprint (cert, why);
+            if (fp.empty ()) {
+                std::fprintf (stderr, "%s: %s\n", argv[0], why.c_str ());
+                return 1;
+            }
+            std::printf ("%s\n", fp.c_str ());
+            return 0;
+        }
 
         if (fetch_nodes) {
             // Refresh the caches and stop, so this can be run from cron or

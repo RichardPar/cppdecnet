@@ -1,15 +1,19 @@
-// src/http/webconfig.cc -- the web configuration pages.
+// src/http/webconfig.cc -- the web configuration pages, and the sign-in
+// in front of every page.
 //
-// /login, /logout, and everything under /config.  Served only over HTTPS;
-// a plain HTTP request is sent there.  Every page needs a signed-in
-// account, except the login page and, while there is no account at all,
-// the page that makes the first admin, which only a browser on the home
-// network gets.
+// /login, /logout, /invite, /accounts and everything under /config.
+// Served only over HTTPS; a plain HTTP request is sent there.  Every page,
+// the monitoring pages too (sign_in_gate), needs a signed-in account,
+// except the login page, an invite's page (for whoever has its code) and,
+// while there is no account at all, the page that makes the first admin,
+// which only a browser on the home network gets.
 //
 // Forms are plain HTML posts, no scripts.  Each carries the session's form
 // token, and a post whose Origin is another site is refused, so a page
-// elsewhere cannot make a signed-in browser change things.  A viewer may
-// look; only an admin may change anything other than their own password.
+// elsewhere cannot make a signed-in browser change things.  Everyone may
+// look.  A system account may change anything; a zone admin the names in
+// its areas and the users there; a user the names in its ranges (see
+// auth.h).  Anyone may change their own password.
 
 #include "decnet/http/server.h"
 
@@ -20,7 +24,9 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/tls.h"
 #include "decnet/liveconfig.h"
-#include "decnet/dhcp.h"
+#include "decnet/dhcp.h"         // empty without DN_WITH_DECDHCP
+#include "decnet/mop/autoconfig.h"  // empty without DN_WITH_MOPAUTO
+#include "decnet/mop/mop.h"
 #include "decnet/node.h"
 #include "decnet/routing/lan.h"
 #include "decnet/routing/ptp.h"
@@ -29,6 +35,7 @@
 #include "pages.h"
 
 #include <algorithm>
+#include <ctime>
 #include <filesystem>
 #include <set>
 
@@ -43,17 +50,21 @@ constexpr const char *cookie_name = "dnsession";
 struct Section {
     const char *slug;
     const char *title;
-    bool        admin_only;
+    Role        least;          // to see it
 };
 
 constexpr Section sections[] = {
-    { "",         "Overview",  false },
-    { "nodes",    "Nodes",     false },
-    { "circuits", "Circuits",  false },
-    { "shares",   "Shares",    false },
-    { "dhcp",     "DECDHCP",   false },
-    { "accounts", "Accounts",  true  },
-    { "password", "Password",  false },
+    { "",         "Overview",  Role::user },
+    { "nodes",    "Nodes",     Role::user },
+    { "circuits", "Circuits",  Role::user },
+    { "shares",   "Shares",    Role::user },
+#ifdef DN_WITH_DECDHCP
+    { "dhcp",     "DECDHCP",   Role::user },
+#endif
+#ifdef DN_WITH_MOPAUTO
+    { "mop",      "MOP",       Role::user },
+#endif
+    { "password", "Password",  Role::user },
 };
 
 // The Host header, if it is a plain host[:port], without the port.
@@ -124,6 +135,202 @@ std::string notice (const std::string &note, const std::string &error)
     return h;
 }
 
+// The Multinet over TLS circuit line a token was just made for, once: a
+// box to select and copy (the pages have no scripts, so no Copy button).
+std::string connect_box (Session *s)
+{
+    if (!s || s->connect_line.empty ()) return {};
+    std::string line = std::move (s->connect_line);
+    s->connect_line.clear ();
+    return "<div class=\"flash ok\"><p>The other node's circuit line, ready to copy.  "
+           "Paste it into that node's Circuits page (Add a circuit, Paste a line), or "
+           "into its configuration file as it is.  It holds the token, so keep it "
+           "secret; it is not shown again.</p>"
+           "<textarea class=\"mono copy\" rows=\"3\" readonly spellcheck=\"false\" "
+           "aria-label=\"Circuit line\">" + escape (line) + "</textarea></div>\n";
+}
+
+// The address this site was reached at, host and port, as the browser
+// asked for it (behind a tunnel, the public name, with no port): for a link
+// to send to someone else.
+std::string site_of (const Request &req)
+{
+    std::string h = req.header ("host");
+    for (char c : h)
+        if (!std::isalnum (static_cast<unsigned char> (c))
+            && c != '.' && c != '-' && c != ':' && c != '[' && c != ']')
+            return "localhost";
+    return h.empty () ? std::string ("localhost") : h;
+}
+
+// The link to an invite just made, once, to copy and send.
+std::string invite_box (Session *s)
+{
+    if (!s || s->invite_link.empty ()) return {};
+    std::string link = std::move (s->invite_link);
+    s->invite_link.clear ();
+    return "<div class=\"flash ok\"><p>The invite link, ready to copy and send.  "
+           "Whoever opens it chooses an account name and password, and gets the "
+           "role and allocation it says, once.  It works until it expires, is used "
+           "or is cancelled below; it is not shown again.</p>"
+           "<textarea class=\"mono copy\" rows=\"2\" readonly spellcheck=\"false\" "
+           "aria-label=\"Invite link\">" + escape (link) + "</textarea></div>\n";
+}
+
+// A time as a date for the pages: "17 Dec 2026 21:30 UTC".
+std::string when_text (long long t)
+{
+    std::time_t tt = static_cast<std::time_t> (t);
+    std::tm tm {};
+#ifdef _WIN32
+    gmtime_s (&tm, &tt);
+#else
+    gmtime_r (&tt, &tm);
+#endif
+    char buf[40];
+    std::strftime (buf, sizeof buf, "%d %b %Y %H:%M UTC", &tm);
+    return buf;
+}
+
+// How long an invite lasts: the choices on the forms, in seconds.
+struct Lifetime { const char *value; const char *title; long long seconds; };
+constexpr Lifetime lifetimes[] = {
+    { "1h",  "1 hour",  3600 },
+    { "1d",  "1 day",   24 * 3600 },
+    { "3d",  "3 days",  3 * 24 * 3600 },
+    { "7d",  "7 days",  7 * 24 * 3600 },
+    { "30d", "30 days", 30 * 24 * 3600 },
+};
+
+std::string expiry_select ()
+{
+    std::string h = "<label><span>Expires after</span><select name=\"expires\">";
+    for (const Lifetime &l : lifetimes) {
+        h += "<option value=\"";
+        h += l.value;
+        h += "\"";
+        if (l.seconds == WebAccounts::invite_life) h += " selected";
+        h += ">";
+        h += l.title;
+        h += "</option>";
+    }
+    return h + "</select></label>";
+}
+
+// The lifetime a form chose, in seconds; 0 if none of them.  Nothing
+// chosen is the usual seven days.
+long long chosen_lifetime (const std::string &v)
+{
+    if (v.empty ()) return WebAccounts::invite_life;
+    for (const Lifetime &l : lifetimes)
+        if (v == l.value) return l.seconds;
+    return 0;
+}
+
+// What an account with this role and allocation may do, in a sentence.
+std::string what_role_gives (const WebAccount &a)
+{
+    switch (a.role) {
+    case Role::system:
+        return "a <b>System</b> account: it may change everything on this node, "
+               "and every account";
+    case Role::zone:
+        return "a <b>Zone admin</b> for area" + std::string (a.areas.size () == 1 ? " " : "s ")
+             + "<b>" + escape (a.allocation ()) + "</b>: it may name the nodes there, "
+               "and invite and look after the users there";
+    case Role::user:
+        return "a <b>User</b> for <b>" + escape (a.allocation ()) + "</b>: it may name "
+               "the nodes in that range, and connect a cppdecnet node of its own, with "
+               "an address there, to this one by Multinet over TLS";
+    }
+    return {};
+}
+
+// A circuit line as shown on the page: the value of --token hidden.
+std::string hide_token (std::string line)
+{
+    const std::string opt = "--token";
+    for (std::size_t at = line.find (opt); at != std::string::npos;
+         at = line.find (opt, at + opt.size ())) {
+        std::size_t v = line.find_first_not_of (" \t=", at + opt.size ());
+        if (v == std::string::npos || v == at + opt.size ()) continue;
+        std::size_t e = line.find_first_of (" \t", v);
+        if (e == std::string::npos) e = line.size ();
+        line.replace (v, e - v, e - v > 4 ? line.substr (v, 4) + "\xe2\x80\xa6"
+                                          : std::string ("\xe2\x80\xa6"));
+    }
+    return line;
+}
+
+// A circuit line pasted in: one line, without a leading "circuit", however
+// it was broken (a "\" at a line's end continues it, as in a shell).
+std::string pasted_line (const std::string &text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size (); ++i) {
+        char c = text[i];
+        if (c == '\\') {
+            std::size_t j = text.find_first_not_of (" \t", i + 1);
+            if (j == std::string::npos || text[j] == '\r' || text[j] == '\n') c = ' ';
+        }
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c == ' ' && (out.empty () || out.back () == ' ')) continue;
+        out += c;
+    }
+    while (!out.empty () && out.back () == ' ') out.pop_back ();
+    if (out.size () > 8 && out.compare (0, 8, "circuit ") == 0) out.erase (0, 8);
+    return out;
+}
+
+// Where to go after signing in: a page of this site, from the login
+// form's "next" field.  Anything else (another site, "//host", a header
+// smuggled in) goes to the overview.
+std::string after_login (const std::string &next)
+{
+    if (next.size () < 2 || next[0] != '/' || next[1] == '/'
+        || next[1] == '\\')
+        return "/";
+    for (char c : next)
+        if (static_cast<unsigned char> (c) < 0x20 || c == 0x7f || c == '\\')
+            return "/";
+    if (next == "/login" || next == "/logout" || next.rfind ("/login?", 0) == 0)
+        return "/";
+    return next;
+}
+
+// Escape s for a query string.
+std::string url_encode (const std::string &s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (char ch : s) {
+        auto c = static_cast<unsigned char> (ch);
+        if (std::isalnum (c) || c == '-' || c == '_' || c == '.' || c == '~'
+            || c == '/') {
+            out += static_cast<char> (c);
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+// s without the spaces round it.
+std::string trim (const std::string &s)
+{
+    auto a = s.find_first_not_of (" \t");
+    if (a == std::string::npos) return {};
+    return s.substr (a, s.find_last_not_of (" \t") - a + 1);
+}
+
+// The path and query the request asked for.
+std::string target_of (const Request &req)
+{
+    return req.query.empty () ? req.path : req.path + "?" + req.query;
+}
+
 // Subdirectories of root, one level down, for the share user form.
 std::vector<std::string> share_dirs (const std::string &root)
 {
@@ -150,8 +357,70 @@ bool Server::can_set_up (const Request &req) const
         && on_home_network (req.peer, node_->config ().setup_from ());
 }
 
+std::string Server::may_name (const WebAccount &who, Nodeid id) const
+{
+    if (who.role == Role::system) return {};
+    if (node_ && id == node_->nicenode ().id)
+        return "this node's own name needs a system account";
+    if (!who.covers (id)) return id.str () + " is outside your allocation";
+    return {};
+}
+
+Session *Server::signed_in (const Request &req)
+{
+    if (!sessions_ || !accounts_) return nullptr;
+    Session *s = sessions_->find (req.cookie (cookie_name));
+    // An account that has gone, or changed role, takes its session with it.
+    if (s) {
+        const WebAccount *a = accounts_->find (s->user);
+        if (!a) { sessions_->close (s->token); s = nullptr; }
+        else { s->role = a->role; s->allocation = a->allocation (); }
+    }
+    return s;
+}
+
+std::optional<Response> Server::sign_in_gate (const Request &req, Session *&who)
+{
+    who = nullptr;
+    // No HTTPS configured: nowhere to sign in safely, so the pages are
+    // open, as --https-port 0 asks.
+    if (!https_port_) return std::nullopt;
+
+    const std::string head = site_head (node_, nullptr, false);
+    if (!tls_ || !accounts_ || !sessions_) {
+        // HTTPS was asked for and is not working: show nothing rather than
+        // fall back to pages anyone could read.
+        Response r;
+        r.status = 503;
+        r.body = message_page ("Unavailable", tls_available ()
+            ? "HTTPS could not be started, so the pages, which need a "
+              "sign-in, are not served; see the log"
+            : "this decnetd was built without OpenSSL, so it cannot offer "
+              "the sign-in the pages need; build it with OpenSSL, or give "
+              "the http line --https-port 0 to serve them to anyone", head);
+        return r;
+    }
+    if (!req.secure)
+        return Response::redirect ("https://" + host_of (req) + ":"
+                                   + std::to_string (https_port_)
+                                   + target_of (req));
+    if (accounts_->empty ()) return Response::redirect ("/config/setup");
+    if ((who = signed_in (req))) return std::nullopt;
+    std::string to = "/login";
+    if (target_of (req) != "/") to += "?next=" + url_encode (target_of (req));
+    return Response::redirect (to);
+}
+
 Response Server::config (const Request &req)
 {
+    // The accounts were a configuration section, and are a page of their
+    // own now: old links still get there.
+    if (req.path == "/config/accounts") {
+        if (req.method != "POST") return Response::redirect ("/accounts");
+        Request moved = req;
+        moved.path = "/accounts";
+        return config (moved);
+    }
     const std::string head = site_head (node_, "config");
     if (!node_ || !node_->config ().web_config ())
         return Response { 404, "text/html; charset=utf-8",
@@ -171,7 +440,7 @@ Response Server::config (const Request &req)
         // Never over plain HTTP: the password and the session would cross
         // the network in the clear.
         std::string to = "https://" + host_of (req) + ":"
-                       + std::to_string (https_port_) + req.path;
+                       + std::to_string (https_port_) + target_of (req);
         return Response::redirect (to);
     }
 
@@ -200,7 +469,7 @@ Response Server::config (const Request &req)
         if (!can_set_up (req)) {
             Response r;
             r.status = 403;
-            r.body = message_page ("Configuration", "there is no admin account "
+            r.body = message_page ("Configuration", "there is no system account "
                 "yet; the first one can be made only from a browser on this "
                 "node's home network", head);
             return r;
@@ -209,9 +478,9 @@ Response Server::config (const Request &req)
         std::string name = req.form ("name"), pw = req.form ("password");
         if (pw != req.form ("password2"))
             return setup_page (req, "the two passwords are not the same");
-        if (std::string why = accounts_->add (name, pw, Role::admin); !why.empty ())
+        if (std::string why = accounts_->add (name, pw, Role::system); !why.empty ())
             return setup_page (req, why);
-        DN_WARN ("web configuration: first admin account {} made from {}",
+        DN_WARN ("web configuration: first system account {} made from {}",
                  name, req.peer);
         const Session &s = sessions_->open (*accounts_->find (name));
         Response r = Response::redirect ("/config");
@@ -219,21 +488,21 @@ Response Server::config (const Request &req)
         return r;
     }
 
-    Session *s = sessions_->find (req.cookie (cookie_name));
-    // An account that has gone, or changed role, takes its session with it.
-    if (s) {
-        const WebAccount *a = accounts_->find (s->user);
-        if (!a) { sessions_->close (s->token); s = nullptr; }
-        else s->role = a->role;
-    }
+    if (req.path == "/invite") return invite (req);
+
+    Session *s = signed_in (req);
 
     if (req.path == "/login") {
-        if (s) return Response::redirect ("/config");
+        const std::string next = after_login (post ? req.form ("next")
+                                                   : req.param ("next"));
+        if (s) return Response::redirect (next);
         if (!post) return login_page (req);
-        // By address: a browser uses a new port for every connection.
+        // By address and account: a browser uses a new port for every
+        // connection, and many people may share an address.
         std::string addr = req.peer;
         if (auto c = addr.rfind (':'); c != std::string::npos) addr.erase (c);
-        if (!throttle_->allowed (addr)) {
+        const std::string account = req.form ("name");
+        if (!throttle_->allowed (addr, account)) {
             Response r = login_page (req, "too many failed logins; try again "
                                           "in a few minutes");
             r.status = 429;
@@ -241,20 +510,20 @@ Response Server::config (const Request &req)
         }
         auto who = accounts_->check (req.form ("name"), req.form ("password"));
         if (!who) {
-            throttle_->failed (addr);
+            throttle_->failed (addr, account);
             DN_INFO ("web configuration: failed login for \"{}\" from {}",
                      req.form ("name"), req.peer);
             return login_page (req, "that name and password are not right");
         }
-        throttle_->succeeded (addr);
+        throttle_->succeeded (addr, account);
         DN_INFO ("web configuration: {} signed in from {}", who->name, req.peer);
         const Session &ns = sessions_->open (*who);
-        Response r = Response::redirect ("/config");
+        Response r = Response::redirect (next);
         r.headers.push_back ({ "Set-Cookie", session_cookie (ns.token) });
         return r;
     }
 
-    if (!s) return Response::redirect ("/login");
+    if (!s) return Response::redirect ("/login?next=" + url_encode (target_of (req)));
 
     if (post && !same_secret (req.form ("csrf"), s->csrf)) {
         Response r;
@@ -268,7 +537,7 @@ Response Server::config (const Request &req)
         if (!post) return Response::redirect ("/config");
         DN_INFO ("web configuration: {} signed out", s->user);
         sessions_->close (s->token);
-        Response r = Response::redirect ("/");
+        Response r = Response::redirect ("/login");
         r.headers.push_back ({ "Set-Cookie", session_cookie ({}, true) });
         return r;
     }
@@ -279,6 +548,7 @@ Response Server::config (const Request &req)
     std::string note = std::move (s->note), error = std::move (s->error);
     s->note.clear ();
     s->error.clear ();
+    if (req.path == "/accounts") return accounts_page (req, s, note, error);
     return config_page (req, s, note, error);
 }
 
@@ -286,27 +556,30 @@ Response Server::config (const Request &req)
 
 Response Server::login_page (const Request &req, const std::string &error)
 {
+    const std::string next = after_login (req.method == "POST" ? req.form ("next")
+                                                             : req.param ("next"));
     std::string b = "<div class=\"narrow\"><h1>Sign in</h1>\n" + notice ({}, error)
         + "<div class=\"card pad\"><form method=\"post\" action=\"/login\" "
           "class=\"stack\">"
+        + "<input type=\"hidden\" name=\"next\" value=\"" + escape (next) + "\">"
         + input ("name", "Account", "text", req.form ("name"),
                  "autocomplete=\"username\" autofocus required")
         + input ("password", "Password", "password", {},
                  "autocomplete=\"current-password\" required")
-        + "<button class=\"btn\">Sign in</button></form></div>"
-          "<p class=\"none small\">The monitoring pages need no account.</p></div>\n";
+        + "<button class=\"btn\">Sign in</button></form></div></div>\n";
     Response r;
-    r.body = page (node_->name () + " \xc2\xb7 Sign in", site_head (node_, "config"), b);
+    r.body = page (node_->name () + " \xc2\xb7 Sign in",
+                   site_head (node_, nullptr, false), b);
     return r;
 }
 
 Response Server::setup_page (const Request &req, const std::string &error)
 {
-    std::string b = "<div class=\"narrow\"><h1>First admin account</h1>\n"
+    std::string b = "<div class=\"narrow\"><h1>First system account</h1>\n"
         + notice ({}, error)
         + "<div class=\"card pad\"><p>There is no account for the configuration "
-          "pages yet.  Make the first admin account now; it can then add "
-          "others.  This page is offered only while there is no account, and "
+          "pages yet.  Make the first system account now: it may change "
+          "everything, and add zone admins and users.  This page is offered only while there is no account, and "
           "only to a browser on this node's home network.</p>"
           "<form method=\"post\" action=\"/config/setup\" class=\"stack\">"
         + input ("name", "Account name", "text", req.form ("name"),
@@ -317,7 +590,92 @@ Response Server::setup_page (const Request &req, const std::string &error)
                  "autocomplete=\"new-password\" required")
         + "<button class=\"btn\">Make the account</button></form></div></div>\n";
     Response r;
-    r.body = page (node_->name () + " \xc2\xb7 Setup", site_head (node_, "config"), b);
+    r.body = page (node_->name () + " \xc2\xb7 Setup",
+                   site_head (node_, nullptr, false), b);
+    return r;
+}
+
+// ------------------------------------------------------------- invites
+
+Response Server::invite (const Request &req)
+{
+    const bool post = req.method == "POST";
+    const std::string code = post ? req.form ("code") : req.param ("c");
+    const std::string head = site_head (node_, nullptr, false);
+    // Codes are not guessable, but a stream of wrong ones is held back as
+    // failed logins are, by address.
+    std::string addr = req.peer;
+    if (auto c = addr.rfind (':'); c != std::string::npos) addr.erase (c);
+    const std::string key = "(invite)";
+    if (!throttle_->allowed (addr, key)) {
+        Response r;
+        r.status = 429;
+        r.body = message_page ("Invite", "too many invites that were not right; "
+                               "try again in a few minutes", head);
+        return r;
+    }
+    auto inv = accounts_->find_invite (code);
+    if (!inv) {
+        if (!code.empty ()) throttle_->failed (addr, key);
+        Response r;
+        r.status = 404;
+        r.body = message_page ("Invite", "that invite is not recognised: it may have "
+                               "been used, cancelled or have expired.  Ask whoever "
+                               "sent it for a new one", head);
+        return r;
+    }
+    if (!post) return invite_page (req, *inv, code);
+
+    if (req.form ("password") != req.form ("password2"))
+        return invite_page (req, *inv, code, "the two passwords are not the same");
+    std::string name = trim (req.form ("name")), token;
+    if (std::string why = accounts_->accept_invite (code, name, req.form ("password"), &token);
+        !why.empty ())
+        return invite_page (req, *inv, code, why);
+    throttle_->succeeded (addr, key);
+    name = WebAccounts::normal (name);
+    DN_INFO ("web configuration: {} joined from {}, by {}'s invite", name, req.peer, inv->by);
+
+    // Signed in as the new account, whoever was before.
+    const Session &made = sessions_->open (*accounts_->find (name));
+    if (Session *ns = sessions_->find (made.token)) {
+        ns->note = "Welcome, " + name + ".  Your account is ready.";
+        if (!token.empty ()) {
+            ns->note += "  Its Multinet token, shown only now: " + token + ".";
+            if (tls_)
+                ns->connect_line = "circuit HUB Multinet " + host_of (req) + ":"
+                    + std::to_string (https_port_) + ":connect --tls --tls-peer "
+                    + tls_->fingerprint () + " --token " + token;
+        }
+    }
+    Response r = Response::redirect ("/config");
+    r.headers.push_back ({ "Set-Cookie", session_cookie (made.token) });
+    return r;
+}
+
+Response Server::invite_page (const Request &req, const Invite &inv,
+                              const std::string &code, const std::string &error)
+{
+    const std::string node = node_->name ();
+    std::string b = "<div class=\"narrow\"><h1>Join " + escape (node) + "</h1>\n"
+        + notice ({}, error)
+        + "<div class=\"card pad\"><p>" + escape (inv.by) + " has invited you to an "
+          "account on " + escape (node) + "'s pages.  It will be "
+        + what_role_gives (inv.as_account ()) + ".</p>"
+          "<p class=\"none small\">Choose a name and a password for it.  The invite "
+          "works once, until " + when_text (inv.expires) + ".</p>"
+          "<form method=\"post\" action=\"/invite\" class=\"stack\">"
+          "<input type=\"hidden\" name=\"code\" value=\"" + escape (code) + "\">"
+        + input ("name", "Account name", "text",
+                 req.method == "POST" ? req.form ("name") : inv.name,
+                 "autocomplete=\"username\" maxlength=\"16\" autofocus required")
+        + input ("password", "Password (8 or more characters)", "password", {},
+                 "autocomplete=\"new-password\" required")
+        + input ("password2", "Password again", "password", {},
+                 "autocomplete=\"new-password\" required")
+        + "<button class=\"btn\">Make my account</button></form></div></div>\n";
+    Response r;
+    r.body = page (node + " \xc2\xb7 Invite", site_head (node_, nullptr, false), b);
     return r;
 }
 
@@ -329,30 +687,32 @@ Response Server::config_page (const Request &req, Session *s,
     std::string slug = req.path == "/config" ? "" : req.path.substr (8);
     const Section *sec = nullptr;
     for (const Section &x : sections) if (slug == x.slug) sec = &x;
-    const std::string head = site_head (node_, "config");
+    const std::string head = site_head (node_, "config", true, s);
     if (!sec) {
         Response r;
         r.status = 404;
         r.body = message_page ("Not found", "no such configuration page", head);
         return r;
     }
-    const bool admin = s->role == Role::admin;
+    // admin: a system account, the only one that may change what is not
+    // a node's name or an account.
+    const bool admin = s->role == Role::system;
+    const WebAccount *acct = accounts_->find (s->user);
     const std::string here = req.path;
-    if (sec->admin_only && !admin) {
-        s->error = "only an admin account can see that";
+    if (s->role < sec->least) {
+        s->error = "only a zone admin or system account can see that";
         return Response::redirect ("/config");
     }
 
-    // The toolbar: the title, who is signed in, and the sections.
-    std::string b = "<div class=\"toolbar\"><h1>Configuration</h1>"
-        "<div class=\"who\">" + escape (s->user) + " <span class=\"badge "
-        + (admin ? "warn" : "") + "\">" + role_name (s->role) + "</span>"
-        + form_open ("/logout", "logout", s, "inline")
-        + "<button class=\"btn ghost\">Sign out</button></form></div></div>\n"
+    // The toolbar: the title and the sections.  Who is signed in, and
+    // the way out, are in the header, as on every page.
+    std::string b = "<div class=\"toolbar\"><h1>Configuration</h1></div>\n"
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
-        if (x.admin_only && !admin) continue;
+        if (s->role < x.least) continue;
+#ifdef DN_WITH_DECDHCP
         if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
+#endif
         b += "<a href=\"/config";
         if (*x.slug) { b += "/"; b += x.slug; }
         b += "\"";
@@ -361,11 +721,23 @@ Response Server::config_page (const Request &req, Session *s,
         b += x.title;
         b += "</a>";
     }
-    b += "</div>\n" + notice (note, error);
-    if (!admin && sec->slug != std::string ("password"))
-        b += "<p class=\"none\">You can look; changes need an admin account.</p>\n";
-
+    b += "</div>\n" + notice (note, error) + connect_box (s);
     const std::string section = sec->slug;
+    // What this account may change here, when that is not everything.
+    const std::string scope = acct ? acct->allocation () : std::string ();
+    if (!admin && section == "nodes") {
+        b += "<p class=\"none\">"
+           + std::string (scope.empty ()
+                 ? "You have no allocation yet, so you can look but not change names; "
+                   "ask a zone admin or system account for one."
+                 : s->role == Role::zone
+                 ? "You can change the names of nodes in area" + std::string (
+                       acct->areas.size () == 1 ? " " : "s ") + escape (scope) + "."
+                 : "You can change the names of nodes in " + escape (scope) + ".")
+           + "</p>\n";
+    } else if (!admin && section != "password") {
+        b += "<p class=\"none\">You can look; changes here need a system account.</p>\n";
+    }
 
     if (section.empty ()) {
         // ------------------------------------------------------ overview
@@ -388,7 +760,10 @@ Response Server::config_page (const Request &req, Session *s,
                + std::to_string (live_->removed_circuits ().size ()) + " removed</td></tr>";
         }
         b += "<tr><th>Share users</th><td>" + escape (live_->users_path ())
-           + "</td></tr><tr><th>Accounts</th><td>" + std::to_string (accounts_->all ().size ())
+           + "</td></tr><tr><th>Accounts</th><td>"
+           + (s->role >= Role::zone
+                ? "<a href=\"/accounts\">" + std::to_string (accounts_->all ().size ()) + "</a>"
+                : std::to_string (accounts_->all ().size ()))
            + "</td></tr></table></section>\n";
         b += "<section class=\"card\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">Waiting for</span>Restart</h2>";
@@ -411,7 +786,7 @@ Response Server::config_page (const Request &req, Session *s,
         b += "</section>\n</div>\n";
     } else if (section == "nodes") {
         // --------------------------------------------------------- nodes
-        if (admin)
+        if (admin || (acct && !scope.empty ()))
             b += "<section class=\"card pad\"><h2 class=\"entity\">Set a name</h2>"
                + form_open (here, "set", s)
                + input ("address", "Address", "text", {}, "placeholder=\"29.151\" required")
@@ -430,7 +805,7 @@ Response Server::config_page (const Request &req, Session *s,
             for (const auto &[id, name] : live_->node_names ()) {
                 std::string addr = Nodeid (id).str ();
                 b += "<tr><td>" + escape (addr) + "</td><td>" + escape (name) + "</td><td>";
-                if (admin)
+                if (acct && may_name (*acct, Nodeid (id)).empty ())
                     b += form_open (here, "remove", s, "inline")
                        + "<input type=\"hidden\" name=\"address\" value=\"" + escape (addr)
                        + "\"><button class=\"btn small ghost\">Remove name</button></form>";
@@ -464,9 +839,12 @@ Response Server::config_page (const Request &req, Session *s,
             bool running = node_->datalink () && node_->datalink ()->circuit (n);
             bool removed = live_->removed_circuits ().count (n) > 0;
             b += "<tr><td>" + escape (n) + "</td><td class=\"dir\">"
-               + (how.empty () ? std::string ("<span class=\"none\">a Multinet server's "
-                                              "connection</span>")
-                               : escape (how))
+               + (!how.empty () ? escape (hide_token (how))
+                  : !tls_account (node_, n).empty ()
+                      ? "<span class=\"none\">a Multinet over TLS connection, account</span> "
+                        + escape (tls_account (node_, n))
+                      : std::string ("<span class=\"none\">a Multinet server's "
+                                     "connection</span>"))
                + "</td><td>"
                + (origin.empty () ? badge ("connection") : badge (origin == "web" ? "web" : "file"))
                + "</td><td>"
@@ -497,7 +875,18 @@ Response Server::config_page (const Request &req, Session *s,
                  "<code>:listen</code>, <code>:server</code>, UDP), Ethernet "
                  "(<code>udp:</code>, <code>tap:</code>, <code>pcap:</code>, with "
                  "<code>--mop</code> if wanted) and DDCMP.  Removing a server line "
-                 "closes its connections too.</p></section>\n";
+                 "closes its connections too.</p></section>\n"
+                 "<section class=\"card wide pad\"><h2 class=\"entity\">Paste a line</h2>"
+               + form_open (here, "paste", s, "stack")
+               + "<label><span>Circuit line</span><textarea name=\"line\" class=\"mono\" "
+                 "rows=\"3\" spellcheck=\"false\" required placeholder=\"circuit HUB Multinet "
+                 "hub.example.org:443:connect --tls --tls-peer SHA256:... --token ...\">"
+                 "</textarea></label>"
+                 "<button class=\"btn\">Add</button></form>"
+                 "<p class=\"none small\">A whole circuit line, as a configuration file "
+                 "has it, with or without the word <code>circuit</code>: the line another "
+                 "cppdecnet node shows when you make a Multinet token there, for one.</p>"
+                 "</section>\n";
     } else if (section == "shares") {
         // -------------------------------------------------------- shares
         bool any = false;
@@ -571,6 +960,7 @@ Response Server::config_page (const Request &req, Session *s,
         }
         if (!any)
             b += "<div class=\"card\"><p class=\"none pad\">This node shares no files.</p></div>";
+#ifdef DN_WITH_DECDHCP
     } else if (section == "dhcp") {
         // ------------------------------------------------------- DECDHCP
         if (!dhcp_) {
@@ -735,7 +1125,7 @@ Response Server::config_page (const Request &req, Session *s,
                 const std::string addr = node_->nicenode ().id.str ();
                 const std::string area = std::to_string (barea);
                 const std::string who = escape (t.owner);
-                // The token as the steps show it: itself, for an admin.
+                // The token as the steps show it: itself, for a system account.
                 const bool can_see = admin && !t.token.empty ();
                 const std::string tok = can_see ? escape (t.token) : std::string ("TOKEN");
                 // The address the next system will get, for the examples.
@@ -766,7 +1156,7 @@ Response Server::config_page (const Request &req, Session *s,
                 if (can_see)
                     b += "<pre class=\"code token\">" + tok + "</pre>";
                 else if (!admin)
-                    b += "<p class=\"none\">Only an admin can see the token.</p>";
+                    b += "<p class=\"none\">Only a system account can see the token.</p>";
                 else
                     b += "<p class=\"none\">Not kept: this token was made before tokens "
                          "were kept.  Revoke it and make a new one to see it here.</p>";
@@ -909,41 +1299,117 @@ Response Server::config_page (const Request &req, Session *s,
                      "</div></section>\n";
             }
         }
-    } else if (section == "accounts") {
-        // ------------------------------------------------------ accounts
-        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-             "<span class=\"kind\">Web</span>Accounts</h2></div>"
-             "<table class=\"list\"><thead><tr><th>Account</th><th>Role</th>"
-             "<th>Change role</th><th>New password</th><th></th></tr></thead><tbody>";
-        for (const WebAccount &a : accounts_->all ()) {
-            Role flip = a.role == Role::admin ? Role::viewer : Role::admin;
-            b += "<tr><td>" + escape (a.name) + (a.name == s->user ? " <span class=\"none\">(you)</span>" : "")
-               + "</td><td>" + badge (role_name (a.role)) + "</td><td>"
-               + form_open (here, "role", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name) + "\">"
-                 "<input type=\"hidden\" name=\"role\" value=\"" + role_name (flip) + "\">"
-                 "<button class=\"btn small ghost\">Make " + role_name (flip) + "</button></form>"
-                 "</td><td>"
-               + form_open (here, "reset", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name) + "\">"
-                 "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
-                 "autocomplete=\"new-password\" required>"
-                 "<button class=\"btn small ghost\">Set</button></form></td><td>"
-               + form_open (here, "remove", s, "inline")
-               + "<input type=\"hidden\" name=\"name\" value=\"" + escape (a.name)
-               + "\"><button class=\"btn small danger\">Remove</button></form></td></tr>";
+#endif  // DN_WITH_DECDHCP
+#ifdef DN_WITH_MOPAUTO
+    } else if (section == "mop") {
+        // --------------------------------------------- MOP AUTOCONFIG
+        mop::AutoConfig *ac = node_->mop () ? node_->mop ()->autoconfig () : nullptr;
+        if (!ac) {
+            b += "<div class=\"card\"><p class=\"none pad\">MOP is not running on this "
+                 "node.</p></div>\n";
+        } else {
+            const mop::AutoConfigSettings &st = ac->settings ();
+            const long long now = mop::AutoConfig::clock ();
+            std::string circuits;
+            for (const mop::MopCircuit *c : node_->mop ()->circuits ())
+                circuits += (circuits.empty () ? "" : ", ") + c->name ();
+
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">MOP</span>AUTOCONFIG</h2><span class=\"meta\">"
+               + badge (st.enabled ? "Enabled" : "Disabled");
+            if (st.has_range ())
+                b += " " + std::to_string (ac->free_count (now)) + " of "
+                   + std::to_string (ac->range_size ()) + " free";
+            b += "</span></div><div class=\"pad\">"
+                 "<p>A station asks for the file <code>CONFIG_xxxx</code> by MOP load, "
+                 "<code>xxxx</code> being its present address as four hex digits "
+                 "(<code>CONFIG_74A0</code> is 29.160), or <code>CONFIG_FFFF</code> for "
+                 "none.  This node sends it the next free address in the range, leased "
+                 "to its MAC address; asking again with its address renews the lease.</p>";
+            if (circuits.empty ())
+                b += "<p class=\"flash bad\">No circuit has MOP on: give the Ethernet "
+                     "circuit <code>--mop</code>, or no station can ask.</p>";
+            else
+                b += "<p class=\"none small\">Answering on " + escape (circuits) + ".</p>";
+            if (admin) {
+                // The lease in its largest whole unit.
+                long long amount = 7;
+                std::string unit = "days";
+                if (st.lease) {
+                    if (st.lease % 86400 == 0) { amount = st.lease / 86400; unit = "days"; }
+                    else if (st.lease % 3600 == 0) { amount = st.lease / 3600; unit = "hours"; }
+                    else { amount = std::max (1LL, st.lease / 60); unit = "minutes"; }
+                }
+                auto unit_option = [&] (const char *u) {
+                    return std::string ("<option value=\"") + u + "\""
+                         + (unit == u ? " selected" : "") + ">" + u + "</option>";
+                };
+                b += form_open (here, "toggle", s, "inline")
+                   + "<button class=\"btn" + (st.enabled ? " danger" : "") + "\">"
+                   + (st.enabled ? "Disable" : "Enable") + " AUTOCONFIG</button></form>"
+                   + form_open (here, "settings", s)
+                   + input ("range", "Address range", "text",
+                            st.has_range () ? st.first.str () + "-" + st.last.str ()
+                                            : std::string (),
+                            "placeholder=\"29.160-29.199\" required")
+                   + "<label><span>Lease</span><select name=\"lease_kind\">"
+                     "<option value=\"for\"" + (st.lease ? " selected" : "") + ">for</option>"
+                     "<option value=\"never\"" + (st.lease ? "" : " selected")
+                   + ">never expires</option></select></label>"
+                   + input ("amount", "Length", "number", std::to_string (amount),
+                            "min=\"1\" max=\"100000\"")
+                   + "<label><span>Unit</span><select name=\"unit\">"
+                   + unit_option ("minutes") + unit_option ("hours") + unit_option ("days")
+                   + "</select></label><button class=\"btn\">Save</button></form>"
+                     "<p class=\"none small\">Changes apply at once.  A lease outside a "
+                     "narrowed range lasts until it expires, but is not renewed: that "
+                     "station gets a new address.</p>";
+            } else {
+                b += "<p>Range <b>"
+                   + (st.has_range () ? escape (st.first.str () + "-" + st.last.str ())
+                                      : std::string ("none"))
+                   + "</b>, leases " + (st.lease ? "of " + std::to_string (st.lease / 60)
+                                                   + " minutes" : std::string ("that never expire"))
+                   + ".</p>";
+            }
+            b += "</div></section>\n";
+
+            // ------------------------------------------------- leases
+            std::vector<mop::Lease> leases = ac->leases ();
+            std::sort (leases.begin (), leases.end (),
+                       [] (const mop::Lease &x, const mop::Lease &y) { return x.address < y.address; });
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Given</span>Leases</h2><span class=\"meta\">"
+               + std::to_string (leases.size ()) + (leases.size () == 1 ? " lease" : " leases")
+               + "</span></div>";
+            if (leases.empty ()) {
+                b += "<p class=\"none pad\">No station has asked yet.</p>";
+            } else {
+                b += "<table class=\"list\"><thead><tr><th>Address</th><th>Name</th>"
+                     "<th>MAC address</th><th>Given</th><th>Expires</th><th></th></tr>"
+                     "</thead><tbody>";
+                for (const mop::Lease &l : leases) {
+                    const Nodeinfo *ni = node_->find_node (l.address, false);
+                    std::string exp = l.expires == 0 ? badge ("never")
+                                    : l.live (now) ? escape (mop::AutoConfig::iso_time (l.expires))
+                                                   : badge ("expired");
+                    b += "<tr><td class=\"addr\">" + escape (l.address.str ()) + "</td><td>"
+                       + (ni && !ni->name.empty () ? escape (ni->name) : std::string ())
+                       + "</td><td class=\"mono\">" + escape (l.mac.str ()) + "</td><td>"
+                       + escape (mop::AutoConfig::iso_time (l.granted)) + "</td><td>" + exp
+                       + "</td><td>";
+                    if (admin)
+                        b += form_open (here, "release", s, "inline")
+                           + "<input type=\"hidden\" name=\"mac\" value=\""
+                           + escape (l.mac.str ())
+                           + "\"><button class=\"btn small danger\">Release</button></form>";
+                    b += "</td></tr>";
+                }
+                b += "</tbody></table>";
+            }
+            b += "</section>\n";
         }
-        b += "</tbody></table></section>\n"
-             "<section class=\"card wide pad\"><h2 class=\"entity\">Add an account</h2>"
-           + form_open (here, "add", s)
-           + input ("name", "Account", "text", {}, "maxlength=\"16\" required")
-           + input ("password", "Password", "password", {},
-                    "autocomplete=\"new-password\" required")
-           + "<label><span>Role</span><select name=\"role\"><option value=\"viewer\">"
-             "viewer</option><option value=\"admin\">admin</option></select></label>"
-             "<button class=\"btn\">Add</button></form>"
-             "<p class=\"none small\">An admin may change the configuration and the "
-             "accounts; a viewer may look.</p></section>\n";
+#endif  // DN_WITH_MOPAUTO
     } else if (section == "password") {
         // ------------------------------------------------------ password
         b += "<div class=\"narrow\"><section class=\"card pad\">"
@@ -955,11 +1421,292 @@ Response Server::config_page (const Request &req, Session *s,
                     "autocomplete=\"new-password\" required")
            + input ("password2", "New password again", "password", {},
                     "autocomplete=\"new-password\" required")
-           + "<button class=\"btn\">Change</button></form></section></div>\n";
+           + "<button class=\"btn\">Change</button></form></section>";
+        // What another node needs to connect as this account.
+        if (acct && tls_) {
+            b += "<section class=\"card pad\">"
+                 "<h2 class=\"entity\">Connect a node by Multinet over TLS</h2>"
+                 "<p>Another cppdecnet node can connect here over HTTPS's port, as "
+               + escape (acct->name) + ", with this node's key fingerprint and your "
+                 "token.  It may then be any node your allocation covers.</p>"
+                 "<p class=\"mono\">circuit HUB Multinet " + escape (host_of (req)) + ":"
+               + std::to_string (https_port_) + ":connect --tls --tls-peer "
+               + escape (tls_->fingerprint ()) + " --token <i>TOKEN</i></p>"
+                 "<p>Your token: "
+               + (acct->token_hint.empty () ? std::string ("none yet")
+                                          : "<span class=\"mono\">" + escape (acct->token_hint)
+                                            + "\xe2\x80\xa6</span>")
+               + " \xc2\xb7 it is shown in full only when it is made.  New token "
+                 "makes one and shows the whole line, token and all, to copy into "
+                 "the other node.</p>"
+               + form_open (here, "token", s, "inline")
+               + "<button class=\"btn ghost\">New token</button></form></section>";
+        }
+        b += "</div>\n";
     }
 
     Response r;
     r.body = page (node_->name () + " \xc2\xb7 Configuration", head, b);
+    return r;
+}
+
+// ------------------------------------------------------------- accounts
+
+// The accounts, laid out the way DECnet addresses are handed out: the
+// system accounts, then each area with its zone admins and the users in
+// it, each with a form to add another there.  A zone admin sees only its
+// own areas.  The changes fold away under "Manage" on each row.
+Response Server::accounts_page (const Request &req, Session *s,
+                                const std::string &note, const std::string &error)
+{
+    (void) req;
+    const WebAccount *me = accounts_->find (s->user);
+    if (!me || s->role < Role::zone) {
+        s->error = "only a zone admin or system account can see that";
+        return Response::redirect ("/config");
+    }
+    const bool admin = s->role == Role::system;
+    const std::string here = "/accounts";
+
+    auto hidden = [] (const char *name, const std::string &v) {
+        return std::string ("<input type=\"hidden\" name=\"") + name + "\" value=\""
+             + escape (v) + "\">";
+    };
+    auto role_select = [] (Role now) {
+        std::string h = "<select name=\"role\">";
+        for (Role r : { Role::user, Role::zone, Role::system }) {
+            h += "<option value=\"";
+            h += role_name (r);
+            h += "\"";
+            if (r == now) h += " selected";
+            h += ">";
+            h += role_title (r);
+            h += "</option>";
+        }
+        return h + "</select>";
+    };
+    auto plural = [] (std::size_t n, const char *one, const char *many) {
+        return std::to_string (n) + " " + (n == 1 ? one : many);
+    };
+
+    // What can be done to a, folded away.
+    auto manage = [&] (const WebAccount &a) {
+        const bool may = me->manages (a);
+        const bool mine = a.name == s->user;
+        if (!may && !(admin && mine)) return std::string ();
+        std::string h = "<details class=\"manage\"><summary>Manage</summary>"
+                        "<div class=\"forms\">";
+        if (may) {
+            h += form_open (here, "role", s, "inline") + hidden ("name", a.name)
+               + (admin ? role_select (a.role) : hidden ("role", "user"))
+               + "<input type=\"text\" name=\"allocation\" value=\""
+               + escape (a.allocation ()) + "\" placeholder=\""
+               + (admin ? "29 or 29.100-29.199" : "29.100-29.199") + "\" aria-label=\"Allocation\">"
+                 "<button class=\"btn small ghost\">Save</button></form>"
+               + form_open (here, "reset", s, "inline") + hidden ("name", a.name)
+               + "<input type=\"password\" name=\"password\" placeholder=\"new password\" "
+                 "autocomplete=\"new-password\" aria-label=\"New password\" required>"
+                 "<button class=\"btn small ghost\">Set password</button></form>"
+               + form_open (here, "token", s, "inline") + hidden ("name", a.name)
+               + "<span class=\"none\">Multinet token "
+               + (a.token_hint.empty () ? std::string ("none yet")
+                                        : escape (a.token_hint) + "\xe2\x80\xa6")
+               + "</span><button class=\"btn small ghost\">New token</button></form>";
+        }
+        // A system account may remove itself, while another remains.
+        h += form_open (here, "remove", s, "inline") + hidden ("name", a.name)
+           + "<button class=\"btn small danger\">Remove " + escape (a.name)
+           + "</button></form></div></details>";
+        return h;
+    };
+    auto name_cell = [&] (const WebAccount &a) {
+        return "<td>" + escape (a.name)
+             + (a.name == s->user ? " <span class=\"none\">(you)</span>" : "") + "</td>";
+    };
+    auto table_open = [] (const char *what) {
+        return std::string ("<table class=\"list\"><thead><tr><th>Account</th><th>Role</th><th>")
+             + what + "</th><th></th></tr></thead><tbody>";
+    };
+
+    // ------------------------------------------------------ the counts
+    std::size_t nsys = 0, nzone = 0, nuser = 0;
+    for (const WebAccount &a : accounts_->all ())
+        (a.role == Role::system ? nsys : a.role == Role::zone ? nzone : nuser)++;
+
+    std::string b = "<div class=\"toolbar\"><h1>Accounts</h1><span class=\"counts\">";
+    if (admin)
+        b += plural (nsys, "system account", "system accounts") + " \xc2\xb7 "
+           + plural (nzone, "zone admin", "zone admins") + " \xc2\xb7 "
+           + plural (nuser, "user", "users");
+    else
+        b += std::string ("Zone admin for area") + (me->areas.size () == 1 ? " " : "s ")
+           + escape (me->allocation ());
+    b += "</span></div>\n" + notice (note, error) + invite_box (s) + connect_box (s);
+
+    // ------------------------------------------------ an invite, at top
+    // Accounts are made by invite: the role and allocation are settled
+    // here, and whoever opens the link chooses a name and password.
+    if (admin) {
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">New</span>Invite</h2></div><div class=\"pad\">"
+           + form_open (here, "invite", s)
+           + "<label><span>Role</span>" + role_select (Role::user) + "</label>"
+           + input ("allocation", "Allocation", "text", {}, "placeholder=\"29 or 29.100-29.199\"")
+           + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
+           + expiry_select ()
+           + "<button class=\"btn\">Make invite</button></form>"
+             "<p class=\"none small\">A <b>user</b>'s allocation is its ranges "
+             "(<code>29.100-199</code>); a <b>zone admin</b>'s, its areas "
+             "(<code>29</code>, <code>29,30</code>); a <b>system</b> account needs none. "
+             "You get a link to send: whoever opens it chooses the name (the one given "
+             "here is filled in) and a password, and gets that role and allocation.</p>"
+             "</div></section>\n";
+    }
+
+    // ------------------------------------------------ invites waiting
+    {
+        std::vector<Invite> waiting;
+        for (const Invite &v : accounts_->invites ())
+            if (admin || v.by == me->name || me->manages (v.as_account ()))
+                waiting.push_back (v);
+        if (!waiting.empty ()) {
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Not used yet</span>Invites</h2><span class=\"meta\">"
+               + plural (waiting.size (), "invite", "invites") + "</span></div>"
+                 "<table class=\"list\"><thead><tr><th>Invite</th><th>Role</th>"
+                 "<th>Allocation</th><th>Name</th><th>Made by</th><th>Until</th><th></th>"
+                 "</tr></thead><tbody>";
+            for (const Invite &v : waiting) {
+                const std::string al = v.allocation ();
+                b += "<tr><td class=\"mono\">" + escape (v.hint) + "\xe2\x80\xa6</td><td>"
+                   + badge (role_title (v.role)) + "</td><td class=\"addr\">"
+                   + (v.role == Role::system ? std::string ("the whole node") : escape (al))
+                   + "</td><td>"
+                   + (v.name.empty () ? std::string ("<span class=\"none\">their choice</span>")
+                                      : escape (v.name))
+                   + "</td><td>" + escape (v.by) + "</td><td>" + when_text (v.expires)
+                   + "</td><td>" + form_open (here, "cancel", s, "inline")
+                   + hidden ("invite", v.hash)
+                   + "<button class=\"btn small danger\">Cancel</button></form></td></tr>";
+            }
+            b += "</tbody></table></section>\n";
+        }
+    }
+
+    // ---------------------------------------------- system accounts
+    if (admin) {
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">Everything</span>System</h2><span class=\"meta\">"
+           + plural (nsys, "account", "accounts") + "</span></div>"
+           + table_open ("Allocation");
+        for (const WebAccount &a : accounts_->all ())
+            if (a.role == Role::system)
+                b += "<tr>" + name_cell (a) + "<td>" + badge (role_title (a.role))
+                   + "</td><td class=\"addr\">the whole node</td><td>" + manage (a)
+                   + "</td></tr>";
+        b += "</tbody></table></section>\n";
+    }
+
+    // ---------------------------------------------------- each area
+    std::set<unsigned> areas;
+    if (admin) {
+        for (const WebAccount &a : accounts_->all ()) {
+            for (unsigned z : a.areas) areas.insert (z);
+            for (const AddressRange &r : a.ranges) areas.insert (r.first.area ());
+        }
+    } else {
+        areas.insert (me->areas.begin (), me->areas.end ());
+    }
+    if (areas.empty () && admin)
+        b += "<section class=\"card wide\"><p class=\"none\">No area is allocated yet: "
+             "invite a zone admin above, with the areas it looks after.</p></section>\n";
+
+    for (unsigned area : areas) {
+        std::vector<const WebAccount *> zones, users;
+        for (const WebAccount &a : accounts_->all ()) {
+            if (a.role == Role::zone
+                && std::find (a.areas.begin (), a.areas.end (), area) != a.areas.end ())
+                zones.push_back (&a);
+            if (a.role == Role::user)
+                for (const AddressRange &r : a.ranges)
+                    if (r.first.area () == area) { users.push_back (&a); break; }
+        }
+        // Users in address order: the first of their ranges here.
+        auto first_here = [area] (const WebAccount *a) {
+            for (const AddressRange &r : a->ranges)
+                if (r.first.area () == area) return r.first;
+            return Nodeid ();
+        };
+        std::sort (users.begin (), users.end (), [&] (const WebAccount *x, const WebAccount *y) {
+            return first_here (x) < first_here (y);
+        });
+
+        const std::string an = std::to_string (area);
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">Area</span>" + an + "</h2><span class=\"meta\">"
+           + plural (zones.size (), "zone admin", "zone admins") + " \xc2\xb7 "
+           + plural (users.size (), "user", "users") + "</span></div>";
+        if (zones.empty () && users.empty ()) {
+            b += "<p class=\"none\">Nobody here yet.</p>";
+        } else {
+            b += table_open ("Addresses");
+            for (const WebAccount *a : zones) {
+                std::string also;
+                for (unsigned z : a->areas)
+                    if (z != area) also += (also.empty () ? "" : ", ") + std::to_string (z);
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\">all of area " + an
+                   + (also.empty () ? std::string ()
+                                    : " <span class=\"also\">and " + escape (also) + "</span>")
+                   + "</td><td>" + manage (*a) + "</td></tr>";
+            }
+            for (const WebAccount *a : users) {
+                std::string mine, also;
+                for (const AddressRange &r : a->ranges)
+                    (r.first.area () == area ? mine : also) +=
+                        ((r.first.area () == area ? mine : also).empty () ? "" : ", ") + r.str ();
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\">" + escape (mine)
+                   + (also.empty () ? std::string ()
+                                    : " <span class=\"also\">and " + escape (also) + "</span>")
+                   + "</td><td>" + manage (*a) + "</td></tr>";
+            }
+            b += "</tbody></table>";
+        }
+        // An invite for a user here, with its range begun in this area.
+        if (admin || me->covers (Nodeid (area, 1))) {
+            b += "<div class=\"card-foot\"><h3>Invite a user in area " + an + "</h3>"
+               + form_open (here, "invite", s) + hidden ("role", "user")
+               + input ("allocation", "Range", "text", an + ".",
+                        ("placeholder=\"" + an + ".100-" + an + ".199\" required").c_str ())
+               + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
+               + expiry_select ()
+               + "<button class=\"btn\">Make invite</button></form></div>";
+        }
+        b += "</section>\n";
+    }
+
+    // -------------------------------------------- users with nothing
+    if (admin) {
+        std::vector<const WebAccount *> idle;
+        for (const WebAccount &a : accounts_->all ())
+            if (a.role == Role::user && a.ranges.empty ()) idle.push_back (&a);
+        if (!idle.empty ()) {
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Waiting for a range</span>No allocation</h2>"
+                 "<span class=\"meta\">" + plural (idle.size (), "user", "users")
+               + "</span></div>" + table_open ("Addresses");
+            for (const WebAccount *a : idle)
+                b += "<tr>" + name_cell (*a) + "<td>" + badge (role_title (a->role))
+                   + "</td><td class=\"addr\"><span class=\"none\">none: can look, not "
+                     "change</span></td><td>" + manage (*a) + "</td></tr>";
+            b += "</tbody></table></section>\n";
+        }
+    }
+
+    Response r;
+    r.body = page (node_->name () + " \xc2\xb7 Accounts",
+                   site_head (node_, "accounts", true, s), b);
     return r;
 }
 
@@ -969,8 +1716,15 @@ Response Server::config_post (const Request &req, Session *s)
 {
     const std::string here = req.path;
     const std::string action = req.form ("action");
-    const bool admin = s->role == Role::admin;
+    const bool admin = s->role == Role::system;
+    const WebAccount *me = accounts_->find (s->user);   // signed_in saw it
     std::string error, note;
+    // The line another node calls this one with, giving token.
+    auto connect_line = [this] (const Request &r, const std::string &token) {
+        if (!tls_ || token.empty ()) return std::string ();
+        return "circuit HUB Multinet " + host_of (r) + ":" + std::to_string (https_port_)
+             + ":connect --tls --tls-peer " + tls_->fingerprint () + " --token " + token;
+    };
 
     if (here == "/config/password" && action == "password") {
         if (!accounts_->check (s->user, req.form ("current")))
@@ -979,8 +1733,124 @@ Response Server::config_post (const Request &req, Session *s)
             error = "the two new passwords are not the same";
         else if ((error = accounts_->set_password (s->user, req.form ("password"))).empty ())
             note = "Your password is changed.";
+    } else if (here == "/config/password" && action == "token") {
+        std::string token;
+        if ((error = accounts_->new_token (s->user, token)).empty ()) {
+            note = "Your new Multinet token, shown only now: " + token
+                 + ".  The old one no longer works.";
+            s->connect_line = connect_line (req, token);
+        }
+    } else if (here == "/config/nodes" && me) {
+        // Anyone, inside their allocation.
+        Nodeid id;
+        try { id = Nodeid::parse (trim (req.form ("address"))); }
+        catch (const std::exception &e) { error = e.what (); }
+        if (error.empty ()) error = may_name (*me, id);
+        if (error.empty () && action == "set") {
+            // A name moves from whichever node had it: not from one
+            // outside the allocation.
+            std::string name = WebAccounts::normal (trim (req.form ("name")));
+            if (const Nodeinfo *had = name.empty () ? nullptr : node_->find_node (name);
+                had && had->id != id && !may_name (*me, had->id).empty ())
+                error = name + " is the name of " + had->id.str ()
+                      + ", which is outside your allocation";
+            if (error.empty ()) error = live_->set_node_name (req.form ("address"), req.form ("name"));
+            if (error.empty ()) note = "Node " + req.form ("address") + " is now named.";
+        } else if (error.empty () && action == "remove") {
+            error = live_->remove_node_name (req.form ("address"));
+            if (error.empty ()) note = "The name of " + req.form ("address") + " is removed.";
+        } else if (error.empty ()) {
+            error = "unknown change";
+        }
+    } else if (here == "/accounts" && me && s->role >= Role::zone) {
+        // A system account, any account; a zone admin, the users in its
+        // areas, and only as users.
+        std::string name = req.form ("name");
+        const WebAccount *them = accounts_->find (name);
+        Role role = Role::user;
+        Allocation alloc;
+        if (action == "add" || action == "role" || action == "invite") {
+            auto r = parse_role (req.form ("role"));
+            if (!r) error = "no such role";
+            else role = *r;
+            if (error.empty ())
+                alloc = parse_allocation (role, req.form ("allocation"), error);
+            if (error.empty () && !admin) {
+                if (role != Role::user)
+                    error = "a zone admin may make only users";
+                else if (alloc.ranges.empty ())
+                    error = "give the user a range in your areas, as 1.100-1.200";
+                for (const AddressRange &rg : alloc.ranges)
+                    if (error.empty () && !me->covers (rg))
+                        error = rg.str () + " is outside your areas";
+            }
+        }
+        if (error.empty () && action != "add" && action != "invite" && action != "cancel"
+            && !admin && !(them && me->manages (*them)))
+            error = "only a system account can change " + WebAccounts::normal (name);
+        if (!error.empty ()) {
+            // Said already.
+        } else if (action == "add") {
+            std::string token;
+            error = accounts_->add (name, req.form ("password"), role, alloc, &token);
+            if (error.empty ()) {
+                note = "Account " + WebAccounts::normal (name) + " added."
+                     + (token.empty () ? std::string ()
+                        : "  Its Multinet token, shown only now: " + token + ".");
+                if (!token.empty ()) s->connect_line = connect_line (req, token);
+            }
+        } else if (action == "invite") {
+            std::string code;
+            const long long life = chosen_lifetime (req.form ("expires"));
+            if (!life) error = "no such expiry";
+            else error = accounts_->invite (role, alloc, s->user, trim (name), code, life);
+            if (error.empty ()) {
+                note = "Invite made.  It works until "
+                     + when_text (static_cast<long long> (std::time (nullptr)) + life) + ".";
+                s->invite_link = "https://" + site_of (req) + "/invite?c=" + code;
+            }
+        } else if (action == "cancel") {
+            const std::string hash = req.form ("invite");
+            std::optional<Invite> v;
+            for (const Invite &x : accounts_->invites ()) if (x.hash == hash) v = x;
+            if (!v) error = "there is no such invite";
+            else if (!admin && v->by != s->user && !me->manages (v->as_account ()))
+                error = "only a system account can cancel that invite";
+            else if ((error = accounts_->cancel_invite (hash)).empty ())
+                note = "Invite cancelled.";
+        } else if (action == "remove") {
+            error = accounts_->remove (name);
+            if (error.empty ()) {
+                sessions_->close_user (WebAccounts::normal (name));
+                note = "Account removed.";
+                // Removing yourself signs you out.
+                if (!sessions_->find (s->token)) return Response::redirect ("/login");
+            }
+        } else if (action == "role") {
+            error = accounts_->set_role (name, role, alloc);
+            if (error.empty ()) note = "Account changed.";
+        } else if (action == "token") {
+            std::string token;
+            error = accounts_->new_token (name, token);
+            if (error.empty ()) {
+                note = "A new Multinet token for " + WebAccounts::normal (name)
+                     + ", shown only now: " + token + ".  The old one no longer works.";
+                s->connect_line = connect_line (req, token);
+            }
+        } else if (action == "reset") {
+            error = accounts_->set_password (name, req.form ("password"));
+            if (error.empty ()) {
+                // Whoever was signed in with the old password is not any more,
+                // unless it is the one doing it.
+                if (WebAccounts::normal (name) != s->user)
+                    sessions_->close_user (WebAccounts::normal (name));
+                note = "Password set.";
+            }
+        } else {
+            error = "unknown change";
+        }
     } else if (!admin) {
-        error = "only an admin account can change that";
+        error = "only a system account can change that";
     } else if (here == "/config" && action == "restart") {
         error = live_->restart ();
         if (error.empty ()) {
@@ -993,21 +1863,19 @@ Response Server::config_post (const Request &req, Session *s)
                            site_head (node_, "config"), b);
             return r;
         }
-    } else if (here == "/config/nodes") {
-        if (action == "set") {
-            error = live_->set_node_name (req.form ("address"), req.form ("name"));
-            if (error.empty ()) note = "Node " + req.form ("address") + " is now named.";
-        } else if (action == "remove") {
-            error = live_->remove_node_name (req.form ("address"));
-            if (error.empty ()) note = "The name of " + req.form ("address") + " is removed.";
-        }
     } else if (here == "/config/circuits") {
-        if (action == "add") {
-            std::string line = req.form ("name") + " " + req.form ("type") + " "
-                             + req.form ("device");
-            if (!req.form ("cost").empty ()) line += " --cost " + req.form ("cost");
-            if (!req.form ("t3").empty ())   line += " --t3 " + req.form ("t3");
-            if (!req.form ("options").empty ()) line += " " + req.form ("options");
+        if (action == "add" || action == "paste") {
+            std::string line;
+            if (action == "paste") {
+                line = pasted_line (req.form ("line"));
+                if (line.empty ()) error = "paste a circuit line";
+            } else {
+                line = req.form ("name") + " " + req.form ("type") + " "
+                     + req.form ("device");
+                if (!req.form ("cost").empty ()) line += " --cost " + req.form ("cost");
+                if (!req.form ("t3").empty ())   line += " --t3 " + req.form ("t3");
+                if (!req.form ("options").empty ()) line += " " + req.form ("options");
+            }
             for (char c : line)
                 if (c == '\n' || c == '\r' || c == '#') {
                     error = "a circuit line may not contain # or a line break";
@@ -1039,6 +1907,47 @@ Response Server::config_post (const Request &req, Session *s)
             error = live_->remove_share_user (req.form ("name"));
             if (error.empty ()) note = "User " + req.form ("name") + " removed.";
         }
+#ifdef DN_WITH_MOPAUTO
+    } else if (here == "/config/mop") {
+        mop::AutoConfig *ac = node_->mop () ? node_->mop ()->autoconfig () : nullptr;
+        if (!ac) {
+            error = "MOP is not running on this node";
+        } else if (action == "toggle") {
+            const bool on = !ac->settings ().enabled;
+            if ((error = ac->set_enabled (on)).empty ())
+                note = on ? "AUTOCONFIG is on." : "AUTOCONFIG is off.";
+        } else if (action == "settings") {
+            mop::AutoConfigSettings st = ac->settings ();
+            error = mop::AutoConfig::parse_range (req.form ("range"), st.first, st.last);
+            if (error.empty ()) {
+                if (req.form ("lease_kind") == "never") {
+                    st.lease = 0;
+                } else {
+                    long long amount = 0;
+                    try { amount = std::stoll (req.form ("amount")); } catch (...) {}
+                    const std::string unit = req.form ("unit");
+                    const long long per = unit == "minutes" ? 60 : unit == "hours" ? 3600
+                                        : unit == "days" ? 86400 : 0;
+                    if (amount < 1 || amount > 100000 || !per)
+                        error = "give the lease as a number of minutes, hours or days";
+                    else
+                        st.lease = amount * per;
+                }
+            }
+            if (error.empty () && (error = ac->set_settings (st)).empty ())
+                note = "AUTOCONFIG settings saved.";
+        } else if (action == "release") {
+            try {
+                if ((error = ac->release (Macaddr::parse (req.form ("mac")))).empty ())
+                    note = "Lease released.";
+            } catch (const std::exception &e) {
+                error = e.what ();
+            }
+        } else {
+            error = "unknown change";
+        }
+#endif  // DN_WITH_MOPAUTO
+#ifdef DN_WITH_DECDHCP
     } else if (here == "/config/dhcp" && dhcp_) {
         if (action == "create") {
             Nodeid first, last;
@@ -1065,34 +1974,7 @@ Response Server::config_post (const Request &req, Session *s)
             error = dhcp_->tokens ().revoke (id);
             if (error.empty ()) note = "Token revoked.";
         }
-    } else if (here == "/config/accounts") {
-        std::string name = req.form ("name");
-        if (action == "add") {
-            error = accounts_->add (name, req.form ("password"),
-                                    req.form ("role") == "admin" ? Role::admin : Role::viewer);
-            if (error.empty ()) note = "Account added.";
-        } else if (action == "remove") {
-            error = accounts_->remove (name);
-            if (error.empty ()) {
-                sessions_->close_user (WebAccounts::normal (name));
-                note = "Account removed.";
-                // Removing yourself signs you out.
-                if (!sessions_->find (s->token)) return Response::redirect ("/login");
-            }
-        } else if (action == "role") {
-            error = accounts_->set_role (name, req.form ("role") == "admin"
-                                               ? Role::admin : Role::viewer);
-            if (error.empty ()) note = "Role changed.";
-        } else if (action == "reset") {
-            error = accounts_->set_password (name, req.form ("password"));
-            if (error.empty ()) {
-                // Whoever was signed in with the old password is not any more,
-                // unless it is the admin doing it.
-                if (WebAccounts::normal (name) != s->user)
-                    sessions_->close_user (WebAccounts::normal (name));
-                note = "Password set.";
-            }
-        }
+#endif  // DN_WITH_DECDHCP
     } else {
         error = "unknown change";
     }

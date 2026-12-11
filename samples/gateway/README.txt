@@ -41,7 +41,7 @@ Checking
     ip -br addr                     br0 has the address, end0 and tap0 are up
     ls -l /sys/class/net/*/master   both point to br0
     cat /sys/class/net/tap0/statistics/rx_packets    increases when the guest sends
-    curl -s localhost:8102/circuits                  adjacencies
+    https://<this host>:8443/circuits               adjacencies (sign in first)
 
 To see the router list in our hellos:
 

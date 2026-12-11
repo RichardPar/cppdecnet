@@ -9,12 +9,16 @@
 #include "decnet/http/auth.h"
 #include "decnet/http/server.h"
 #include "decnet/liveconfig.h"
+#include "decnet/mop/autoconfig.h"
 #include "decnet/mop/mop.h"
 #include "decnet/routing/lan.h"
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
 
+#include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -228,20 +232,20 @@ DN_TEST (web, users_files_merge_and_the_first_wins)
 
 // ------------------------------------------------------------- accounts
 
-DN_TEST (web, accounts_are_kept_and_the_last_admin_stays)
+DN_TEST (web, accounts_are_kept_and_the_last_system_account_stays)
 {
     TempDir d;
     std::string path = (d.path / "web-users").string ();
     {
         WebAccounts a (path);
         DN_ASSERT (a.empty ());
-        DN_ASSERT_EQ (a.add ("boss", "short", Role::admin),
+        DN_ASSERT_EQ (a.add ("boss", "short", Role::system),
                       std::string ("a password is at least 8 characters"));
-        DN_ASSERT (a.add ("boss", "long enough", Role::admin).empty ());
-        DN_ASSERT (a.add ("eve", "watching you", Role::viewer).empty ());
-        DN_ASSERT (!a.add ("BOSS", "long enough", Role::admin).empty ());   // twice
-        DN_ASSERT (!a.remove ("boss").empty ());                // last admin
-        DN_ASSERT (!a.set_role ("boss", Role::viewer).empty ());
+        DN_ASSERT (a.add ("boss", "long enough", Role::system).empty ());
+        DN_ASSERT (a.add ("eve", "watching you", Role::user).empty ());
+        DN_ASSERT (!a.add ("BOSS", "long enough", Role::system).empty ());   // twice
+        DN_ASSERT (!a.remove ("boss").empty ());                // last system
+        DN_ASSERT (!a.set_role ("boss", Role::user).empty ());
     }
     WebAccounts again (path);                   // read back from the file
     DN_ASSERT_EQ (again.all ().size (), 2u);
@@ -253,6 +257,91 @@ DN_TEST (web, accounts_are_kept_and_the_last_admin_stays)
                   fs::perms::none);
 }
 
+DN_TEST (web, allocations_are_areas_or_ranges)
+{
+    std::string why;
+    Allocation z = parse_allocation (Role::zone, "2, 1 1", why);
+    DN_ASSERT (why.empty ());
+    DN_ASSERT_EQ (z.areas.size (), 2u);
+    DN_ASSERT_EQ (z.areas[0], 1u);
+    parse_allocation (Role::zone, "64", why);
+    DN_ASSERT (!why.empty ());
+    parse_allocation (Role::zone, "1.5", why);
+    DN_ASSERT (!why.empty ());
+
+    Allocation u = parse_allocation (Role::user, "1.300-310, 1.100-1.200,1.5", why);
+    DN_ASSERT (why.empty ());
+    DN_ASSERT_EQ (u.ranges.size (), 3u);
+    WebAccount bob { "BOB", Role::user, "x", {}, u.ranges, {}, {} };
+    DN_ASSERT_EQ (bob.allocation (), std::string ("1.5,1.100-1.200,1.300-1.310"));
+    DN_ASSERT (bob.covers (Nodeid::parse ("1.150")));
+    DN_ASSERT (bob.covers (Nodeid::parse ("1.5")));
+    DN_ASSERT (!bob.covers (Nodeid::parse ("1.201")));
+    DN_ASSERT (!bob.covers (Nodeid::parse ("2.150")));
+    for (const char *bad : { "1.100-2.200", "1.200-1.100", "1.100-1.200,1.150-1.160",
+                             "100-200", "1.100-1024", "1.x", "0.5" }) {
+        parse_allocation (Role::user, bad, why);
+        DN_ASSERT (!why.empty ());
+    }
+    // A system account has none, and covers everything.
+    DN_ASSERT (parse_allocation (Role::system, "anything", why).ranges.empty ());
+    DN_ASSERT (why.empty ());
+
+    WebAccount zed { "ZED", Role::zone, "x", { 1 }, {}, {}, {} };
+    DN_ASSERT (zed.covers (Nodeid::parse ("1.900")));
+    DN_ASSERT (!zed.covers (Nodeid::parse ("2.1")));
+    DN_ASSERT (zed.manages (bob));
+    WebAccount far { "FAR", Role::user, "x", {}, { { Nodeid::parse ("2.1"), Nodeid::parse ("2.9") } }, {}, {} };
+    DN_ASSERT (!zed.manages (far));
+    WebAccount none { "NONE", Role::user, "x", {}, {}, {}, {} };
+    DN_ASSERT (!zed.manages (none));        // no range: nobody's zone
+    WebAccount boss { "BOSS", Role::system, "x", {}, {}, {}, {} };
+    DN_ASSERT (!zed.manages (boss));
+    DN_ASSERT (boss.manages (far) && boss.manages (zed));
+    DN_ASSERT (!bob.manages (bob));
+}
+
+DN_TEST (web, accounts_keep_their_allocation)
+{
+    TempDir d;
+    std::string path = (d.path / "web-users").string ();
+    std::string why;
+    {
+        WebAccounts a (path);
+        DN_ASSERT (a.add ("boss", "long enough", Role::system).empty ());
+        // A zone admin needs an area.
+        DN_ASSERT (!a.add ("zed", "long enough", Role::zone).empty ());
+        DN_ASSERT (a.add ("zed", "long enough", Role::zone,
+                          parse_allocation (Role::zone, "1,2", why)).empty ());
+        DN_ASSERT (a.add ("bob", "long enough", Role::user,
+                          parse_allocation (Role::user, "1.100-1.200", why)).empty ());
+        // Users' ranges do not overlap.
+        std::string clash = a.add ("eve", "long enough", Role::user,
+                                   parse_allocation (Role::user, "1.150-1.250", why));
+        DN_ASSERT (contains (clash, "BOB"));
+        DN_ASSERT (a.add ("eve", "long enough", Role::user,
+                          parse_allocation (Role::user, "1.201-1.250", why)).empty ());
+        DN_ASSERT (!a.set_role ("eve", Role::user,
+                                parse_allocation (Role::user, "1.200", why)).empty ());
+        // Its own range never clashes with itself.
+        DN_ASSERT (a.set_role ("bob", Role::user,
+                               parse_allocation (Role::user, "1.100-1.199", why)).empty ());
+    }
+    WebAccounts again (path);
+    DN_ASSERT_EQ (again.find ("zed")->role, Role::zone);
+    DN_ASSERT_EQ (again.find ("zed")->allocation (), std::string ("1,2"));
+    DN_ASSERT_EQ (again.find ("bob")->allocation (), std::string ("1.100-1.199"));
+    DN_ASSERT_EQ (again.systems (), 1u);
+
+    // A file from before the three roles.
+    std::ofstream (d.path / "old-users")
+        << "# name role hash\nRICHARD admin $y$abc\nALICE viewer $y$def\n";
+    WebAccounts old ((d.path / "old-users").string ());
+    DN_ASSERT_EQ (old.find ("richard")->role, Role::system);
+    DN_ASSERT_EQ (old.find ("alice")->role, Role::user);
+    DN_ASSERT (old.find ("alice")->ranges.empty ());
+}
+
 DN_TEST (web, home_network_check)
 {
     DN_ASSERT (on_home_network ("127.0.0.1:5000", {}));
@@ -260,6 +349,28 @@ DN_TEST (web, home_network_check)
     DN_ASSERT (on_home_network ("::ffff:192.168.10.7:5000", { "192.168.10.0/24" }));
     DN_ASSERT (!on_home_network ("192.168.11.7:5000", { "192.168.10.0/24" }));
     DN_ASSERT (!on_home_network ("203.0.113.9:5000", { "10.0.0.0/8" }));
+}
+
+// Through a Cloudflare tunnel cloudflared connects from the loopback and
+// names the visitor in CF-Connecting-IP: believed from there, and only
+// there, so a visitor is never taken for the node itself.
+DN_TEST (web, the_visitor_behind_a_cloudflare_tunnel)
+{
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "203.0.113.9"),
+                  std::string ("203.0.113.9:5000"));
+    DN_ASSERT_EQ (client_address ("::1:5000", "2001:db8::7"), std::string ("2001:db8::7:5000"));
+    DN_ASSERT_EQ (client_address ("::ffff:127.0.0.1:5000", "198.51.100.4 "),
+                  std::string ("198.51.100.4:5000"));
+    DN_ASSERT (!on_home_network (client_address ("127.0.0.1:5000", "203.0.113.9"),
+                                 { "192.168.10.0/24" }));
+    // From anywhere else, or not an address: ignored.
+    DN_ASSERT_EQ (client_address ("192.168.10.7:5000", "127.0.0.1"),
+                  std::string ("192.168.10.7:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", ""), std::string ("127.0.0.1:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "evil\r\nX: y"),
+                  std::string ("127.0.0.1:5000"));
+    DN_ASSERT_EQ (client_address ("127.0.0.1:5000", "203.0.113.9, 10.0.0.1"),
+                  std::string ("127.0.0.1:5000"));
 }
 
 // ---------------------------------------------------------------- gates
@@ -275,6 +386,118 @@ DN_TEST (web, configuration_is_only_over_https)
     Response got = s.serve (r);
     DN_ASSERT_EQ (got.status, 303);
     DN_ASSERT_EQ (header_of (got, "Location"), std::string ("https://rtr.example:1/config"));
+}
+
+DN_TEST (web, every_page_needs_a_sign_in)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+
+    // Plain HTTP only ever points at HTTPS, query and all.
+    Request plain = req ("GET", "/nodes");
+    plain.query = "info=counters";
+    plain.secure = false;
+    Response got = s.serve (plain);
+    DN_ASSERT_EQ (got.status, 303);
+    DN_ASSERT_EQ (header_of (got, "Location"),
+                  std::string ("https://rtr.example:1/nodes?info=counters"));
+    DN_ASSERT (!contains (got.body, "OLDNAM"));
+
+    // No account yet: the first admin comes first.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/")), "Location"),
+                  std::string ("/config/setup"));
+    std::string boss = setup_admin (s);
+
+    // Without a session, the login, which remembers where it was going.
+    Request asked = req ("GET", "/nodes");
+    asked.query = "info=counters";
+    got = s.serve (asked);
+    DN_ASSERT_EQ (got.status, 303);
+    DN_ASSERT_EQ (header_of (got, "Location"),
+                  std::string ("/login?next=/nodes%3Finfo%3Dcounters"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/files")), "Location"),
+                  std::string ("/login?next=/files"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/")), "Location"),
+                  std::string ("/login"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/nosuchthing")), "Location"),
+                  std::string ("/login?next=/nosuchthing"));
+    // A session that is not one is no better.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/nodes", {}, "forged")).status, 303);
+
+    // The login page shows no way round it.
+    Request lp = req ("GET", "/login");
+    lp.query = "next=/nodes%3Finfo%3Dcounters";
+    Response login = s.serve (lp);
+    DN_ASSERT_EQ (login.status, 200);
+    DN_ASSERT (!contains (login.body, "href=\"/nodes\""));
+    DN_ASSERT (contains (login.body, "name=\"next\" value=\"/nodes?info=counters\""));
+
+    // Signing in goes where it was going.
+    Response in = s.serve (req ("POST", "/login",
+                                "name=boss&password=correct+horse&next=%2Fnodes%3Finfo%3Dcounters",
+                                {}, "192.0.2.9:1"));
+    DN_ASSERT_EQ (in.status, 303);
+    DN_ASSERT_EQ (header_of (in, "Location"), std::string ("/nodes?info=counters"));
+    // But never to another site.
+    for (const char *evil : { "%2F%2Fevil.example%2F", "https%3A%2F%2Fevil.example%2F",
+                              "%2F%5Cevil.example", "%2Fx%0D%0ASet-Cookie%3A+a%3Db" }) {
+        Response r = s.serve (req ("POST", "/login",
+                                   std::string ("name=boss&password=correct+horse&next=") + evil,
+                                   {}, "192.0.2.9:2"));
+        DN_ASSERT_EQ (header_of (r, "Location"), std::string ("/"));
+    }
+
+    // Signed in, the pages are there.
+    Response page = s.serve (req ("GET", "/nodes", {}, token_of (in)));
+    DN_ASSERT_EQ (page.status, 200);
+    DN_ASSERT (contains (page.body, "OLDNAM"));
+    DN_ASSERT_EQ (s.serve (req ("GET", "/", {}, boss)).status, 200);
+
+    // Every page's header says who is in, and offers the way out.
+    for (const char *where : { "/", "/nodes", "/files", "/config", "/nosuchthing" }) {
+        std::string body = s.serve (req ("GET", where, {}, boss)).body;
+        DN_ASSERT (contains (body, "action=\"/logout\""));
+        DN_ASSERT (contains (body, "title=\"Change your password\">BOSS</a>"));
+    }
+    // Not on the sign-in page, where nobody is in.
+    DN_ASSERT (!contains (login.body, "/logout"));
+
+    // Signing out, with the form from a monitoring page, ends that.
+    std::string csrf = csrf_of (s.serve (req ("GET", "/nodes", {}, boss)).body);
+    DN_ASSERT (!csrf.empty ());
+    Response out = s.serve (req ("POST", "/logout", "action=logout&csrf=" + csrf, boss));
+    DN_ASSERT_EQ (header_of (out, "Location"), std::string ("/login"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/", {}, boss)), "Location"),
+                  std::string ("/login"));
+}
+
+DN_TEST (web, https_by_default_and_off_only_when_asked)
+{
+    Config on = Config::from_string ("http --http-port 8102\n");
+    DN_ASSERT_EQ (on.https_port (), Config::default_https_port);
+    DN_ASSERT (on.web_config ());
+    // A later line without the option does not undo one that had it.
+    Config off = Config::from_string ("http --http-port 8102 --https-port 0\n"
+                                      "http --setup-from 10.0.0.0/8 --http-port 8102\n");
+    DN_ASSERT_EQ (off.https_port (), 0u);
+    // A line only for the state directory asks for no pages at all.
+    Config st = Config::from_string ("http --state /tmp/x\n");
+    DN_ASSERT_EQ (st.https_port (), 0u);
+    DN_ASSERT_EQ (st.http_port (), 0u);
+}
+
+DN_TEST (web, without_https_the_pages_are_open)
+{
+    // --https-port 0: nowhere to sign in, so nothing asks.
+    Config c = Config::from_string ("routing 1.1 --type l1router\nnode 1.1 RTR\n"
+                                    "http --http-port 8102 --https-port 0\n");
+    Node n (c);
+    Server s (&n, 0);
+    Request r = req ("GET", "/");
+    r.secure = false;
+    DN_ASSERT_EQ (s.serve (r).status, 200);
 }
 
 DN_TEST (web, the_first_admin_is_made_only_from_home)
@@ -330,7 +553,7 @@ DN_TEST (web, a_change_needs_the_form_token_and_this_site)
     DN_ASSERT_EQ (s.serve (evil).status, 403);
     // Not signed in: to the login page.
     DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config")), "Location"),
-                  std::string ("/login"));
+                  std::string ("/login?next=/config"));
 
     // With both, it is done: at once, and saved.
     Request good = req ("POST", "/config/nodes",
@@ -352,15 +575,15 @@ DN_TEST (web, a_change_needs_the_form_token_and_this_site)
     DN_ASSERT_EQ (n2.nicenode (Nodeid::parse ("1.5")).name, std::string ("FRED"));
 }
 
-DN_TEST (web, a_viewer_may_look_but_not_change)
+DN_TEST (web, a_user_with_no_range_may_look_but_not_change)
 {
     TempDir d;
     Config c = Config::from_string (router_conf (d.str ()));
     Node n (c);
     Server s (&n, 0, 1);
     std::string boss = setup_admin (s);
-    std::string csrf = csrf_of (s.serve (req ("GET", "/config/accounts", {}, boss)).body);
-    s.serve (req ("POST", "/config/accounts",
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts",
                   "action=add&name=eve&password=watching+you&role=viewer&csrf=" + csrf, boss));
 
     Response in = s.serve (req ("POST", "/login", "name=eve&password=watching+you"));
@@ -368,15 +591,434 @@ DN_TEST (web, a_viewer_may_look_but_not_change)
     DN_ASSERT (!eve.empty ());
     Response page = s.serve (req ("GET", "/config/nodes", {}, eve));
     DN_ASSERT_EQ (page.status, 200);
-    DN_ASSERT (contains (page.body, "changes need an admin account"));
+    DN_ASSERT (contains (page.body, "you can look but not change names"));
     std::string ecsrf = csrf_of (page.body);
     s.serve (req ("POST", "/config/nodes", "action=set&address=1.5&name=EVE&csrf=" + ecsrf, eve));
     DN_ASSERT_EQ (n.nicenode (Nodeid::parse ("1.5")).name, std::string ("OLDNAM"));
-    // Accounts are not even listed for a viewer.
-    Response acc = s.serve (req ("GET", "/config/accounts", {}, eve));
+    // Accounts are not even listed for a user.
+    Response acc = s.serve (req ("GET", "/accounts", {}, eve));
     DN_ASSERT_EQ (acc.status, 303);
     DN_ASSERT (contains (s.serve (req ("GET", "/config", {}, eve)).body,
-                         "only an admin account can see that"));
+                         "only a zone admin or system account can see that"));
+}
+
+#ifdef DN_HAVE_OPENSSL
+DN_TEST (web, each_account_has_a_multinet_token)
+{
+    TempDir d;
+    std::string path = (d.path / "web-users").string ();
+    std::string why, token, token2;
+    {
+        WebAccounts a (path);
+        DN_ASSERT (a.add ("boss", "long enough", Role::system).empty ());
+        DN_ASSERT (a.add ("bob", "long enough", Role::user,
+                          parse_allocation (Role::user, "1.100-1.200", why), &token).empty ());
+        DN_ASSERT_EQ (token.size (), 32u);
+        DN_ASSERT (a.by_token (token) && a.by_token (token)->name == "BOB");
+        DN_ASSERT (!a.by_token ("nothing like it"));
+        DN_ASSERT (!a.by_token (""));
+    }
+    // The file keeps the token's hash, not the token, and reads it back.
+    std::string file = slurp (path);
+    DN_ASSERT (!contains (file, token));
+    DN_ASSERT (contains (file, "token=" + token.substr (0, 4) + ":"));
+    WebAccounts again (path);
+    DN_ASSERT (again.by_token (token) && again.by_token (token)->name == "BOB");
+    DN_ASSERT_EQ (again.find ("bob")->allocation (), std::string ("1.100-1.200"));
+    // A new one, and the old one is no more.
+    DN_ASSERT (again.new_token ("bob", token2).empty ());
+    DN_ASSERT (token2 != token);
+    DN_ASSERT (!again.by_token (token));
+    DN_ASSERT (again.by_token (token2));
+
+    // A line from before tokens loads, with none.
+    {
+        std::ofstream f (path);
+        f << "OLD user $y$x 1.5\n";
+    }
+    WebAccounts old (path);
+    DN_ASSERT (old.find ("old") && old.find ("old")->token_hash.empty ());
+    DN_ASSERT_EQ (old.find ("old")->allocation (), std::string ("1.5"));
+}
+
+DN_TEST (web, the_token_is_shown_once_when_made)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+        s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", path, {}, tok)).body;
+    };
+    std::string page = post (boss, "/accounts",
+        "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200");
+    DN_ASSERT (contains (page, "Its Multinet token, shown only now: "));
+    // Only once: the next look shows its first characters.
+    page = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (!contains (page, "shown only now"));
+    DN_ASSERT (contains (page, "New token"));
+    page = post (boss, "/accounts", "action=token&name=bob");
+    DN_ASSERT (contains (page, "A new Multinet token for BOB, shown only now: "));
+
+    // A user makes its own, from the password page.
+    std::string bob = token_of (s.serve (req ("POST", "/login",
+                                              "name=bob&password=long+enough")));
+    DN_ASSERT (!bob.empty ());
+    page = post (bob, "/config/password", "action=token");
+    DN_ASSERT (contains (page, "Your new Multinet token, shown only now: "));
+}
+
+// With the token, the whole line for the other node, once: pasted into
+// that node's Circuits page it is a circuit.
+DN_TEST (web, a_new_token_shows_the_line_to_paste)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+        s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", path, {}, tok)).body;
+    };
+    std::string page = post (boss, "/config/password", "action=token");
+    const std::string head = "circuit HUB Multinet ";
+    auto at = page.find (head);
+    DN_ASSERT (at != std::string::npos);
+    std::string line = page.substr (at, page.find ('<', at) - at);
+    DN_ASSERT (contains (line, ":connect --tls --tls-peer SHA256:"));
+    auto tk = line.find ("--token ");
+    DN_ASSERT (tk != std::string::npos);
+    std::string token = line.substr (tk + 8);
+    DN_ASSERT_EQ (token.size (), std::size_t (32));
+    // Once.
+    page = s.serve (req ("GET", "/config/password", {}, boss)).body;
+    DN_ASSERT (!contains (page, token));
+
+    // Pasted, broken over lines as a shell would have it, it is a circuit;
+    // the circuits list does not show the token.
+    std::string pasted = "circuit HUB Multinet 127.0.0.1:1:connect --tls \\\r\n"
+                         "  --tls-peer SHA256:" + std::string (64, 'a') + " --token " + token;
+    std::string enc;
+    for (char ch : pasted) {
+        if (std::isalnum (static_cast<unsigned char> (ch)) || ch == '-' || ch == '.') enc += ch;
+        else { char b[4]; std::snprintf (b, sizeof b, "%%%02X", static_cast<unsigned char> (ch)); enc += b; }
+    }
+    page = post (boss, "/config/circuits", "action=paste&line=" + enc);
+    DN_ASSERT (contains (page, "Circuit added."));
+    DN_ASSERT (contains (page, "HUB"));
+    DN_ASSERT (!contains (page, token));
+}
+
+// Accounts are made by invite: the role and allocation are decided by who
+// makes it, and whoever has the link chooses a name and password, once.
+DN_TEST (web, an_invite_makes_the_account_it_says)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    auto s = std::make_unique<Server> (&n, 0, 1);
+    std::string boss = setup_admin (*s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s->serve (req ("GET", path, {}, tok)).body);
+        s->serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        return s->serve (req ("GET", path, {}, tok)).body;
+    };
+    // The link, from the page the invite was made on.
+    auto link_of = [] (const std::string &page) {
+        const std::string head = "https://rtr.example:8443/invite?c=";
+        auto at = page.find (head);
+        return at == std::string::npos ? std::string ()
+                                       : page.substr (at + head.size (), 32);
+    };
+
+    // A zone admin for area 1, by invite.
+    std::string page = post (boss, "/accounts", "action=invite&role=zone&allocation=1&name=zed");
+    DN_ASSERT (contains (page, "Invite made."));
+    std::string zcode = link_of (page);
+    DN_ASSERT_EQ (zcode.size (), std::size_t (32));
+    // Once: the next look lists it, by its first characters only.
+    page = s->serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (!contains (page, zcode));
+    DN_ASSERT (contains (page, zcode.substr (0, 4) + "\xe2\x80\xa6"));
+
+    // Anyone with the link, signed in or not, sees what it gives, the name
+    // filled in.
+    Response r = s->serve (req ("GET", "/invite", {}, {}));
+    DN_ASSERT_EQ (r.status, 404);
+    Request get = req ("GET", "/invite");
+    get.query = "c=" + zcode;
+    r = s->serve (get);
+    DN_ASSERT_EQ (r.status, 200);
+    DN_ASSERT (contains (r.body, "BOSS has invited you"));
+    DN_ASSERT (contains (r.body, "<b>Zone admin</b> for area <b>1</b>"));
+    DN_ASSERT (contains (r.body, "value=\"ZED\""));
+    // Passwords that differ, or too short, leave the invite as it was.
+    r = s->serve (req ("POST", "/invite", "code=" + zcode + "&name=zed&password=long+enough&password2=other"));
+    DN_ASSERT (contains (r.body, "not the same"));
+    r = s->serve (req ("POST", "/invite", "code=" + zcode + "&name=zed&password=short&password2=short"));
+    DN_ASSERT (contains (r.body, "at least 8"));
+    // Taken up, under a name of its own choosing: signed in, with the role.
+    r = s->serve (req ("POST", "/invite",
+                       "code=" + zcode + "&name=zelda&password=long+enough&password2=long+enough"));
+    DN_ASSERT_EQ (header_of (r, "Location"), std::string ("/config"));
+    std::string zelda = token_of (r);
+    DN_ASSERT (!zelda.empty ());
+    page = s->serve (req ("GET", "/config", {}, zelda)).body;
+    DN_ASSERT (contains (page, "Welcome, ZELDA."));
+    DN_ASSERT (contains (page, "Its Multinet token, shown only now: "));
+    DN_ASSERT (contains (page, "Zone admin \xc2\xb7 1"));
+    // Once.
+    r = s->serve (req ("POST", "/invite",
+                       "code=" + zcode + "&name=again&password=long+enough&password2=long+enough"));
+    DN_ASSERT_EQ (r.status, 404);
+    DN_ASSERT (!contains (s->serve (req ("GET", "/accounts", {}, boss)).body, "AGAIN"));
+
+    // The zone admin invites users in its area only; the range is held for
+    // the invite, so no account or other invite may have it meanwhile.
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=2.1-9");
+    DN_ASSERT (contains (page, "outside your areas"));
+    page = post (zelda, "/accounts", "action=invite&role=zone&allocation=1");
+    DN_ASSERT (contains (page, "only users"));
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=1.100-199");
+    DN_ASSERT (contains (page, "Invite made."));
+    std::string ucode = link_of (page);
+    // The expiry is chosen from the form's few, and said.
+    DN_ASSERT (contains (page, "name=\"expires\""));
+    DN_ASSERT (contains (post (zelda, "/accounts",
+        "action=invite&role=user&allocation=1.20-29&expires=99y"), "no such expiry"));
+    page = post (zelda, "/accounts", "action=invite&role=user&allocation=1.30-39&expires=1h");
+    DN_ASSERT (contains (page, "Invite made.  It works until "));
+    // As saved: an hour from now.
+    {
+        WebAccounts saved (d.str () + "/web-users");
+        const long long now = static_cast<long long> (std::time (nullptr));
+        bool found = false;
+        for (const Invite &v : saved.invites ())
+            if (v.allocation () == "1.30-1.39") {
+                found = true;
+                DN_ASSERT (v.expires > now + 3500 && v.expires <= now + 3600);
+            } else {
+                DN_ASSERT (v.expires > now + 7 * 24 * 3600 - 100);
+            }
+        DN_ASSERT (found);
+    }
+    DN_ASSERT (contains (post (boss, "/accounts", "action=invite&role=user&allocation=1.150-160"),
+                         "held for an invite ZELDA made"));
+    DN_ASSERT (contains (post (boss, "/accounts",
+        "action=add&name=cuckoo&password=long+enough&role=user&allocation=1.150"),
+        "held for an invite"));
+
+    // Invites last over a restart.
+    s.reset ();
+    s = std::make_unique<Server> (&n, 0, 1);
+    get.query = "c=" + ucode;
+    r = s->serve (get);
+    DN_ASSERT (contains (r.body, "<b>User</b> for <b>1.100-1.199</b>"));
+    DN_ASSERT (contains (r.body, "ZELDA has invited you"));
+
+    // Cancelled, it is gone, and its range free.
+    boss = token_of (s->serve (req ("POST", "/login", "name=boss&password=correct+horse")));
+    page = s->serve (req ("GET", "/accounts", {}, boss)).body;
+    auto at = page.find ("name=\"invite\" value=\"");
+    DN_ASSERT (at != std::string::npos);
+    std::string hash = page.substr (at + 21, 64);
+    page = post (boss, "/accounts", "action=cancel&invite=" + hash);
+    DN_ASSERT (contains (page, "Invite cancelled."));
+    DN_ASSERT_EQ (s->serve (get).status, 404);
+    DN_ASSERT (contains (post (boss, "/accounts", "action=invite&role=user&allocation=1.150-160"),
+                         "Invite made."));
+
+    // Wrong codes, again and again, are held back.
+    int refused = 0;
+    for (int i = 0; i < 8; ++i) {
+        Request bad = req ("GET", "/invite", {}, {}, "198.51.100.7:5000");
+        bad.query = "c=" + std::string (32, 'f');
+        if (s->serve (bad).status == 429) ++refused;
+    }
+    DN_ASSERT (refused > 0);
+}
+#endif
+
+#ifdef DN_WITH_MOPAUTO
+// The MOP tab: anyone sees MOP AUTOCONFIG; only a system account changes it.
+DN_TEST (web, the_mop_tab_sets_up_autoconfig)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str (),
+        "circuit eth-0 Ethernet udp:" + std::to_string (free_port ()) + ":127.0.0.1:"
+        + std::to_string (free_port ()) + " --mop\n"));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", "/config/mop", {}, tok)).body);
+        s.serve (req ("POST", "/config/mop", body + "&csrf=" + csrf, tok));
+        return s.serve (req ("GET", "/config/mop", {}, tok)).body;
+    };
+    std::string page = s.serve (req ("GET", "/config/mop", {}, boss)).body;
+    DN_ASSERT (contains (page, ">MOP</a>"));
+    DN_ASSERT (contains (page, "Disabled"));
+    DN_ASSERT (contains (page, "Answering on ETH-0"));
+
+    page = post (boss, "action=settings&range=1.160-199&lease_kind=for&amount=3&unit=hours");
+    DN_ASSERT (contains (page, "AUTOCONFIG settings saved."));
+    mop::AutoConfig *ac = n.mop ()->autoconfig ();
+    DN_ASSERT (ac->settings ().first == Nodeid::parse ("1.160"));
+    DN_ASSERT (ac->settings ().last == Nodeid::parse ("1.199"));
+    DN_ASSERT_EQ (ac->settings ().lease, 3 * 3600LL);
+    DN_ASSERT (contains (page, "value=\"3\""));
+    DN_ASSERT (contains (post (boss, "action=settings&range=1.199-1.160&lease_kind=never"),
+                         "low to high"));
+    page = post (boss, "action=settings&range=1.160-1.199&lease_kind=never");
+    DN_ASSERT_EQ (ac->settings ().lease, 0LL);
+    page = post (boss, "action=toggle");
+    DN_ASSERT (contains (page, "AUTOCONFIG is on."));
+    DN_ASSERT (ac->settings ().enabled);
+    DN_ASSERT (contains (page, "40 of 40 free"));
+
+    // A lease, listed, and released.
+    std::string why;
+    DN_ASSERT (ac->allocate (Macaddr::parse ("08-00-2b-01-02-03"), std::nullopt, why));
+    page = s.serve (req ("GET", "/config/mop", {}, boss)).body;
+    DN_ASSERT (contains (page, "1.160") && contains (page, "08-00-2b-01-02-03"));
+    page = post (boss, "action=release&mac=08-00-2b-01-02-03");
+    DN_ASSERT (contains (page, "Lease released."));
+    DN_ASSERT (ac->leases ().empty ());
+
+    // A user looks, but may not change it.
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts", "action=add&name=bob&password=long+enough&role=user"
+                  "&allocation=1.100-1.150&csrf=" + csrf, boss));
+    std::string bob = token_of (s.serve (req ("POST", "/login", "name=bob&password=long+enough",
+                                              {}, "127.0.0.1:9")));
+    page = s.serve (req ("GET", "/config/mop", {}, bob)).body;
+    DN_ASSERT (contains (page, "AUTOCONFIG") && !contains (page, "Release</button>"));
+    DN_ASSERT (contains (post (bob, "action=toggle"), "only a system account"));
+    DN_ASSERT (ac->settings ().enabled);
+}
+#endif
+
+DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str (), "node 2.5 FARNOD\n"));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto post = [&] (const std::string &tok, const std::string &path, const std::string &body) {
+        std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+        s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+        // The outcome is on the page it goes back to.
+        return s.serve (req ("GET", path, {}, tok)).body;
+    };
+    auto login = [&] (const std::string &name, int port) {
+        return token_of (s.serve (req ("POST", "/login", "name=" + name + "&password=long+enough",
+                                       {}, "127.0.0.1:" + std::to_string (port))));
+    };
+    auto name_of = [&] (const char *a) { return n.nicenode (Nodeid::parse (a)).name; };
+
+    // The system account makes a zone admin for area 1.
+    DN_ASSERT (contains (post (boss, "/accounts",
+        "action=add&name=zed&password=long+enough&role=zone&allocation=1"), "Account ZED added"));
+    std::string zed = login ("zed", 1);
+    DN_ASSERT (!zed.empty ());
+    // The header says who and what.
+    DN_ASSERT (contains (s.serve (req ("GET", "/", {}, zed)).body, "Zone admin \xc2\xb7 1"));
+
+    // Names in area 1, not elsewhere, and not this node's own.
+    post (zed, "/config/nodes", "action=set&address=1.5&name=ZEDNOD");
+    DN_ASSERT_EQ (name_of ("1.5"), std::string ("ZEDNOD"));
+    DN_ASSERT (contains (post (zed, "/config/nodes", "action=set&address=2.5&name=MINE"),
+                         "2.5 is outside your allocation"));
+    DN_ASSERT_EQ (name_of ("2.5"), std::string ("FARNOD"));
+    DN_ASSERT (contains (post (zed, "/config/nodes", "action=set&address=1.1&name=NEWRTR"),
+                         "needs a system account"));
+    // Nor the rest of the node.
+    DN_ASSERT (contains (post (zed, "/config/circuits", "action=remove&name=MUL-1"),
+                         "only a system account can change that"));
+
+    // Users in area 1 only, and only users.
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200"),
+        "Account BOB added"));
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=add&name=far&password=long+enough&role=user&allocation=2.100-200"),
+        "outside your areas"));
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=add&name=zz&password=long+enough&role=zone&allocation=1"),
+        "only users"));
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=add&name=nul&password=long+enough&role=user&allocation="),
+        "give the user a range"));
+    std::string all = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (!contains (all, "FAR<") && !contains (all, "ZZ<") && !contains (all, "NUL<"));
+    // Not the system account, nor itself.
+    DN_ASSERT (contains (post (zed, "/accounts", "action=reset&name=boss&password=pwned+you"),
+                         "only a system account can change BOSS"));
+    DN_ASSERT (contains (post (zed, "/accounts", "action=role&name=zed&role=zone&allocation=1,2"),
+                         "may make only users"));
+    DN_ASSERT (contains (post (zed, "/accounts", "action=role&name=zed&role=user&allocation=1.1-1.9"),
+                         "only a system account can change ZED"));
+    DN_ASSERT_EQ (s.serve (req ("GET", "/", {}, zed)).status, 200);    // still a zone admin
+    // Its page lists its users, not the system account, under its area,
+    // with a form to add another there.
+    std::string zpage = s.serve (req ("GET", "/accounts", {}, zed)).body;
+    DN_ASSERT (contains (zpage, "BOB"));
+    DN_ASSERT (!contains (zpage, "BOSS"));
+    DN_ASSERT (contains (zpage, "Invite a user in area 1"));
+    DN_ASSERT (!contains (zpage, "Invite a user in area 2"));
+    DN_ASSERT (contains (zpage, "1.100-1.200"));
+    // And an Accounts tab to get there, for it and the system account.
+    DN_ASSERT (contains (zpage, "<a href=\"/accounts\" class=\"on\">Accounts</a>"));
+    DN_ASSERT (contains (s.serve (req ("GET", "/nodes", {}, boss)).body, "href=\"/accounts\""));
+    // The system account sees every area, and the system accounts.
+    std::string spage = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (contains (spage, "Invite a user in area 1"));
+    DN_ASSERT (contains (spage, ">System</h2>"));
+    // The old address still gets there.
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/accounts", {}, zed)), "Location"),
+                  std::string ("/accounts"));
+    // It moves its user's range about inside its areas, not out of them.
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=role&name=bob&role=user&allocation=1.100-1.300"), "Account changed"));
+    DN_ASSERT (contains (post (zed, "/accounts",
+        "action=role&name=bob&role=user&allocation=2.1-2.9"), "outside your areas"));
+
+    // The user: names in its range.
+    std::string bob = login ("bob", 2);
+    DN_ASSERT (!bob.empty ());
+    post (bob, "/config/nodes", "action=set&address=1.150&name=BOBNOD");
+    DN_ASSERT_EQ (name_of ("1.150"), std::string ("BOBNOD"));
+    DN_ASSERT (contains (post (bob, "/config/nodes", "action=remove&address=1.5"),
+                         "1.5 is outside your allocation"));
+    DN_ASSERT_EQ (name_of ("1.5"), std::string ("ZEDNOD"));
+    // A name does not move to it from a node outside.
+    DN_ASSERT (contains (post (bob, "/config/nodes", "action=set&address=1.151&name=zednod"),
+                         "ZEDNOD is the name of 1.5"));
+    DN_ASSERT_EQ (name_of ("1.5"), std::string ("ZEDNOD"));
+    // Its own may move inside its range.
+    post (bob, "/config/nodes", "action=set&address=1.151&name=BOBNOD");
+    DN_ASSERT_EQ (name_of ("1.151"), std::string ("BOBNOD"));
+    // Only its own names have a remove button.
+    std::string bpage = s.serve (req ("GET", "/config/nodes", {}, bob)).body;
+    DN_ASSERT (contains (bpage, "value=\"1.151\""));
+    DN_ASSERT (!contains (bpage, "value=\"1.5\""));
+    // No accounts page for a user, nor a tab for one.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/accounts", {}, bob)).status, 303);
+    DN_ASSERT (!contains (s.serve (req ("GET", "/nodes", {}, bob)).body, "href=\"/accounts\""));
+    // Its name in the header leads to its password.
+    DN_ASSERT (contains (bpage, "href=\"/config/password\""));
+    // But every monitoring page.
+    DN_ASSERT_EQ (s.serve (req ("GET", "/nodes", {}, bob)).status, 200);
+
+    // A zone admin can take its user away.
+    DN_ASSERT (contains (post (zed, "/accounts", "action=remove&name=bob"), "Account removed"));
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/", {}, bob)), "Location"), std::string ("/login"));
 }
 
 DN_TEST (web, failed_logins_are_slowed)
@@ -393,9 +1035,35 @@ DN_TEST (web, failed_logins_are_slowed)
     // Locked out now, even with the right password.
     DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
                                 {}, "192.0.2.1:41000")).status, 429);
-    // Somebody else is not.
+    // Nor in another case.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=BOSS&password=correct+horse",
+                                {}, "192.0.2.1:41001")).status, 429);
+    // The same account from somewhere else is not.
     DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
                                 {}, "192.0.2.2:1")).status, 303);
+}
+
+// Many people may share an address (CGNAT): one of them guessing at one
+// account locks nobody else out, not even from that address.
+DN_TEST (web, a_shared_address_is_never_locked_out)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str ()));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+    s.serve (req ("POST", "/accounts",
+                  "action=add&name=bob&password=long+enough&role=user&allocation=1.100-200&csrf="
+                  + csrf, boss));
+    for (int i = 0; i < 6; ++i)
+        s.serve (req ("POST", "/login", "name=boss&password=guess",
+                      {}, "100.64.0.1:" + std::to_string (40000 + i)));
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=boss&password=correct+horse",
+                                {}, "100.64.0.1:41000")).status, 429);
+    // Bob, behind the same address, signs in.
+    DN_ASSERT_EQ (s.serve (req ("POST", "/login", "name=bob&password=long+enough",
+                                {}, "100.64.0.1:41001")).status, 303);
 }
 
 // ---------------------------------------------------------- share users
@@ -673,7 +1341,9 @@ DN_TEST (web, the_pages_are_served_over_tls)
         SSL *ssl = SSL_new (ctx);
         SSL_set_fd (ssl, fd);
         if (SSL_connect (ssl) == 1) {
-            std::string get = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            // No account yet, so the page to make the first admin: the
+            // overview would only send the browser there.
+            std::string get = "GET /config/setup HTTP/1.1\r\nHost: localhost\r\n\r\n";
             SSL_write (ssl, get.data (), static_cast<int> (get.size ()));
             char buf[4096];
             int k;

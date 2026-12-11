@@ -300,6 +300,25 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
                             events::reason::address_out_of_range);
         }
 
+        // Let in by a token (Multinet over TLS): the node must be one its
+        // account was given.
+        if (const datalink::Admission *adm = dl_ ? dl_->admission () : nullptr;
+            adm && !adm->covers (init->srcnode)) {
+            std::string peer = dl_->peer_description ();
+            DN_INFO ("{}: rejecting neighbour {}{}: outside the allocation "
+                     "of {}, whose token it gave", name_, init->srcnode.str (),
+                     peer.empty () ? std::string () : " from " + peer,
+                     adm->account);
+            info_.id = init->srcnode;
+            routeevent ({ 4, 12 }, events::reason::address_out_of_range);
+            ++counters_.init_fail;
+            clear_neighbour ();
+            // Held off, then restarted, as for a conflict below.
+            reject_holdoff_ = true;
+            if (node ()) node ()->timers ().start (this, reject_holdoff);
+            return DN_MY_STATE (PtpCircuit, ds);
+        }
+
         // One neighbour per node address.  The routing init is the first
         // time we learn who is at the other end, so this is where a second
         // claim to an address in use is turned away: before an adjacency

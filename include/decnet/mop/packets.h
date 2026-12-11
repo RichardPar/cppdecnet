@@ -19,12 +19,25 @@ namespace decnet::mop {
 using namespace decnet::packet;
 
 // The multicast addresses MOP uses.  Console carrier and system ID go to
-// the first, loopback to the second.
+// the first, loopback to the second, and requests for a load server
+// (dump/load assistance, on 60-01) to the third.
 Macaddr console_multicast ();
 Macaddr loop_multicast ();
+#ifdef DN_WITH_MOPAUTO
+Macaddr load_multicast ();
+#endif
 
-// Message codes, the first byte of anything on 60-02.
+// Message codes, the first byte of anything on 60-01 (load and dump) or
+// 60-02 (remote console).  The two sets do not overlap.
 enum Code : std::uint8_t {
+#ifdef DN_WITH_MOPAUTO
+    MEMORY_LOAD_XFER = 0,       // memory load with transfer address
+    MEMORY_LOAD      = 2,
+    VOLUNTEER        = 3,       // assistance volunteer
+    REQUEST_PROGRAM  = 8,
+    REQUEST_LOAD     = 10,      // request memory load: the acknowledgement
+#endif
+
     REQUEST_ID       = 5,
     SYSTEM_ID        = 7,
     REQUEST_COUNTERS = 9,
@@ -243,6 +256,91 @@ struct ConsoleResponse : IndexedBody<ConsoleResponse, MopPacketBase,
             bmf (&ConsoleResponse::resp_lost, "resp_lost", 2, 1)),
         field<Payload> (&ConsoleResponse::payload, "payload"));
 };
+
+#ifdef DN_WITH_MOPAUTO
+// --------------------------------------------------------- load (60-01)
+//
+// Built only with DN_WITH_MOPAUTO (make MOPAUTO=yes), for MOP AUTOCONFIG.
+//
+// Only what a load server for small files needs: the request, the
+// volunteer, one memory load with transfer address carrying the whole
+// file, and its acknowledgement.
+
+// Program types in a request.
+enum ProgramType : std::uint8_t {
+    PROGRAM_SECONDARY = 0, PROGRAM_TERTIARY = 1, PROGRAM_SYSTEM = 2,
+    PROGRAM_MANAGEMENT = 3
+};
+
+// "Load me this program."  Multicast to find a server, then sent to the
+// one that volunteered.  Any information items after the processor are
+// kept as they came.
+struct RequestProgram : IndexedBody<RequestProgram, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "RequestProgram";
+    std::uint8_t code = REQUEST_PROGRAM;
+    std::uint8_t device = 0;
+    std::uint8_t format = 1;            // MOP format version
+    std::uint8_t program = PROGRAM_SYSTEM;
+    SoftwareId   software;              // the program's name
+    std::uint8_t processor = 0;         // the system processor
+    Bytes        info;
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&RequestProgram::code, "code"),
+        field<B<1>> (&RequestProgram::device, "device"),
+        field<B<1>> (&RequestProgram::format, "format"),
+        field<B<1>> (&RequestProgram::program, "program"),
+        field<SoftwareIdField> (&RequestProgram::software, "software"),
+        field<B<1>> (&RequestProgram::processor, "processor"),
+        field<Payload> (&RequestProgram::info, "info"));
+};
+
+// "I can load that for you."
+struct AssistanceVolunteer : IndexedBody<AssistanceVolunteer, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "AssistanceVolunteer";
+    std::uint8_t code = VOLUNTEER;
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&AssistanceVolunteer::code, "code"));
+};
+
+// A piece of the program, the last: the image, then the transfer address
+// (four bytes) at its end, which is why both are in rest.
+struct MemoryLoadTransfer : IndexedBody<MemoryLoadTransfer, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "MemoryLoadTransfer";
+    std::uint8_t  code = MEMORY_LOAD_XFER;
+    std::uint8_t  load_number = 0;
+    std::uint32_t load_address = 0;
+    Bytes         rest;                 // image, then transfer address
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&MemoryLoadTransfer::code, "code"),
+        field<B<1>> (&MemoryLoadTransfer::load_number, "load_number"),
+        field<B<4>> (&MemoryLoadTransfer::load_address, "load_address"),
+        field<Payload> (&MemoryLoadTransfer::rest, "rest"));
+
+    // One with image and transfer address xfer.
+    static MemoryLoadTransfer of (std::uint8_t number, ByteView image,
+                                  std::uint32_t xfer = 0);
+    // The image, without the transfer address; empty if too short.
+    Bytes image () const;
+};
+
+// The station's acknowledgement: the load number it wants next (one more
+// than the last it took), and whether that one went wrong.
+struct RequestMemoryLoad : IndexedBody<RequestMemoryLoad, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "RequestMemoryLoad";
+    std::uint8_t code = REQUEST_LOAD;
+    std::uint8_t load_number = 0;
+    std::uint8_t error = 0;
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&RequestMemoryLoad::code, "code"),
+        field<B<1>> (&RequestMemoryLoad::load_number, "load_number"),
+        field<B<1>> (&RequestMemoryLoad::error, "error"));
+};
+
+#endif  // DN_WITH_MOPAUTO
 
 // ------------------------------------------------------------- loopback
 //

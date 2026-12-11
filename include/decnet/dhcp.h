@@ -32,9 +32,15 @@
 //      on it.  From then on it is an ordinary node.
 //
 // Node thread only.
+//
+// Built in only with DN_WITH_DECDHCP (make DECDHCP=yes, or CMake's
+// CPPDECNET_DECDHCP): without it this header declares nothing, and a dhcp
+// line or routing dhcp in the configuration is an error.
 
 #ifndef DECNET_DHCP_H
 #define DECNET_DHCP_H
+
+#ifdef DN_WITH_DECDHCP
 
 #include "decnet/common/element.h"
 #include "decnet/common/timers.h"
@@ -165,5 +171,7 @@ private:
 std::string random_hwaddr ();
 
 }   // namespace decnet
+
+#endif  // DN_WITH_DECDHCP
 
 #endif  // DECNET_DHCP_H

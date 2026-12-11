@@ -123,6 +123,8 @@ features:
 	@echo "openssl    = $(HAVE_OPENSSL)"
 	@echo "epoll      = $(HAVE_EPOLL)"
 	@echo "kqueue     = $(HAVE_KQUEUE)"
+	@echo "DECDHCP    = $(DECDHCP)  (make DECDHCP=yes to build it in)"
+	@echo "MOPAUTO    = $(MOPAUTO)  (make MOPAUTO=yes to build in MOP AUTOCONFIG)"
 	@echo "sources    = $(words $(LIB_SRCS)) library, $(words $(TEST_SRCS)) tests"
 
 # Where the port still has holes.
@@ -154,6 +156,8 @@ help:
 	@echo "variables:"
 	@echo "  BUILD=debug|release|coverage   (now: $(BUILD))"
 	@echo "  SANITIZE=address,undefined     (now: $(if $(SANITIZE),$(SANITIZE),none))"
+	@echo "  DECDHCP=yes                    build in DECDHCP (now: $(DECDHCP))"
+	@echo "  MOPAUTO=yes                    build in MOP AUTOCONFIG (now: $(MOPAUTO))"
 	@echo "  V=1                            echo command lines"
 	@echo "  prefix=/usr/local              install location"
 

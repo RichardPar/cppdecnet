@@ -43,13 +43,18 @@ Implemented:
 - MOP: system id, counters, loopback, on 60-02 as VMS and RSX expect
 - Event logging: filters, console/file/monitor sinks, remote sinks
 - Network management: NICE listener (object 19), read only
-- Monitoring pages over HTTP, including a view of file sharing
-- Web configuration over HTTPS: sign-in with admin and viewer accounts,
+- Monitoring pages, including a view of file sharing, over HTTPS behind a
+  sign-in (a self-signed certificate is made for you, or bring your own)
+- Web configuration over HTTPS: system, zone admin and user accounts,
+  allocated areas and address ranges as DECnet addresses are,
   and changes to node names, circuits (Multinet, Ethernet, DDCMP) and
   file-share users that apply to the running node at once and are saved
   into the configuration file
-- DECDHCP: new cppdecnet nodes ask for their address, with a token made
-  on the web configuration pages
+- DECDHCP (built in only with `make DECDHCP=yes`): new cppdecnet nodes
+  ask for their address, with a token made on the web configuration pages
+- MOP AUTOCONFIG (built in only with `make MOPAUTO=yes`): a station on the
+  Ethernet asks for the file `CONFIG_xxxx` by MOP load and is sent a free
+  Phase IV address, leased to its MAC address
 - PyDECnet's JSON API over a Unix socket: the session API, for programs
   that open or accept logical links, and the mop API, for system ids,
   counters and loop tests from a program
@@ -93,6 +98,8 @@ make                   # release build, including tests
 make check             # build and run the tests
 make BUILD=debug       # debug build with ASan and UBSan
 make features          # show optional features detected
+make DECDHCP=yes       # build in DECDHCP (left out by default)
+make MOPAUTO=yes       # build in MOP AUTOCONFIG (left out by default)
 make todo              # list PORT: markers in the source
 make help              # all targets
 ```
@@ -135,6 +142,8 @@ circuit <name> <Multinet|Ethernet|DDCMP> <device> [options]
 | `Multinet <host>:<port>:connect` | point to point over TCP, outbound | none |
 | `Multinet <host>:<port>:listen` | point to point over TCP, inbound | none |
 | `Multinet [<host>]:<port>:server` | TCP, inbound, a circuit per caller | none |
+| `Multinet <host>:<port>:connect --tls` | TLS to another cppdecnet's server | none |
+| `Multinet [<host>]:server --tls` | TLS, inbound on the HTTPS port, a circuit per caller | none |
 | `Multinet <host>:<port>[:<lport>]` | point to point over UDP | none |
 | `Ethernet udp:<lport>:<host>:<rport>` | Ethernet frames in UDP | none |
 | `Ethernet tap:<dev>` | Linux TAP device | root, or a tap owned by the user |
@@ -214,6 +223,52 @@ Configured point to point circuits make the same check. A LAN circuit
 has no routing init to check, so a node that is already on a Multinet
 circuit and also turns up on Ethernet is not refused; the replacement is
 logged as a warning.
+
+**Multinet over TLS.** Between two cppdecnet nodes, Multinet can run
+inside TLS, on port 443 if you like, which gets through firewalls that
+stop port 700. PyDECnet does not speak it, so it is only used when both
+lines say `--tls`. The answering end is always a server line, and each
+caller gets a circuit of its own (`MUL-0`, `MUL-1`, ...), as above:
+
+```
+# the hub: HTTPS and Multinet share port 443
+http --http-port 80 --https-port 443 --state /var/lib/decnet
+circuit mul Multinet :server --tls --cost 3
+
+# a node calling it (one line in the file)
+circuit hub Multinet hub.example.org:443:connect --tls --tls-peer SHA256:26fc...9546 --token 3f9a...
+```
+
+`samples/tls-client.conf` is a complete calling node. When a token is
+made (a new account, or **New token**), the hub's page shows that whole
+line, token included, once: copy it into the calling node's Circuits page
+(**Paste a line**) or its configuration file.
+
+- **The hub proves who it is** with its key. `--tls-peer` is the SHA-256
+  of the hub's public key: the hub logs it at start (`tls: this node's
+  key fingerprint is ...`), shows it on each account's password page, and
+  `decnetd --tls-fingerprint <config>` prints it. The key is the one the
+  HTTPS pages use, so a certificate renewed with the same key keeps the
+  same fingerprint. A caller that finds a different key logs both and
+  sends nothing.
+- **The caller proves who it is** with a token, from one of the hub's web
+  accounts (see Accounts below). Once the token is accepted, the node
+  that calls must be one the account covers: a user's ranges, a zone
+  admin's areas, or anything for a system account. A user with
+  `1.100-1.200` can bring up 1.150, but a caller claiming 1.300 with that
+  token is refused at its routing init, logged as `MUL-0: rejecting
+  neighbour 1.300 from ...: outside the allocation of BOB, whose token it
+  gave`. A token that matches no account is refused before any circuit
+  is made.
+- **One port for both.** A `--tls` server line is always on the HTTPS
+  port: leave its port out (`:server --tls`) or give the same one; any
+  other is a configuration error. It does not listen itself. Callers that
+  ask for it by ALPN (`decnet-multinet`) are handed to it, and browsers
+  get the pages as before.
+- **Requirements.** The server needs web accounts, so an `http` line with
+  HTTPS. Both ends need a decnetd built with OpenSSL. On a connect line
+  with `--tls` the port defaults to 443. `--max` and `--allow` work as for any server
+  line.
 
 **DDCMP.** Over TCP both ends listen and connect and the first connection
 wins, as SIMH does. Serial lines run raw 8N1 with no flow control. The
@@ -338,10 +393,34 @@ returns "privilege violation".
 ### HTTP
 
 ```
-http --http-port 8102
+http --http-port 8102 [--https-port 8443] [--cert FILE --key FILE]
 ```
 
-Then browse to `http://<this host>:8102/`.
+Then browse to `http://<this host>:8102/`. Every page needs a signed-in
+account, so the plain HTTP port only redirects to HTTPS, which is on port
+8443 unless `--https-port` says otherwise. The first visit makes the first
+system account (see [Signing in](#web-configuration)); after that, any
+page asks you to sign in first and then takes you where you were going.
+
+**Certificates.** Without `--cert` and `--key`, decnetd makes a
+self-signed certificate on first start and keeps it in the state
+directory (`https-cert.pem`, `https-key.pem`), so browsers warn about it
+once and remember the exception. If you have a real certificate, name
+it and its key:
+
+```
+http --http-port 8102 --cert /etc/decnet/web.crt --key /etc/decnet/web.key
+```
+
+The certificate file may hold the chain after the certificate itself,
+as most certificate authorities issue it. The key must be readable by
+the user decnetd runs as, and by nobody else.
+
+`--https-port 0` turns HTTPS off, and with it the sign-in: the pages are
+then served to anyone over plain HTTP, read only, with no **Config** tab.
+That is also the only way to have pages on a decnetd built without
+OpenSSL; with HTTPS asked for and not working, the pages are not served
+at all.
 
 ![The overview page](doc/images/web-overview.png)
 
@@ -398,11 +477,9 @@ adjacencies, the datalink traffic counters, and DDCMP's NAK and reply
 timeout counters. `NOTDONE.md` lists the architected counters that are
 still not kept and why.
 
-The monitoring pages need no login. Over plain HTTP they are read only.
-
 ### Web configuration
 
-With an HTTPS port, the pages gain a **Config** tab that changes the
+With HTTPS (the default), the pages gain a **Config** tab that changes the
 running node and keeps the changes:
 
 ```
@@ -416,11 +493,12 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 
 | Page | Changes | Takes effect |
 |---|---|---|
-| Nodes | set or remove a node's name | at once |
+| Nodes | set or remove a node's name (zone admins and users: inside their allocation) | at once |
 | Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
-| DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (with `dhcp --pool`); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
-| Accounts | web accounts and their roles (admin only) | at once |
+| DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
+| MOP | MOP AUTOCONFIG: on or off, the address range and lease length, and the leases given, with **Release** (built with `MOPAUTO=yes`); see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) | at once |
+| Accounts (its own tab) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
 | Password | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
@@ -469,9 +547,11 @@ working, they are moved into the main file once. The state directory is
 |---|---|
 | `web.conf` | the overlay: `node`, `circuit`, `remove node ADDR` and `remove circuit NAME` lines, read after the main file and winning over it |
 | `fal-web.users` | file-share users added on the web. `dnfal` reads it after the share's own users file, which wins on a name both have |
-| `web-users` | web accounts: name, role, password hash (mode 600) |
+| `web-users` | web accounts: name, role (`system`, `zone`, `user`), password hash and allocation (mode 600) |
+| `web-invites` | invites not yet used: the code's first characters and SHA-256, role, allocation, expiry, who made it and the name suggested (mode 600) |
 | `dhcp-tokens` | DECDHCP tokens: whose each is (a name), its pool, what it has given out and to which system (hardware address), and the token itself, with a hash it is checked against (mode 600: it holds the tokens) |
 | `dhcp-address` | on a DECDHCP client, not the server: the address it was given, and its name |
+| `mop-autoconfig` | MOP AUTOCONFIG's settings (on or off, range, lease length) and its leases: MAC address, address, expiry, when given and renewed (mode 600) |
 | `dhcp-hwaddr` | on a DECDHCP client with no hardware address of its own: the one it made up, used from then on |
 | `https-cert.pem`, `https-key.pem` | the self-signed certificate made on first start, unless `--cert` and `--key` name your own |
 
@@ -480,32 +560,97 @@ strings, for instance), wins over the main file and any fetched list,
 and moves from any node that had it. Removing a name lets a fetched or
 learned one apply again.
 
-**Signing in.** The configuration pages are served only over HTTPS; a
-plain HTTP request for them is redirected. Browsers will warn about the
-self-signed certificate the first time.
+**Signing in.** Every page, the monitoring pages as well as the
+configuration pages, is served only over HTTPS and only to a signed-in
+account; a plain HTTP request is redirected to HTTPS, and a request
+without a session to the login page, which goes back to the page asked
+for once you are in. Browsers will warn about the self-signed
+certificate the first time.
 
-- **The first admin.** While there is no account, `/config` offers a
-  form to make the first admin account. It is offered only to a browser
-  on the node's home network: the loopback, the networks of the node's
-  own interfaces, or the `--setup-from` networks if given.
-- **Roles.** An admin may change everything, including accounts. A
-  viewer may look at the configuration pages but change only their own
-  password. The last admin account cannot be removed or demoted.
-- **Accounts.** On the **Accounts** page an admin adds accounts (a name
-  of up to 16 letters, digits, `$` or `_`, a password of 8 or more
-  characters, and a role), removes them, switches them between admin and
-  viewer, and sets a new password for one. Removing an account, or
-  setting a new password for someone else, ends their sessions at once.
-  Everyone can change their own password on the **Password** page.
-- **Sessions.** A session ends on **Sign out**, after two hours unused,
+- **The first account.** While there is no account, every page leads to
+  a form to make the first system account. It is offered only to a
+  browser on the node's home network: the loopback, the networks of the
+  node's own interfaces, or the `--setup-from` networks if given.
+- **Roles.** Accounts follow the way DECnet addresses are handed out:
+
+  | Role | Allocation | May change |
+  |---|---|---|
+  | System | everything | everything: circuits, shares, DECDHCP, restart, every node's name, every account |
+  | Zone admin | one or more areas, as `1,2` | the names of nodes in those areas, and the users in them: inviting them, giving them ranges inside the zone admin's areas, setting their passwords, removing them |
+  | User | one or more ranges in an area, as `1.100-1.200, 1.300-310` | the names of the nodes in those ranges |
+
+  Users' ranges never overlap, so each address is one user's at most;
+  zone admins may share an area. A name set by a zone admin or user does
+  not move from a node outside their allocation, and this node's own
+  name needs a system account. Everyone may see every page, monitoring
+  and configuration; the allocation only limits what they may change.
+  The last system account cannot be removed or demoted.
+- **Accounts.** System accounts and zone admins have an **Accounts** tab
+  (`/accounts`). It is laid out as addresses are: the system accounts,
+  then a card for each area with its zone admins and its users in
+  address order. Each row's **Manage** opens its changes: role and
+  allocation, a new password, and removing it. A zone admin sees only
+  its own areas. An account name is up to 16 letters, digits, `$` or
+  `_`, and a password 8 or more characters.
+- **Invites.** Accounts are made by invite. You settle the role and the
+  allocation, and may suggest an account name; you get a link
+  (`https://HOST/invite?c=CODE`), shown once, to send to the person.
+  Opening it, signed in or not, shows what the account will be and who
+  invited them; they choose the name (yours is filled in) and a
+  password, and are signed in with that role and allocation, their
+  Multinet token and circuit line on the page. **New invite** at the top
+  of the Accounts tab (system accounts) makes an invite for any role;
+  **Invite a user in area N** at the foot of each area (system accounts,
+  and that area's zone admins) makes one for a user, the area filled in.
+  A zone admin may invite only users, in its own areas.
+  - An invite works once, until it expires: **Expires after** on the form
+    chooses 1 hour, 1 day, 3 days, 7 days (the default) or 30 days, and
+    the note under the link says when. **Invites** on the Accounts tab
+    lists those waiting, by the code's first four characters, with when
+    each expires and **Cancel**.
+  - A user invite's ranges are held for it: no account or other invite
+    may be given them until it is used, cancelled or expired.
+  - The link is made from the address the page was reached at, so behind
+    a Cloudflare tunnel it carries the public name.
+  - Invites are kept in `web-invites`, beside `web-users`, by the code's
+    first characters and SHA-256, so they last over a restart. Wrong
+    codes are held back as failed logins are.
+- **Removing and passwords.** Removing an
+  account, or setting a new password for someone else, ends their
+  sessions at once. Everyone can change their own password: click your
+  name in the header.
+- **Tokens.** Every account has a token, for a node of its to connect by
+  Multinet over TLS (see Circuits). It is shown once, when the account
+  is made or **New token** is pressed, under **Manage** or on your own
+  password page. Afterwards only its first four characters are shown;
+  `web-users` keeps only those and its SHA-256. A new token stops the old
+  one at once, though a circuit already up stays up. Your password page
+  also shows the circuit line to use, with this node's fingerprint. Accounts from before the three roles carry on:
+  `admin` reads as a system account, `viewer` as a user with no range.
+- **Sessions.** The header of every page shows who is signed in, with a
+  **Sign out** button. A session ends on **Sign out**, after two hours
+  unused,
   or after twelve hours. Its cookie is `HttpOnly`, `Secure` and
   `SameSite=Strict`.
 - **Forms.** Every form carries a per-session token, and a post from
   another site is refused, so a page elsewhere cannot make a signed-in
   browser change the node.
-- **Failed logins.** After five failures within ten minutes, that
-  address may not try again for five minutes. Every login, failure and
-  change is logged.
+- **Failed logins.** After five failures for one account from one
+  address within ten minutes, that account may not be tried from that
+  address for five minutes. An address is never locked out as a whole:
+  many people may share one (CGNAT, an office), and someone guessing at
+  one account there does not stop the others signing in. Every login,
+  failure and change is logged.
+- **Behind a Cloudflare tunnel.** cloudflared connects to the pages from
+  the node itself, so every visitor would look like the loopback:
+  anyone could pass the home network test, and the log would not say who
+  was there. So a request from the loopback that carries a
+  `CF-Connecting-IP` header is taken to be from that address, for the
+  failed-login limit, the first-account test and the log. From any other
+  address the header is ignored. Point the tunnel's public hostname at
+  `https://localhost:<https port>` with **No TLS Verify** (the
+  certificate is self-signed); not at the plain HTTP port, which
+  redirects to the HTTPS port by the name the browser asked for.
 
 ![File-share users](doc/images/web-config-shares.png)
 
@@ -523,7 +668,7 @@ cppdecnet has these built in, and runs your own programs as more.
 | 25, `MIRROR` | loopback: sends back what it gets | `NCP> LOOP NODE NODE` |
 | 26, `EVENTLOGGER` | takes event records other nodes send | a remote logging sink pointed at this node |
 | 42 | CTERM (configured with `chost`) | `$ SET HOST NODE` on VMS; see [SET HOST](#set-host-chost) |
-| 0, `DECDHCP` | hands out node addresses (with `dhcp --pool`) | a new cppdecnet node asks it; see [DECDHCP](#decdhcp-handing-out-addresses) |
+| 0, `DECDHCP` | hands out node addresses (built with `DECDHCP=yes`, and a `dhcp --pool` line) | a new cppdecnet node asks it; see [DECDHCP](#decdhcp-handing-out-addresses) |
 | any name | your own program, from an `object` line | `TYPE NODE::"TASK=NAME"`; see below |
 
 A configured object with the same number or name replaces a built-in one.
@@ -595,7 +740,83 @@ and answering, as `TIMESTAMP` does; see the object protocol in PyDECnet's
 documentation. A program that writes sixel graphics can even play video
 on a VT340 or a sixel terminal emulator, through `TYPE`.
 
+### MOP AUTOCONFIG: addresses by MOP load
+
+MOP AUTOCONFIG hands out Phase IV addresses to stations on an Ethernet,
+using MOP load (protocol 60-01) with decnetd as the load server. It is
+left out of the build unless asked for: `make MOPAUTO=yes` (CMake:
+`-DCPPDECNET_MOPAUTO=ON`). Switching it rebuilds everything. Only the
+server is built; the stations are other programs.
+
+**How a station asks.** It asks for the program `CONFIG_xxxx`, the
+`xxxx` being its present address as four hex digits of the 16-bit
+address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
+`CONFIG_FFFF` means it has none.
+
+1. It multicasts a Request Program to the load assistance address
+   AB-00-00-01-00-00. decnetd volunteers if it has an address to give.
+   It never answers requests for other programs, so real load servers on
+   the LAN carry on as before.
+2. It sends the Request Program again, straight to decnetd. The answer is
+   one Memory Load with Transfer Address, load number 0, holding the
+   file.
+3. It acknowledges with a Request Memory Load for load number 1. Load
+   number 0, or an error, gets the same file again.
+
+**The file.** ASCII lines ending in CR LF:
+
+```
+ADDRESS 29.160
+NAME FOO                       (only if the node has a name here)
+EXPIRES 2026-12-18T21:00:00Z   (or NEVER)
+SERVER 29.150 CPPNOD
+```
+
+**Which address.**
+
+- **Renew:** `CONFIG_xxxx` with the station's own address renews its
+  lease. That works from the MAC address the lease was given to, or from
+  the DECnet address (AA-00-04-00-…) the station has since taken.
+- **Reclaim:** an address in the range that nobody else holds is given
+  back to the station that names it, so nothing changes if the lease
+  file is lost.
+- **Refresh:** `CONFIG_FFFF` from a station that has a lease returns that
+  lease, renewed.
+- **New:** anything else gets the lowest free address in the range.
+  Addresses never given out are used first; lapsed leases come last, so
+  a station returning late usually gets its old address back.
+- **Never given out:** this node's own address, an address with an
+  adjacency up, and an address the operator named (in the configuration
+  file or on the Nodes page). Names from a fetched list, or learned from
+  the network, do not count, since a full HECnet list names nearly every
+  address.
+
+**Leases** last a set time (any number of minutes, hours or days) or
+never expire. They are kept, with the settings, in `mop-autoconfig` in
+the state directory, so they last over a restart.
+
+**The MOP tab** on the web configuration pages (all can look; system
+accounts change it):
+
+- turns AUTOCONFIG on and off;
+- sets the range (`29.160-29.199`, or `29.160-199`) and the lease
+  length;
+- lists the leases, with **Release**.
+
+Changes apply at once. A lease outside a narrowed range lasts until it
+expires but is not renewed; that station is given a new address. MOP must
+be on for the Ethernet circuit (`--mop`), and the tab warns if no circuit
+has it.
+
 ### DECDHCP: handing out addresses
+
+DECDHCP is left out of the build unless asked for: build with `make
+DECDHCP=yes` (CMake: `-DCPPDECNET_DECDHCP=ON`), on the server and on
+each node that asks. Without it a `dhcp` line or `routing dhcp` is a
+configuration error, the DECDHCP page and object are not there, and the
+bootstrap area lets nobody in. Switching it rebuilds everything, so a
+plain `make` afterwards keeps what was asked for only if `DECDHCP=yes`
+is given again. `tools/install-decnetd.sh --dhcp` builds it in itself.
 
 Every DECnet Phase IV node must know its own address before it starts:
 its first message on a link says who it is, and on Ethernet its hardware
@@ -1143,7 +1364,7 @@ proxy is disabled. From PathNoWorks, `pnw-dir --proxy 'PNW::'` asks as
 your Linux login name.
 
 **Users added on the web.** With the
-[web configuration](#web-configuration), an admin can add users to a share
+[web configuration](#web-configuration), a system account can add users to a share
 on the **Shares** page of the Config tab: a name, a password, a directory
 inside the share, and read only or read and write. They apply at the next
 connection, with no restart.
@@ -1183,9 +1404,9 @@ server and who may use it:
 Two things are deliberately never shown:
 
 - **Password hashes.** The page says only whether a user has a password.
-- **File names.** The pages have no login, so listing names would let
-  anyone who can reach them see what the users file keeps to particular
-  users. They show only how many files there are and how big.
+- **File names.** Every web account may see the pages, users
+  included, so listing names would let any of them see what the users
+  file keeps to particular users. They show only how many files there are and how big.
 
 The page warns if the users file is inside a directory it serves. Anyone
 allowed to read there could copy it, password hashes and all, which is

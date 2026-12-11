@@ -4,6 +4,9 @@ namespace decnet::mop {
 
 Macaddr console_multicast () { return Macaddr::parse ("ab-00-00-02-00-00"); }
 Macaddr loop_multicast ()    { return Macaddr::parse ("cf-00-00-00-00-00"); }
+#ifdef DN_WITH_MOPAUTO
+Macaddr load_multicast ()    { return Macaddr::parse ("ab-00-00-01-00-00"); }
+#endif
 
 // ----------------------------------------------------------- SoftwareId
 
@@ -64,6 +67,27 @@ std::vector<std::string> SysId::services () const
     return out;
 }
 
+#ifdef DN_WITH_MOPAUTO
+// --------------------------------------------------- MemoryLoadTransfer
+
+MemoryLoadTransfer MemoryLoadTransfer::of (std::uint8_t number, ByteView image,
+                                           std::uint32_t xfer)
+{
+    MemoryLoadTransfer m;
+    m.load_number = number;
+    m.rest.assign (image.begin (), image.end ());
+    for (int i = 0; i < 4; ++i)
+        m.rest.push_back (static_cast<std::uint8_t> (xfer >> (8 * i)));
+    return m;
+}
+
+Bytes MemoryLoadTransfer::image () const
+{
+    if (rest.size () < 4) return {};
+    return Bytes (rest.begin (), rest.end () - 4);
+}
+#endif  // DN_WITH_MOPAUTO
+
 // --------------------------------------------------------- registration
 
 void register_mop_packets ()
@@ -77,8 +101,14 @@ void register_mop_packets ()
     idx.add (CONSOLE_RELEASE,  &ConsoleRelease::make,  "ConsoleRelease");
     idx.add (CONSOLE_COMMAND,  &ConsoleCommand::make,  "ConsoleCommand");
     idx.add (CONSOLE_RESPONSE, &ConsoleResponse::make, "ConsoleResponse");
-    // PORT: the load and dump messages (codes 0 to 4, 6, 8, 10) are not
-    // defined.  PyDECnet does not implement load or dump either.
+#ifdef DN_WITH_MOPAUTO
+    // Load, as far as a server for small files needs (60-01), for MOP
+    // AUTOCONFIG.  Dump, and the other load messages, are not defined.
+    idx.add (MEMORY_LOAD_XFER, &MemoryLoadTransfer::make,  "MemoryLoadTransfer");
+    idx.add (VOLUNTEER,        &AssistanceVolunteer::make, "AssistanceVolunteer");
+    idx.add (REQUEST_PROGRAM,  &RequestProgram::make,      "RequestProgram");
+    idx.add (REQUEST_LOAD,     &RequestMemoryLoad::make,   "RequestMemoryLoad");
+#endif
 }
 
 }   // namespace decnet::mop

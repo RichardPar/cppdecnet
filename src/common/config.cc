@@ -1,6 +1,7 @@
 #include "decnet/config.h"
 
 #include "decnet/common/logging.h"
+#include "decnet/common/tls.h"
 
 #include <algorithm>
 #include <random>
@@ -25,6 +26,13 @@ std::string default_api_socket ()
 }
 
 namespace {
+
+#ifndef DN_WITH_DECDHCP
+// DECDHCP is built in only when asked for.
+constexpr const char *no_decdhcp =
+    "DECDHCP is not built into this decnetd: rebuild with make DECDHCP=yes "
+    "(CMake: -DCPPDECNET_DECDHCP=ON) to use a dhcp line or routing dhcp";
+#endif
 
 unsigned to_uint (const std::string &s, const char *what)
 {
@@ -158,6 +166,37 @@ Config Config::from_string (const std::string &text, const std::string &source)
         } catch (const std::exception &e) {
             throw std::runtime_error (where + ": " + e.what ());
         }
+    }
+    // A TLS server line checks callers' tokens against the web accounts,
+    // and takes them on the HTTPS port, where the web server hands them
+    // over: its own port is left out or is the same.
+    for (CircuitConfig &c : cfg.circuits_) {
+        const std::string suffix = ":server";
+        if (!c.tls || c.device.size () < suffix.size ()
+            || c.device.compare (c.device.size () - suffix.size (), suffix.size (), suffix) != 0)
+            continue;
+        if (!cfg.web_config ())
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line checks callers' tokens "
+                                      "against the web accounts, so it needs "
+                                      "an http line with HTTPS");
+        // [host][:port]:server
+        std::string base = c.device.substr (0, c.device.size () - suffix.size ());
+        std::string host = base, port;
+        std::size_t colon = base.rfind (':');
+        std::size_t bracket = base.rfind (']');
+        if (colon != std::string::npos
+            && (bracket == std::string::npos || colon > bracket)) {
+            host = base.substr (0, colon);
+            port = base.substr (colon + 1);
+        }
+        const std::string https = std::to_string (cfg.https_port ());
+        if (!port.empty () && port != https)
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line is on the HTTPS port, "
+                                      + https + ": give :" + https
+                                      + ":server or leave the port out");
+        c.device = host + ":" + https + suffix;
     }
     return cfg;
 }
@@ -329,6 +368,37 @@ void Config::apply (ConfigLine line)
                 }
             }
         }
+        c.tls      = has (line, "tls");
+        c.tls_peer = opt (line, "tls-peer", empty);
+        c.token    = opt (line, "token", empty);
+        if (c.tls || !c.tls_peer.empty () || !c.token.empty ()) {
+            auto ends = [&] (const char *t) {
+                std::string tail = t;
+                return c.device.size () >= tail.size ()
+                    && c.device.compare (c.device.size () - tail.size (),
+                                         tail.size (), tail) == 0;
+            };
+            const bool connect = ends (":connect");
+            if (c.type != "Multinet")
+                throw std::runtime_error ("--tls is for Multinet circuits");
+            if (!c.tls)
+                throw std::runtime_error ("--tls-peer and --token need --tls");
+            if (!tls::available ())
+                throw std::runtime_error ("--tls: this decnetd was built "
+                                          "without OpenSSL");
+            if (!connect && !ends (":server"))
+                throw std::runtime_error ("--tls is for a connect circuit or a "
+                                          "server line (host:port:server), which "
+                                          "makes a circuit for each caller");
+            if (connect && !tls::valid_fingerprint (c.tls_peer))
+                throw std::runtime_error ("--tls on a connect circuit needs "
+                                          "--tls-peer SHA256:<64 hex digits>, "
+                                          "the other node's key fingerprint");
+            if (connect && c.token.empty ())
+                throw std::runtime_error ("--tls on a connect circuit needs "
+                                          "--token, from the other node's "
+                                          "web account");
+        }
         c.raw            = std::move (line);
         // A Multinet server line's name is only the prefix for the circuits
         // it makes, and several may share one.
@@ -385,8 +455,17 @@ void Config::apply (ConfigLine line)
     if (line.command == "http") {
         if (has (line, "http-port"))
             http_port_ = to_uint (opt (line, "http-port", empty), "http-port");
-        if (has (line, "https-port"))
+        // Every page needs a signed-in account, and signing in needs HTTPS,
+        // so pages asked for without --https-port get the usual HTTPS port.
+        // --https-port 0 turns HTTPS off, and with it the sign-in: the
+        // pages are then open to anyone, over plain HTTP.  There may be
+        // more than one http line; one that gives --https-port wins.
+        if (has (line, "https-port")) {
             https_port_ = to_uint (opt (line, "https-port", empty), "https-port");
+            https_port_given_ = true;
+        } else if (has (line, "http-port") && !https_port_given_) {
+            https_port_ = default_https_port;
+        }
         if (has (line, "cert")) https_cert_ = opt (line, "cert", empty);
         if (has (line, "key"))  https_key_  = opt (line, "key", empty);
         if ((https_cert_.empty ()) != (https_key_.empty ()))
@@ -404,6 +483,9 @@ void Config::apply (ConfigLine line)
     }
 
     if (line.command == "dhcp") {
+#ifndef DN_WITH_DECDHCP
+        throw std::runtime_error (no_decdhcp);
+#endif
         if (auto it = line.options.find ("pool"); it != line.options.end ()) {
             for (const std::string &v : it->second) {
                 auto dash = v.find ('-');
@@ -455,9 +537,12 @@ void Config::apply (ConfigLine line)
         if (line.positional.empty ())
             throw std::runtime_error ("routing needs a node address");
         RoutingConfig r;
-        if (line.positional[0] == "dhcp")
+        if (line.positional[0] == "dhcp") {
+#ifndef DN_WITH_DECDHCP
+            throw std::runtime_error (no_decdhcp);
+#endif
             dhcp_client_ = true;        // the address comes from a server
-        else
+        } else
             r.id = Nodeid::parse (line.positional[0]);
         if (has (line, "type")) r.type = node_type (opt (line, "type", empty));
         if (has (line, "maxnodes"))

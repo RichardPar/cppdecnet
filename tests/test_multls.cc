@@ -1,0 +1,270 @@
+// Multinet over TLS: a connect circuit with --tls calls a server line with
+// --tls, which makes a circuit for each caller (MUL-0, ...).  The caller
+// checks the server's key fingerprint and gives a token from one of its
+// web accounts; the server lets in only nodes that account covers.  On the
+// HTTPS port the server shares the web server's listener.
+
+#include "harness.h"
+
+#include "decnet/common/socket.h"
+#include "decnet/common/tls.h"
+#include "decnet/config.h"
+#include "decnet/datalink/datalink.h"
+#include "decnet/datalink/multinet.h"
+#include "decnet/node.h"
+#include "decnet/routing/routing.h"
+#include "decnet/routing/ptp.h"
+
+#include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <set>
+#include <stdexcept>
+#include <thread>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+using namespace decnet;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::uint16_t free_port ()
+{
+    SourceAddress any ("127.0.0.1", 0);
+    Socket s = any.create_server ();
+    if (!s) throw std::runtime_error ("cannot find a free port");
+    sockaddr_storage sa {};
+    socklen_t len = sizeof sa;
+    ::getsockname (s.fd (), reinterpret_cast<sockaddr *> (&sa), &len);
+    return ntohs (reinterpret_cast<sockaddr_in *> (&sa)->sin_port);
+}
+
+template <typename P>
+bool wait_until (P pred, std::chrono::milliseconds timeout = std::chrono::seconds (15))
+{
+    auto deadline = std::chrono::steady_clock::now () + timeout;
+    while (std::chrono::steady_clock::now () < deadline) {
+        if (pred ()) return true;
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+    }
+    return pred ();
+}
+
+template <typename F>
+auto on_node (Node &n, F fn) -> decltype (fn ())
+{
+    using R = decltype (fn ());
+    auto p = std::make_shared<std::promise<R>> ();
+    auto f = p->get_future ();
+    n.add_work (std::make_unique<CallbackWork> ([p, fn] { p->set_value (fn ()); }));
+    if (f.wait_for (std::chrono::seconds (5)) != std::future_status::ready)
+        throw std::runtime_error ("node thread did not answer");
+    return f.get ();
+}
+
+// The router's adjacencies: node number to circuit name.
+std::map<unsigned, std::string> adjacencies (Node &n)
+{
+    return on_node (n, [&n] {
+        std::map<unsigned, std::string> m;
+        for (const auto &[id, adj] : n.routing ()->adjacencies ())
+            m[adj->nodeid ().tid ()] = adj->circuit () ? adj->circuit ()->name () : "";
+        return m;
+    });
+}
+
+struct TempDir {
+    fs::path path;
+    TempDir ()
+    {
+        path = fs::temp_directory_path ()
+             / ("dntls-" + std::to_string (::getpid ()) + "-"
+                + std::to_string (std::chrono::steady_clock::now ()
+                                      .time_since_epoch ().count ()));
+        fs::create_directories (path);
+    }
+    ~TempDir () { std::error_code ec; fs::remove_all (path, ec); }
+    std::string str () const { return path.string (); }
+};
+
+const std::string bob_token = "0123456789abcdef0123456789abcdef";
+
+// A router, 1.1, with web accounts in dir: BOB, a user with 1.100-1.200,
+// whose token is bob_token.  HTTPS, and with it the TLS server, on
+// https_port.  Returns the router's fingerprint in fp.
+std::unique_ptr<Node> make_router (const TempDir &dir, std::uint16_t https_port,
+                                   std::string &fp)
+{
+    {
+        std::ofstream f (dir.path / "web-users");
+        f << "BOSS system $y$x\n"
+          << "BOB user $y$x 1.100-1.200 token=0123:"
+          << tls::sha256_hex (bob_token) << "\n";
+    }
+    std::string cert, key, why;
+    why = tls::identity ("", "", dir.str (), "RTR", cert, key);
+    if (!why.empty ()) throw std::runtime_error (why);
+    fp = tls::key_fingerprint (cert, why);
+    Config cfg = Config::from_string (
+        "routing 1.1 --type l1router\nnode 1.1 RTR\n"
+        "http --https-port " + std::to_string (https_port) + " --state " + dir.str () + "\n"
+        "circuit mul Multinet 127.0.0.1::server --tls --t3 2\n");
+    return std::make_unique<Node> (cfg);
+}
+
+// An endnode 1.<tid> calling the router.
+std::unique_ptr<Node> make_caller (unsigned tid, std::uint16_t port,
+                                   const std::string &fp, const std::string &token)
+{
+    std::string id = "1." + std::to_string (tid);
+    Config cfg = Config::from_string (
+        "routing " + id + " --type endnode\nnode " + id + " END\nnode 1.1 RTR\n"
+        "circuit mul-0 Multinet 127.0.0.1:" + std::to_string (port)
+        + ":connect --tls --tls-peer " + fp + " --token " + token + " --t3 2\n");
+    return std::make_unique<Node> (cfg);
+}
+
+bool caller_up (Node &n) { return n.routing ()->adjacency_count () >= 1; }
+
+}   // namespace
+
+// ---------------------------------------------------------------- config
+
+DN_TEST (multls, the_options_are_checked)
+{
+    const std::string fp = "SHA256:" + std::string (64, 'a');
+    const std::string head = "routing 1.5 --type endnode\nnode 1.5 END\n";
+    // A connect circuit needs the other node's fingerprint and a token.
+    Config ok = Config::from_string (
+        head + "circuit c Multinet h::connect --tls --tls-peer " + fp + " --token t\n");
+    DN_ASSERT (ok.circuits ().front ().tls);
+    DN_ASSERT_EQ (datalink::MultinetDevice::from (ok.circuits ().front ()).dest_port, 443);
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443:connect --tls --token t\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443:connect --tls --tls-peer SHA256:12 --token t\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443:connect --tls --tls-peer " + fp + "\n"));
+    // Only connect and server: the answering end makes a circuit per caller.
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443:listen --tls\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443 --tls\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Ethernet eth0 --tls\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h:443:connect --token t\n"));
+    // A server checks tokens against the web accounts, so needs HTTPS.
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        "routing 1.1 --type l1router\nnode 1.1 RTR\n"
+        "circuit mul Multinet :443:server --tls\n"));
+    const std::string rtr = "routing 1.1 --type l1router\nnode 1.1 RTR\n"
+                            "http --https-port 8443 --state /tmp/x\n";
+    Config srv = Config::from_string (rtr + "circuit mul Multinet :8443:server --tls\n");
+    DN_ASSERT (srv.circuits ().front ().tls);
+    // It is on the HTTPS port: left out, it is that; another is an error.
+    for (const char *dev : { ":server", "::server", "127.0.0.1::server" }) {
+        Config c = Config::from_string (rtr + "circuit mul Multinet " + dev + " --tls\n");
+        DN_ASSERT_EQ (datalink::MultinetDevice::from (c.circuits ().front ()).source_port, 8443);
+    }
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        rtr + "circuit mul Multinet :9000:server --tls\n"));
+}
+
+DN_TEST (multls, fingerprints)
+{
+    TempDir d;
+    std::string cert, key, why;
+    DN_ASSERT (tls::identity ("", "", d.str (), "X", cert, key).empty ());
+    std::string fp = tls::key_fingerprint (cert, why);
+    DN_ASSERT (tls::valid_fingerprint (fp));
+    // The same key the next time.
+    DN_ASSERT (tls::identity ("", "", d.str (), "X", cert, key).empty ());
+    DN_ASSERT_EQ (tls::key_fingerprint (cert, why), fp);
+    std::string upper = fp;
+    for (char &c : upper) c = static_cast<char> (std::toupper (static_cast<unsigned char> (c)));
+    DN_ASSERT (tls::same_fingerprint (fp, upper));
+    DN_ASSERT (!tls::same_fingerprint (fp, "SHA256:" + std::string (64, '0')));
+}
+
+// ------------------------------------------------------------ connections
+
+DN_TEST (multls, a_caller_in_its_range_comes_up_on_its_own_circuit)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    std::string fp;
+    auto r = make_router (d, port, fp);
+    auto e = make_caller (120, port, fp, bob_token);
+    r->start (); e->start ();
+    DN_ASSERT (wait_until ([&] { return adjacencies (*r).count (120) == 1; }));
+    DN_ASSERT_EQ (adjacencies (*r)[120], std::string ("MUL-0"));
+    DN_ASSERT (wait_until ([&] { return on_node (*e, [&] { return caller_up (*e); }); }));
+    // The circuit knows whose token it came in on, for the pages to show.
+    DN_ASSERT_EQ (on_node (*r, [&] {
+        const datalink::Datalink *dl = r->datalink ()->circuit ("MUL-0");
+        return dl && dl->admission () ? dl->admission ()->account : std::string ();
+    }), std::string ("BOB"));
+    e->stop (); r->stop ();
+}
+
+DN_TEST (multls, the_https_port_carries_both_pages_and_multinet)
+{
+    TempDir d;
+    std::uint16_t https = free_port ();
+    std::string fp;
+    auto r = make_router (d, https, fp);
+    auto e = make_caller (150, https, fp, bob_token);
+    r->start (); e->start ();
+    DN_ASSERT (wait_until ([&] { return adjacencies (*r).count (150) == 1; }));
+    DN_ASSERT_EQ (adjacencies (*r)[150], std::string ("MUL-0"));
+
+    // A browser on the same port still gets the pages: here the sign-in.
+    std::string why;
+    auto ctx = tls::Context::client ("http/1.1", why);
+    DN_ASSERT (ctx != nullptr);
+    HostAddress to ("127.0.0.1", https);
+    Socket s = create_connection (to, SourceAddress ("", 0));
+    DN_ASSERT (s.valid ());
+    DN_ASSERT (!poll_socket (s.fd (), false, true, 5000).timeout);
+    tls::Session ts (*ctx, s.fd (), false);
+    DN_ASSERT (ts.handshake (5000).empty ());
+    DN_ASSERT (ts.write_all ("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 5000));
+    std::string line;
+    DN_ASSERT (ts.read_line (line, 5000));
+    DN_ASSERT (line.find ("303") != std::string::npos);
+    e->stop (); r->stop ();
+}
+
+DN_TEST (multls, a_caller_outside_the_tokens_range_is_refused)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    std::string fp;
+    auto r = make_router (d, port, fp);
+    auto e = make_caller (300, port, fp, bob_token);       // BOB has 1.100-1.200
+    r->start (); e->start ();
+    DN_ASSERT (!wait_until ([&] { return adjacencies (*r).count (300) == 1; },
+                            std::chrono::seconds (5)));
+    e->stop (); r->stop ();
+}
+
+DN_TEST (multls, a_wrong_token_or_fingerprint_gets_nowhere)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    std::string fp;
+    auto r = make_router (d, port, fp);
+    auto bad_token = make_caller (120, port, fp, "not-a-token");
+    auto bad_peer = make_caller (121, port, "SHA256:" + std::string (64, '0'), bob_token);
+    r->start (); bad_token->start (); bad_peer->start ();
+    DN_ASSERT (!wait_until ([&] { return !adjacencies (*r).empty (); },
+                            std::chrono::seconds (5)));
+    DN_ASSERT (on_node (*r, [&] { return r->routing ()->circuits ().empty (); }));
+    bad_peer->stop (); bad_token->stop (); r->stop ();
+}

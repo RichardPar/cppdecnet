@@ -339,7 +339,7 @@ DN_TEST (http, a_page_is_served_over_a_real_connection)
     // Port 0: the system picks one, which keeps the test from colliding
     // with whatever else is on this machine.
     Config c = Config::from_string (std::string (conf)
-                                    + "http --http-port 0\n");
+                                    + "http --http-port 0 --https-port 0\n");
     Node n (c);
     n.start ();
 

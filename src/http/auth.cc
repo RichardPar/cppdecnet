@@ -1,5 +1,7 @@
 #include "decnet/http/auth.h"
 
+#include "decnet/common/tls.h"
+
 #include "decnet/common/logging.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/liveconfig.h"
@@ -8,6 +10,8 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -86,7 +90,175 @@ bool same_secret (const std::string &a, const std::string &b) noexcept
 
 const char *role_name (Role r) noexcept
 {
-    return r == Role::admin ? "admin" : "viewer";
+    switch (r) {
+    case Role::system: return "system";
+    case Role::zone:   return "zone";
+    case Role::user:   break;
+    }
+    return "user";
+}
+
+const char *role_title (Role r) noexcept
+{
+    switch (r) {
+    case Role::system: return "System";
+    case Role::zone:   return "Zone admin";
+    case Role::user:   break;
+    }
+    return "User";
+}
+
+std::optional<Role> parse_role (const std::string &raw)
+{
+    std::string s = raw;
+    for (char &c : s) c = static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
+    if (s == "system" || s == "admin") return Role::system;
+    if (s == "zone" || s == "zone admin" || s == "zoneadmin") return Role::zone;
+    if (s == "user" || s == "viewer") return Role::user;
+    return std::nullopt;
+}
+
+// ----------------------------------------------------------- allocations
+
+std::string AddressRange::str () const
+{
+    return first == last ? first.str () : first.str () + "-" + last.str ();
+}
+
+bool WebAccount::covers (Nodeid a) const noexcept
+{
+    switch (role) {
+    case Role::system:
+        return true;
+    case Role::zone:
+        return std::find (areas.begin (), areas.end (), a.area ()) != areas.end ();
+    case Role::user:
+        for (const AddressRange &r : ranges)
+            if (r.contains (a)) return true;
+        return false;
+    }
+    return false;
+}
+
+bool WebAccount::covers (const AddressRange &r) const noexcept
+{
+    switch (role) {
+    case Role::system:
+        return true;
+    case Role::zone:
+        return covers (r.first);        // a range is inside one area
+    case Role::user:
+        for (const AddressRange &mine : ranges)
+            if (mine.contains (r.first) && mine.contains (r.last)) return true;
+        return false;
+    }
+    return false;
+}
+
+bool WebAccount::manages (const WebAccount &other) const noexcept
+{
+    if (other.name == name) return false;
+    if (role == Role::system) return true;
+    if (role != Role::zone || other.role != Role::user || other.ranges.empty ())
+        return false;
+    for (const AddressRange &r : other.ranges)
+        if (!covers (r)) return false;
+    return true;
+}
+
+std::string WebAccount::allocation () const
+{
+    std::string out;
+    if (role == Role::zone) {
+        for (unsigned a : areas) {
+            if (!out.empty ()) out += ",";
+            out += std::to_string (a);
+        }
+    } else if (role == Role::user) {
+        for (const AddressRange &r : ranges) {
+            if (!out.empty ()) out += ",";
+            out += r.str ();
+        }
+    }
+    return out;
+}
+
+Allocation parse_allocation (Role role, const std::string &text, std::string &why)
+{
+    Allocation out;
+    why.clear ();
+    if (role == Role::system) return out;
+    // Items separated by commas or spaces.
+    std::vector<std::string> items;
+    std::string cur;
+    for (char c : text) {
+        if (c == ',' || std::isspace (static_cast<unsigned char> (c))) {
+            if (!cur.empty ()) items.push_back (cur);
+            cur.clear ();
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty ()) items.push_back (cur);
+    if (items.size () > 32) { why = "at most 32 areas or ranges"; return {}; }
+
+    for (const std::string &it : items) {
+        if (role == Role::zone) {
+            unsigned a = 0;
+            bool digits = !it.empty () && it.size () <= 2;
+            for (char c : it) digits = digits && std::isdigit (static_cast<unsigned char> (c));
+            if (digits) a = static_cast<unsigned> (std::stoul (it));
+            if (!digits || a < 1 || a > 63) {
+                why = "\"" + it + "\" is not an area: a zone admin's areas are numbers 1 to 63";
+                return {};
+            }
+            if (std::find (out.areas.begin (), out.areas.end (), a) == out.areas.end ())
+                out.areas.push_back (a);
+            continue;
+        }
+        // A user's: FIRST-LAST, or one address.  LAST may be just a
+        // node number, in FIRST's area.
+        AddressRange r;
+        try {
+            auto dash = it.find ('-');
+            std::string a = it.substr (0, dash);
+            if (a.find ('.') == std::string::npos) throw std::invalid_argument ("x");
+            r.first = Nodeid::parse (a);
+            if (dash == std::string::npos) {
+                r.last = r.first;
+            } else {
+                std::string b = it.substr (dash + 1);
+                if (b.find ('.') == std::string::npos)
+                    b = std::to_string (r.first.area ()) + "." + b;
+                r.last = Nodeid::parse (b);
+            }
+        } catch (const std::exception &) {
+            why = "\"" + it + "\" is not a range: write it as 1.100-1.200, 1.100-200 or 1.5";
+            return {};
+        }
+        if (r.first.area () < 1 || r.first.tid () < 1) {
+            why = "\"" + it + "\": addresses start at 1.1";
+            return {};
+        }
+        if (r.first.area () != r.last.area ()) {
+            why = "\"" + it + "\": a range is inside one area";
+            return {};
+        }
+        if (r.last < r.first) {
+            why = "\"" + it + "\": the range runs from low to high";
+            return {};
+        }
+        for (const AddressRange &o : out.ranges)
+            if (o.overlaps (r)) {
+                why = "\"" + it + "\" overlaps " + o.str ();
+                return {};
+            }
+        out.ranges.push_back (r);
+    }
+    std::sort (out.areas.begin (), out.areas.end ());
+    std::sort (out.ranges.begin (), out.ranges.end (),
+               [] (const AddressRange &a, const AddressRange &b) { return a.first < b.first; });
+    return out;
 }
 
 // ------------------------------------------------------------- accounts
@@ -99,11 +271,57 @@ WebAccounts::WebAccounts (std::string path) : path_ (std::move (path))
         if (auto h = raw.find ('#'); h != std::string::npos) raw.erase (h);
         std::istringstream in (raw);
         WebAccount a;
-        std::string role;
+        std::string role, alloc, word;
         if (!(in >> a.name >> role >> a.hash)) continue;
+        while (in >> word) {
+            if (word.rfind ("token=", 0) == 0) {
+                std::string t = word.substr (6);
+                if (auto c = t.find (':'); c != std::string::npos) {
+                    a.token_hint = t.substr (0, c);
+                    a.token_hash = t.substr (c + 1);
+                }
+            } else if (alloc.empty ()) {
+                alloc = word;
+            }
+        }
         a.name = upper (a.name);
-        a.role = role == "admin" ? Role::admin : Role::viewer;
+        // Anything unknown gets the least: a user with nothing to change.
+        a.role = parse_role (role).value_or (Role::user);
+        std::string why;
+        Allocation al = parse_allocation (a.role, alloc, why);
+        if (!why.empty ())
+            DN_WARN ("web configuration: account {} in {}: {}; it has no allocation",
+                     a.name, path_, why);
+        a.areas = std::move (al.areas);
+        a.ranges = std::move (al.ranges);
         accounts_.push_back (std::move (a));
+    }
+
+    invites_path_ = (std::filesystem::path (path_).parent_path () / "web-invites").string ();
+    std::ifstream fi (invites_path_);
+    while (std::getline (fi, raw)) {
+        if (auto h = raw.find ('#'); h != std::string::npos) raw.erase (h);
+        std::istringstream in (raw);
+        Invite v;
+        std::string code, role, alloc, word;
+        if (!(in >> code >> role >> v.expires >> v.by)) continue;
+        auto c = code.find (':');
+        if (c == std::string::npos) continue;
+        v.hint = code.substr (0, c);
+        v.hash = code.substr (c + 1);
+        auto r = parse_role (role);
+        if (!r) continue;
+        v.role = *r;
+        while (in >> word) {
+            if (word.rfind ("name=", 0) == 0) v.name = upper (word.substr (5));
+            else if (alloc.empty ()) alloc = word;
+        }
+        std::string why;
+        Allocation al = parse_allocation (v.role, alloc, why);
+        if (!why.empty ()) continue;
+        v.areas = std::move (al.areas);
+        v.ranges = std::move (al.ranges);
+        invites_.push_back (std::move (v));
     }
 }
 
@@ -147,31 +365,104 @@ std::string WebAccounts::check_password (const std::string &password)
     return {};
 }
 
+std::string WebAccounts::check_allocation (const std::string &name, Role role,
+                                           const Allocation &alloc) const
+{
+    if (role == Role::zone && alloc.areas.empty ())
+        return "a zone admin needs at least one area";
+    if (role != Role::user) return {};
+    const long long now = static_cast<long long> (std::time (nullptr));
+    for (const Invite &v : invites_) {
+        if (v.expires <= now) continue;
+        for (const AddressRange &r : alloc.ranges)
+            for (const AddressRange &theirs : v.ranges)
+                if (r.overlaps (theirs))
+                    return r.str () + " overlaps " + theirs.str ()
+                         + ", which is held for an invite " + v.by + " made";
+    }
+    for (const WebAccount &o : accounts_) {
+        if (o.name == name || o.role != Role::user) continue;
+        for (const AddressRange &r : alloc.ranges)
+            for (const AddressRange &theirs : o.ranges)
+                if (r.overlaps (theirs))
+                    return r.str () + " overlaps " + theirs.str () + ", which is "
+                         + o.name + "'s";
+    }
+    return {};
+}
+
 std::string WebAccounts::add (const std::string &raw, const std::string &password,
-                              Role role)
+                              Role role, const Allocation &alloc,
+                              std::string *token_out)
 {
     std::string name = upper (raw);
     if (std::string why = check_name (name); !why.empty ()) return why;
     if (find (name)) return "there is already an account " + name;
     if (std::string why = check_password (password); !why.empty ()) return why;
+    if (std::string why = check_allocation (name, role, alloc); !why.empty ()) return why;
     std::string hash = dap::hash_password (password);
     if (hash.size () < 13) return "could not hash that password";
-    accounts_.push_back ({ name, role, hash });
+    WebAccount a { name, role, hash, {}, {}, {}, {} };
+    if (role == Role::zone) a.areas = alloc.areas;
+    if (role == Role::user) a.ranges = alloc.ranges;
+    // Its token, for a node of its to connect with.
+    std::string token = random_token (16);
+    if (std::string h = tls::sha256_hex (token); !token.empty () && !h.empty ()) {
+        a.token_hint = token.substr (0, 4);
+        a.token_hash = h;
+        if (token_out) *token_out = token;
+    }
+    accounts_.push_back (a);
     if (std::string err = save (); !err.empty ()) {
         accounts_.pop_back ();
         return err;
     }
-    DN_INFO ("web configuration: account {} added ({})", name, role_name (role));
+    DN_INFO ("web configuration: account {} added ({}{}{})", name, role_name (role),
+             a.allocation ().empty () ? "" : " ", a.allocation ());
     return {};
 }
 
 std::string WebAccounts::normal (const std::string &name) { return upper (name); }
 
-std::size_t WebAccounts::admins () const
+std::string WebAccounts::new_token (const std::string &name, std::string &token)
+{
+    std::string n = upper (name);
+    auto it = std::find_if (accounts_.begin (), accounts_.end (),
+                            [&] (const WebAccount &a) { return a.name == n; });
+    if (it == accounts_.end ()) return "there is no account " + n;
+    std::string t = random_token (16);
+    std::string h = tls::sha256_hex (t);
+    if (t.empty () || h.empty ())
+        return "this decnetd cannot make tokens: it was built without OpenSSL";
+    WebAccount before = *it;
+    it->token_hint = t.substr (0, 4);
+    it->token_hash = h;
+    if (std::string err = save (); !err.empty ()) {
+        *it = before;
+        return err;
+    }
+    DN_INFO ("web configuration: account {} has a new token", n);
+    token = t;
+    return {};
+}
+
+const WebAccount *WebAccounts::by_token (const std::string &token) const
+{
+    if (token.empty ()) return nullptr;
+    std::string h = tls::sha256_hex (token);
+    if (h.empty ()) return nullptr;
+    const WebAccount *found = nullptr;
+    // Every account is looked at, the same way, whichever matches.
+    for (const WebAccount &a : accounts_)
+        if (same_secret (a.token_hash, h) && !a.token_hash.empty ()) found = &a;
+    return found;
+}
+
+std::size_t WebAccounts::systems () const
 {
     return static_cast<std::size_t> (std::count_if (
         accounts_.begin (), accounts_.end (),
-        [] (const WebAccount &a) { return a.role == Role::admin; }));
+        [] (const WebAccount &a) { return a.role == Role::system; }));
 }
 
 std::string WebAccounts::remove (const std::string &raw)
@@ -180,8 +471,8 @@ std::string WebAccounts::remove (const std::string &raw)
     auto it = std::find_if (accounts_.begin (), accounts_.end (),
                             [&] (const WebAccount &a) { return a.name == name; });
     if (it == accounts_.end ()) return "there is no account " + name;
-    if (it->role == Role::admin && admins () == 1)
-        return "that is the last admin account";
+    if (it->role == Role::system && systems () == 1)
+        return "that is the last system account";
     WebAccount gone = *it;
     accounts_.erase (it);
     if (std::string err = save (); !err.empty ()) {
@@ -192,20 +483,26 @@ std::string WebAccounts::remove (const std::string &raw)
     return {};
 }
 
-std::string WebAccounts::set_role (const std::string &raw, Role role)
+std::string WebAccounts::set_role (const std::string &raw, Role role,
+                                   const Allocation &alloc)
 {
     std::string name = upper (raw);
     for (WebAccount &a : accounts_) {
         if (a.name != name) continue;
-        if (a.role == Role::admin && role != Role::admin && admins () == 1)
-            return "that is the last admin account";
-        Role was = a.role;
+        if (a.role == Role::system && role != Role::system && systems () == 1)
+            return "that is the last system account";
+        if (std::string why = check_allocation (name, role, alloc); !why.empty ())
+            return why;
+        WebAccount was = a;
         a.role = role;
+        a.areas = role == Role::zone ? alloc.areas : std::vector<unsigned> {};
+        a.ranges = role == Role::user ? alloc.ranges : std::vector<AddressRange> {};
         if (std::string err = save (); !err.empty ()) {
-            a.role = was;
+            a = was;
             return err;
         }
-        DN_INFO ("web configuration: account {} is now {}", name, role_name (role));
+        DN_INFO ("web configuration: account {} is now {}{}{}", name, role_name (role),
+                 a.allocation ().empty () ? "" : " ", a.allocation ());
         return {};
     }
     return "there is no account " + name;
@@ -238,10 +535,155 @@ std::string WebAccounts::save ()
     o << "# web-users -- accounts for the web configuration pages.\n"
          "# decnetd writes this file.\n"
          "#\n"
-         "# name    role    password hash\n";
-    for (const WebAccount &a : accounts_)
-        o << a.name << " " << role_name (a.role) << " " << a.hash << "\n";
+         "#\n"
+         "# role is system, zone (a zone admin, for the areas listed) or user\n"
+         "# (for the address ranges listed).\n"
+         "#\n"
+         "# A token is for another node to connect by Multinet over TLS:\n"
+         "# its first characters and its SHA-256.\n"
+         "#\n"
+         "# name    role    password hash    allocation    token\n";
+    for (const WebAccount &a : accounts_) {
+        o << a.name << " " << role_name (a.role) << " " << a.hash;
+        if (std::string al = a.allocation (); !al.empty ()) o << " " << al;
+        if (!a.token_hash.empty ())
+            o << " token=" << a.token_hint << ":" << a.token_hash;
+        o << "\n";
+    }
     return write_file_atomic (path_, o.str (), 0600);
+}
+
+// -------------------------------------------------------------- invites
+
+WebAccount Invite::as_account () const
+{
+    WebAccount a;
+    a.name = name;
+    a.role = role;
+    a.areas = areas;
+    a.ranges = ranges;
+    return a;
+}
+
+std::vector<Invite> WebAccounts::invites () const
+{
+    const long long now = static_cast<long long> (std::time (nullptr));
+    std::vector<Invite> out;
+    for (const Invite &v : invites_)
+        if (v.expires > now) out.push_back (v);
+    return out;
+}
+
+std::string WebAccounts::invite (Role role, const Allocation &alloc,
+                                 const std::string &by, const std::string &raw_name,
+                                 std::string &code, long long life)
+{
+    if (life <= 0 || life > invite_life_max)
+        return "an invite lasts from a few minutes to 30 days";
+    std::string name = upper (raw_name);
+    if (!name.empty ()) {
+        if (std::string why = check_name (name); !why.empty ()) return why;
+        if (find (name)) return "there is already an account " + name;
+        for (const Invite &v : invites ())
+            if (v.name == name) return "there is already an invite for " + name;
+    }
+    if (role == Role::user && alloc.ranges.empty ())
+        return "an invite for a user needs a range, as 1.100-1.200";
+    if (std::string why = check_allocation ({}, role, alloc); !why.empty ()) return why;
+    std::string c = random_token (16);
+    std::string h = tls::sha256_hex (c);
+    if (c.empty () || h.empty ())
+        return "this decnetd cannot make invites: it was built without OpenSSL";
+    Invite v;
+    v.hint = c.substr (0, 4);
+    v.hash = h;
+    v.role = role;
+    if (role == Role::zone) v.areas = alloc.areas;
+    if (role == Role::user) v.ranges = alloc.ranges;
+    v.by = upper (by);
+    v.name = name;
+    v.expires = static_cast<long long> (std::time (nullptr)) + life;
+    invites_.push_back (v);
+    if (std::string err = save_invites (); !err.empty ()) {
+        invites_.pop_back ();
+        return err;
+    }
+    DN_INFO ("web configuration: {} made an invite ({}{}{}{}{})", v.by, role_name (role),
+             v.allocation ().empty () ? "" : " ", v.allocation (),
+             name.empty () ? "" : " for ", name);
+    code = c;
+    return {};
+}
+
+std::optional<Invite> WebAccounts::find_invite (const std::string &code) const
+{
+    if (code.empty ()) return std::nullopt;
+    std::string h = tls::sha256_hex (code);
+    if (h.empty ()) return std::nullopt;
+    const long long now = static_cast<long long> (std::time (nullptr));
+    std::optional<Invite> found;
+    for (const Invite &v : invites_)
+        if (same_secret (v.hash, h) && v.expires > now) found = v;
+    return found;
+}
+
+std::string WebAccounts::cancel_invite (const std::string &hash)
+{
+    auto it = std::find_if (invites_.begin (), invites_.end (),
+                            [&] (const Invite &v) { return v.hash == hash; });
+    if (hash.empty () || it == invites_.end ()) return "there is no such invite";
+    Invite gone = *it;
+    invites_.erase (it);
+    if (std::string err = save_invites (); !err.empty ()) {
+        invites_.push_back (gone);
+        return err;
+    }
+    DN_INFO ("web configuration: invite {} cancelled", gone.hint);
+    return {};
+}
+
+std::string WebAccounts::accept_invite (const std::string &code, const std::string &name,
+                                        const std::string &password, std::string *token)
+{
+    auto v = find_invite (code);
+    if (!v) return "that invite is not recognised: it may have been used, cancelled "
+                   "or have expired";
+    // Out of the way, so its own ranges are not held against it.
+    auto it = std::find_if (invites_.begin (), invites_.end (),
+                            [&] (const Invite &x) { return x.hash == v->hash; });
+    invites_.erase (it);
+    Allocation alloc { v->areas, v->ranges };
+    if (std::string why = add (name, password, v->role, alloc, token); !why.empty ()) {
+        invites_.push_back (*v);
+        return why;
+    }
+    if (std::string err = save_invites (); !err.empty ())
+        DN_WARN ("web configuration: invite {} used but still on file: {}", v->hint, err);
+    return {};
+}
+
+std::string WebAccounts::save_invites ()
+{
+    const long long now = static_cast<long long> (std::time (nullptr));
+    invites_.erase (std::remove_if (invites_.begin (), invites_.end (),
+                                    [now] (const Invite &v) { return v.expires <= now; }),
+                    invites_.end ());
+    std::ostringstream o;
+    o << "# web-invites -- invitations to make a web account.\n"
+         "# decnetd writes this file.\n"
+         "#\n"
+         "# The code's first characters and SHA-256; the role and allocation the\n"
+         "# account will have; when it expires (seconds since 1970); who made it.\n"
+         "#\n"
+         "# code    role    expires    by    allocation    name=suggested\n";
+    for (const Invite &v : invites_) {
+        o << v.hint << ":" << v.hash << " " << role_name (v.role) << " " << v.expires
+          << " " << v.by;
+        if (std::string al = v.allocation (); !al.empty ()) o << " " << al;
+        if (!v.name.empty ()) o << " name=" << v.name;
+        o << "\n";
+    }
+    return write_file_atomic (invites_path_, o.str (), 0600);
 }
 
 // ------------------------------------------------------------- sessions
@@ -254,6 +696,7 @@ const Session &Sessions::open (const WebAccount &who)
     s.csrf = random_token ();
     s.user = who.name;
     s.role = who.role;
+    s.allocation = who.allocation ();
     s.created = s.used = std::chrono::steady_clock::now ();
     auto [it, ok] = by_token_.emplace (s.token, std::move (s));
     return it->second;
@@ -287,29 +730,57 @@ void Sessions::sweep ()
 
 // ------------------------------------------------------------- throttle
 
-bool LoginThrottle::allowed (const std::string &addr)
+namespace {
+constexpr auto throttle_window = std::chrono::minutes (10);    // failures counted in
+constexpr auto throttle_lock   = std::chrono::minutes (5);
+constexpr unsigned throttle_fails = 5;
+constexpr std::size_t throttle_prune_at = 4096;                 // entries
+}
+
+std::string LoginThrottle::key (const std::string &addr, const std::string &account)
 {
-    auto it = by_addr_.find (addr);
-    if (it == by_addr_.end ()) return true;
+    // Account names are case blind; a name too long to be one is still
+    // one name, cut short.
+    return addr + " " + upper (account.substr (0, 64));
+}
+
+void LoginThrottle::prune (std::chrono::steady_clock::time_point now)
+{
+    for (auto it = entries_.begin (); it != entries_.end ();)
+        if (now >= it->second.locked_until && now - it->second.first > throttle_window)
+            it = entries_.erase (it);
+        else
+            ++it;
+}
+
+bool LoginThrottle::allowed (const std::string &addr, const std::string &account)
+{
+    auto it = entries_.find (key (addr, account));
+    if (it == entries_.end ()) return true;
     return std::chrono::steady_clock::now () >= it->second.locked_until;
 }
 
-void LoginThrottle::failed (const std::string &addr)
+void LoginThrottle::failed (const std::string &addr, const std::string &account)
 {
     auto now = std::chrono::steady_clock::now ();
-    Entry &e = by_addr_[addr];
-    if (e.fails == 0 || now - e.first > std::chrono::minutes (10)) {
+    if (entries_.size () >= throttle_prune_at) prune (now);
+    Entry &e = entries_[key (addr, account)];
+    if (e.fails == 0 || now - e.first > throttle_window) {
         e.fails = 0;
         e.first = now;
     }
-    if (++e.fails >= 5) {
-        e.locked_until = now + std::chrono::minutes (5);
+    if (++e.fails >= throttle_fails) {
+        e.locked_until = now + throttle_lock;
         e.fails = 0;
-        DN_WARN ("web configuration: too many failed logins from {}", addr);
+        DN_WARN ("web configuration: too many failed logins for \"{}\" from {}",
+                 upper (account.substr (0, 64)), addr);
     }
 }
 
-void LoginThrottle::succeeded (const std::string &addr) { by_addr_.erase (addr); }
+void LoginThrottle::succeeded (const std::string &addr, const std::string &account)
+{
+    entries_.erase (key (addr, account));
+}
 
 // --------------------------------------------------------- home network
 
@@ -360,7 +831,34 @@ unsigned mask_bits (const unsigned char *m, unsigned len)
     return n;
 }
 
+bool is_loopback (const Ip &ip)
+{
+    if (ip.len == 4) return ip.b[0] == 127;
+    static const unsigned char lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
+    return ip.len == 16 && std::memcmp (ip.b.data (), lo, 16) == 0;
+}
+
 }   // namespace
+
+std::string client_address (const std::string &peer, const std::string &cf_ip)
+{
+    if (cf_ip.empty ()) return peer;
+    std::string addr = peer, port;
+    if (auto c = addr.rfind (':'); c != std::string::npos) {
+        port = addr.substr (c + 1);
+        addr.erase (c);
+    }
+    auto from = parse_ip (addr);
+    if (!from || !is_loopback (*from)) return peer;
+    // Only a plain address: nothing a log line or a later parse could
+    // take for something else.
+    std::string v = cf_ip;
+    while (!v.empty () && (v.back () == ' ' || v.back () == '\t')) v.pop_back ();
+    if (v.empty () || v.size () > 45 || !parse_ip (v)
+        || v.find_first_not_of ("0123456789abcdefABCDEF:.") != std::string::npos)
+        return peer;
+    return v + ":" + port;
+}
 
 bool on_home_network (const std::string &client,
                       const std::vector<std::string> &networks)
@@ -373,11 +871,7 @@ bool on_home_network (const std::string &client,
     if (!ip) return false;
 
     // The loopback: the node itself.
-    if (ip->len == 4 && ip->b[0] == 127) return true;
-    if (ip->len == 16) {
-        static const unsigned char lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
-        if (std::memcmp (ip->b.data (), lo, 16) == 0) return true;
-    }
+    if (is_loopback (*ip)) return true;
 
     if (!networks.empty ()) {
         for (const std::string &n : networks) {
