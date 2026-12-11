@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -310,6 +311,17 @@ Bytes request (const std::string &program)
     return q.encode_packet ();
 }
 
+template <typename P>
+bool wait_until (P pred, std::chrono::milliseconds timeout)
+{
+    auto deadline = std::chrono::steady_clock::now () + timeout;
+    while (std::chrono::steady_clock::now () < deadline) {
+        if (pred ()) return true;
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+    }
+    return pred ();
+}
+
 template <typename F>
 auto on_node (Node &n, F fn) -> decltype (fn ())
 {
@@ -413,6 +425,112 @@ DN_TEST (autoconfig, a_station_gets_its_file_by_mop_load)
     st.send (load_multicast (), mac ("08-00-2b-00-00-78"), request ("CONFIG_FFFF"));
     DN_ASSERT (!st.next (from, 600));
     n.stop ();
+}
+
+// ------------------------------------------------------------- the client
+
+DN_TEST (autoconfig, routing_mop_needs_an_ethernet_with_mop)
+{
+    TempDir d;
+    Config c = Config::from_string (
+        "routing mop --type endnode\nhttp --state " + d.path.string () + "\n"
+        "circuit eth-0 Ethernet udp:1:127.0.0.1:2\n");
+    DN_ASSERT_THROWS (std::runtime_error, c.finish_mop_client ());
+}
+
+DN_TEST (autoconfig, routing_mop_takes_the_stored_address)
+{
+    TempDir d;
+    const std::string head = "routing mop --type endnode\nhttp --state "
+        + d.path.string () + "\ncircuit eth-0 Ethernet udp:1:127.0.0.1:2 --mop\n";
+
+    // Nothing stored: a temporary address in area 63.
+    Config fresh = Config::from_string (head);
+    fresh.finish_mop_client ();
+    DN_ASSERT (fresh.mop_bootstrapping ());
+    DN_ASSERT_EQ (fresh.routing ()->id.area (), 63u);
+
+    // The file as a server sends it.
+    std::ofstream (d.path / "mop-address")
+        << "ADDRESS 29.160\nNAME HOMER\nEXPIRES NEVER\nSERVER 29.150 SERVER\n";
+    Config kept = Config::from_string (head);
+    kept.finish_mop_client ();
+    DN_ASSERT (!kept.mop_bootstrapping ());
+    DN_ASSERT_EQ (kept.routing ()->id, at ("29.160"));
+    auto name_of = [] (const Config &c) {
+        for (const NodeConfig &n : c.nodes ())
+            if (n.id == c.routing ()->id) return n.name;
+        return std::string ();
+    };
+    DN_ASSERT_EQ (name_of (kept), std::string ("HOMER"));
+    // No NAME from the server: one made from the address.
+    std::ofstream (d.path / "mop-address") << "ADDRESS 29.160\n";
+    Config unnamed = Config::from_string (head);
+    unnamed.finish_mop_client ();
+    DN_ASSERT_EQ (name_of (unnamed), std::string ("N74A0"));
+
+    std::ofstream (d.path / "mop-address") << "ADDRESS rubbish\n";
+    Config bad = Config::from_string (head);
+    bad.finish_mop_client ();
+    DN_ASSERT (bad.mop_bootstrapping ());
+}
+
+DN_TEST (autoconfig, a_node_gets_its_address_over_vxlan_and_renews_it)
+{
+    TempDir sd, cd;
+    const std::uint16_t port = free_udp_port ();
+    Config scfg = Config::from_string (
+        "routing 29.150 --type endnode\nnode 29.150 SERVER\n"
+        "http --state " + sd.path.string () + "\n"
+        "circuit eth-0 Ethernet vxlan:" + std::to_string (port)
+        + ":9:127.0.0.1 --random-address --mop\n");
+    Node s (scfg);
+    DN_ASSERT (s.mop ()->autoconfig ()->set_settings (range ("29.160", "29.199", 0)).empty ());
+    s.start ();
+
+    const std::string ctext = "routing mop --type endnode\nhttp --state "
+        + cd.path.string () + "\ncircuit eth-0 Ethernet vxlan:127.0.0.1:"
+        + std::to_string (port) + ":9 --mop\n";
+    const fs::path stored = cd.path / "mop-address";
+    {
+        Config ccfg = Config::from_string (ctext);
+        ccfg.finish_mop_client ();
+        DN_ASSERT (ccfg.mop_bootstrapping ());
+        Node c (ccfg);
+        std::atomic<bool> restarted { false };
+        c.set_restart_hook ([&] { restarted = true; });
+        c.start ();
+        DN_ASSERT (wait_until ([&] { return restarted.load (); }, std::chrono::seconds (15)));
+        c.stop ();
+    }
+    std::string text;
+    {
+        std::ifstream f (stored);
+        std::getline (f, text, '\0');
+    }
+    DN_ASSERT (text.find ("ADDRESS 29.160\n") == 0);
+    DN_ASSERT (text.find ('\r') == std::string::npos);
+
+    // Started again on it: renewed from its DECnet address, not changed.
+    Config again = Config::from_string (ctext);
+    again.finish_mop_client ();
+    DN_ASSERT (!again.mop_bootstrapping ());
+    DN_ASSERT_EQ (again.routing ()->id, at ("29.160"));
+    fs::remove (stored);
+    {
+        Node c (again);
+        std::atomic<bool> restarted { false };
+        c.set_restart_hook ([&] { restarted = true; });
+        c.start ();
+        DN_ASSERT (wait_until ([&] { return fs::exists (stored); }, std::chrono::seconds (15)));
+        std::this_thread::sleep_for (std::chrono::milliseconds (300));
+        DN_ASSERT (!restarted.load ());
+        c.stop ();
+    }
+    auto leases = on_node (s, [&] { return s.mop ()->autoconfig ()->leases (); });
+    DN_ASSERT_EQ (leases.size (), std::size_t (1));
+    DN_ASSERT_EQ (leases.front ().address, at ("29.160"));
+    s.stop ();
 }
 
 #else   // !DN_WITH_MOPAUTO

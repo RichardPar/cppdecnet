@@ -874,7 +874,7 @@ Response Server::config_page (const Request &req, Session *s,
                  "stops it at once: Multinet (<code>host:port:connect</code>, "
                  "<code>:listen</code>, <code>:server</code>, UDP), Ethernet "
                  "(<code>udp:</code>, <code>tap:</code>, <code>pcap:</code>, "
-                 "<code>vxlan:port</code>, with "
+                 "<code>vxlan:port</code>, <code>vxlan:host:port</code>, with "
                  "<code>--mop</code> if wanted) and DDCMP.  Removing a server line "
                  "closes its connections too.</p></section>\n"
                  "<section class=\"card wide pad\"><h2 class=\"entity\">Paste a line</h2>"

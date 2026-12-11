@@ -7,6 +7,7 @@
 #include <random>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,12 @@ std::string default_api_socket ()
 }
 
 namespace {
+
+#ifndef DN_WITH_MOPAUTO
+constexpr const char *no_mopauto =
+    "MOP AUTOCONFIG is not built into this decnetd: rebuild with make "
+    "MOPAUTO=yes (CMake: -DCPPDECNET_MOPAUTO=ON) to use routing mop";
+#endif
 
 #ifndef DN_WITH_DECDHCP
 // DECDHCP is built in only when asked for.
@@ -237,6 +244,7 @@ Config Config::from_file (const std::string &path)
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
     if (cfg.dhcp_client ()) cfg.finish_dhcp_client ();
+    if (cfg.mop_client ()) cfg.finish_mop_client ();
     {
         std::error_code ec;
         auto abs = std::filesystem::absolute (path, ec);
@@ -310,6 +318,68 @@ void Config::finish_dhcp_client ()
     self.id = routing_->id;
     self.name = name;
     nodes_.push_back (self);
+}
+
+void Config::finish_mop_client ()
+{
+    if (!mop_client_ || !routing_) return;
+    bool lan = false;
+    for (const CircuitConfig &cc : circuits_)
+        if (cc.type == "Ethernet" && cc.mop) lan = true;
+    if (!lan)
+        throw std::runtime_error ("routing mop needs an Ethernet circuit with "
+                                  "--mop to ask on");
+    // The file the server sent last time: its ADDRESS, and NAME if any.
+    Nodeid addr;
+    std::string name;
+    if (std::ifstream f (mop_address_path ()); f) {
+        std::string line;
+        while (std::getline (f, line)) {
+            std::istringstream ls (line);
+            std::string key, value;
+            if (!(ls >> key >> value)) continue;
+            try {
+                if (key == "ADDRESS") addr = Nodeid::parse (value);
+                else if (key == "NAME") name = nodename (value);
+            } catch (const std::exception &) {
+                // A damaged file: ask again, as if there were none.
+                addr = Nodeid ();
+                break;
+            }
+        }
+    }
+    if (addr) {
+        routing_->id = addr;
+        mop_bootstrapping_ = false;
+    } else {
+        // None yet: a temporary address in area 63, at random so two new
+        // nodes are unlikely to pick the same one, until the server answers.
+        std::random_device rd;
+        routing_->id = Nodeid (63, 1 + rd () % 1023);
+        mop_bootstrapping_ = true;
+        name.clear ();
+    }
+    // A node must have a name.  Unless the server gave one, or this file
+    // names the address, make one from it: N74A0 for 29.160, as in
+    // CONFIG_74A0.
+    if (name.empty ())
+        for (const NodeConfig &n : nodes_)
+            if (n.id == routing_->id) name = n.name;
+    if (name.empty ()) {
+        char buf[8];
+        std::snprintf (buf, sizeof buf, "N%04X",
+                       routing_->id.area () * 1024u + routing_->id.tid ());
+        name = buf;
+    }
+    {
+        std::erase_if (nodes_, [&] (const NodeConfig &n) {
+            return n.name == name || n.id == routing_->id;
+        });
+        NodeConfig self;
+        self.id = routing_->id;
+        self.name = name;
+        nodes_.push_back (self);
+    }
 }
 
 void Config::finish_web ()
@@ -537,7 +607,12 @@ void Config::apply (ConfigLine line)
         if (line.positional.empty ())
             throw std::runtime_error ("routing needs a node address");
         RoutingConfig r;
-        if (line.positional[0] == "dhcp") {
+        if (line.positional[0] == "mop") {
+#ifndef DN_WITH_MOPAUTO
+            throw std::runtime_error (no_mopauto);
+#endif
+            mop_client_ = true;         // the address comes by MOP load
+        } else if (line.positional[0] == "dhcp") {
 #ifndef DN_WITH_DECDHCP
             throw std::runtime_error (no_decdhcp);
 #endif

@@ -9,6 +9,11 @@
 #include "decnet/version.h"
 
 #include <random>
+#include <sstream>
+
+#ifdef DN_WITH_MOPAUTO
+#include "decnet/liveconfig.h"          // write_file_atomic
+#endif
 
 namespace decnet::mop {
 
@@ -307,6 +312,14 @@ void LoadHandler::dispatch (Work &w)
     if (!pkt) return;
     prune ();
 
+    // Answers to this node's own requests.
+    if (dynamic_cast<AssistanceVolunteer *> (pkt.get ())
+        || dynamic_cast<MemoryLoadTransfer *> (pkt.get ())) {
+        if (AutoConfigClient *cl = n->mop ()->autoconfig_client ())
+            cl->received (this, src, *pkt);
+        return;
+    }
+
     if (auto *q = dynamic_cast<RequestProgram *> (pkt.get ())) {
         if (q->software.is_code) return;
         ConfigRequest want = AutoConfig::parse_program (q->software.text);
@@ -345,6 +358,152 @@ void LoadHandler::dispatch (Work &w)
         }
     }
 }
+void LoadHandler::send (Bytes msg, Macaddr dest)
+{
+    port_->send (std::move (msg), dest);
+}
+
+void LoadHandler::set_source (Macaddr a)
+{
+    port_->set_macaddr (a);
+}
+
+// ------------------------------------------------------ AutoConfigClient
+
+// How long to wait for an answer before asking again, and how often to
+// renew once answered.
+constexpr double ask_interval = 5.0;
+constexpr double renew_interval = 3600.0;
+
+AutoConfigClient::AutoConfigClient (Mop *mop, const Config &config)
+    : Element (mop), mop_ (mop), path_ (config.mop_address_path ()),
+      bootstrapping_ (config.mop_bootstrapping ())
+{
+}
+
+void AutoConfigClient::start ()
+{
+    Node *n = node ();
+    if (!n) return;
+    if (bootstrapping_) {
+        DN_INFO ("MOP AUTOCONFIG: no address yet; asking for one");
+    } else {
+        // A renewal counts only from the DECnet address that goes with it.
+        const Macaddr dn = Macaddr::from_nodeid (n->nicenode ().id);
+        for (MopCircuit *c : mop_->circuits ())
+            if (c->load ()) c->load ()->set_source (dn);
+        DN_DEBUG ("MOP AUTOCONFIG: renewing {}", n->nicenode ().id.str ());
+    }
+    // A moment for the circuits to open.
+    again (1.0);
+}
+
+void AutoConfigClient::stop ()
+{
+    if (node ()) node ()->timers ().stop (this);
+}
+
+void AutoConfigClient::again (double secs)
+{
+    if (node ()) node ()->timers ().start (this, secs);
+}
+
+void AutoConfigClient::timeout ()
+{
+    if (done_) return;
+    ask ();
+    again (ask_interval);
+}
+
+void AutoConfigClient::ask ()
+{
+    Node *n = node ();
+    if (!n) return;
+    RequestProgram q;
+    q.software = SoftwareId::named (AutoConfig::program_name (
+        bootstrapping_ ? std::nullopt : std::optional<Nodeid> (n->nicenode ().id)));
+    via_ = nullptr;
+    server_ = Macaddr ();
+    for (MopCircuit *c : mop_->circuits ())
+        if (c->load ()) c->load ()->send (q.encode_packet (), load_multicast ());
+}
+
+void AutoConfigClient::received (LoadHandler *via, Macaddr from, MopPacketBase &pkt)
+{
+    Node *n = node ();
+    if (done_ || !n) return;
+    const bool renewing = !bootstrapping_;
+    const std::optional<Nodeid> mine =
+        renewing ? std::optional<Nodeid> (n->nicenode ().id) : std::nullopt;
+
+    if (dynamic_cast<AssistanceVolunteer *> (&pkt)) {
+        // The first to offer this round; the rest are ignored.
+        if (via_) return;
+        via_ = via;
+        server_ = from;
+        RequestProgram q;
+        q.software = SoftwareId::named (AutoConfig::program_name (mine));
+        via->send (q.encode_packet (), from);
+        return;
+    }
+    auto *ml = dynamic_cast<MemoryLoadTransfer *> (&pkt);
+    if (!ml || via != via_ || from != server_ || ml->load_number != 0) return;
+
+    RequestMemoryLoad ack;
+    ack.load_number = 1;
+    via->send (ack.encode_packet (), from);
+
+    Bytes img = ml->image ();
+    std::string text (img.begin (), img.end ());
+    std::erase (text, '\r');
+    Nodeid addr;
+    std::string name;
+    if (!parse_file (text, addr, name)) {
+        DN_ERROR ("MOP AUTOCONFIG: the file from {} gives no address", from.str ());
+        return;
+    }
+    via_ = nullptr;
+    if (std::string why = write_file_atomic (path_, text, 0644); !why.empty ()) {
+        DN_ERROR ("MOP AUTOCONFIG: cannot keep the address {}: {}", addr.str (), why);
+        again (ask_interval * 12);
+        return;
+    }
+    if (renewing && addr == *mine) {
+        DN_DEBUG ("MOP AUTOCONFIG: {} renewed by {}", addr.str (), from.str ());
+        again (renew_interval);
+        return;
+    }
+    if (renewing)
+        DN_WARN ("MOP AUTOCONFIG: given {} in place of {}; restarting on it",
+                 addr.str (), mine->str ());
+    else
+        DN_INFO ("MOP AUTOCONFIG: this node is {}{}; restarting on it", addr.str (),
+                 name.empty () ? std::string () : " (" + name + ")");
+    done_ = true;
+    n->timers ().stop (this);
+    n->restart_process ();
+}
+
+bool AutoConfigClient::parse_file (const std::string &text, Nodeid &address,
+                                   std::string &name)
+{
+    std::istringstream in (text);
+    std::string line;
+    bool got = false;
+    while (std::getline (in, line)) {
+        std::istringstream ls (line);
+        std::string key, value;
+        if (!(ls >> key >> value)) continue;
+        try {
+            if (key == "ADDRESS") { address = Nodeid::parse (value); got = true; }
+            else if (key == "NAME") name = value;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+    return got && static_cast<bool> (address);
+}
+
 #endif  // DN_WITH_MOPAUTO
 
 // ------------------------------------------------------------ MopCircuit
@@ -559,6 +718,10 @@ Mop::Mop (Element *parent, const Config &config)
         circuits_[c.name] = std::move (mc);
         order_.push_back (raw);
     }
+#ifdef DN_WITH_MOPAUTO
+    if (config.mop_client ())
+        client_ = std::make_unique<AutoConfigClient> (this, config);
+#endif
 }
 
 Mop::~Mop () = default;
@@ -588,11 +751,17 @@ void Mop::start ()
 {
     DN_DEBUG ("starting MOP");
     for (MopCircuit *c : order_) c->start ();
+#ifdef DN_WITH_MOPAUTO
+    if (client_) client_->start ();
+#endif
 }
 
 void Mop::stop ()
 {
     DN_DEBUG ("stopping MOP");
+#ifdef DN_WITH_MOPAUTO
+    if (client_) client_->stop ();
+#endif
     for (MopCircuit *c : order_) c->stop ();
 }
 
