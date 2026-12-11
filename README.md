@@ -74,6 +74,10 @@ node, nsp and routing requests, and the bridge. See [TASKS.md](TASKS.md),
 
 ## Quick start
 
+Ready-built binaries for 64-bit PC and ARM Linux are on the GitHub
+releases page. They are built with pcap, OpenSSL and MOP AUTOCONFIG
+(`MOPAUTO=yes`), and without DECDHCP. To build from source instead:
+
 Requires a C++20 compiler (GCC 13+ or Clang 16+), GNU Make and libcrypt
 (`libcrypt-dev`, for dnfal's password hashes). Two libraries are
 optional:

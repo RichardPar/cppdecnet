@@ -8,7 +8,7 @@
 namespace decnet::version {
 
 inline constexpr const char *stage   = "V";
-inline constexpr const char *vernum  = "0.4";
+inline constexpr const char *vernum  = "0.5";
 inline constexpr const char *patch   = "0";
 // Empty for a release; "-dev" while it is still being worked on.
 inline constexpr const char *suffix  = "-dev";
@@ -22,9 +22,9 @@ inline constexpr const char *authors = "Richard";
 #define DN_GITREV ""
 #endif
 
-std::string kit_version ();     // "V0.4.0-dev"
-std::string full_version ();    // "V0.4.0-dev (abc1234)"
-std::string ident ();           // "DECnet/C++ V0.4.0-dev (abc1234)"
+std::string kit_version ();     // "V0.5.0-dev"
+std::string full_version ();    // "V0.5.0-dev (abc1234)"
+std::string ident ();           // "DECnet/C++ V0.5.0-dev (abc1234)"
 std::string banner ();          // ident plus copyright
 
 }   // namespace decnet::version
