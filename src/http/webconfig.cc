@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace decnet::http {
@@ -309,6 +310,118 @@ std::string outside_region (const Region &r, const Allocation &alloc)
         if (!r.contains (x.first, x.last))
             return x.str () + " is not in " + r.name + ", " + r.range ();
     return {};
+}
+
+// The names of this computer's wired Ethernet interfaces and bridges, which
+// can carry DECnet's addresses (Wi-Fi does not).  Empty where that cannot be
+// told, or without pcap.
+std::vector<std::string> ethernet_interfaces ()
+{
+    std::vector<std::string> out;
+#if DN_HAVE_PCAP
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it ("/sys/class/net", ec), end; !ec && it != end;
+         it.increment (ec)) {
+        const std::string n = it->path ().filename ().string ();
+        bool skip = n == "lo";
+        for (const char *pre : { "veth", "docker", "virbr", "podman", "cni", "tun", "wg" })
+            if (n.rfind (pre, 0) == 0) skip = true;
+        std::error_code e2;
+        if (skip || fs::exists (it->path () / "wireless", e2)) continue;
+        std::ifstream f (it->path () / "type");
+        int type = 0;
+        if (f >> type && type == 1) out.push_back (n);
+    }
+    std::sort (out.begin (), out.end ());
+#endif
+    return out;
+}
+
+// The circuit line for what the "Add a connection" forms ask, without its
+// name: empty and why set if an answer will not do.  web_ports are taken by
+// these pages.
+std::string connection_line (const Request &req, const std::set<unsigned> &web_ports,
+                             std::string &why)
+{
+    const std::string kind = req.form ("kind");
+    auto field = [&] (const char *name) {
+        std::string v = req.form (name);
+        const auto a = v.find_first_not_of (" \t\r\n");
+        return a == std::string::npos ? std::string ()
+                                      : v.substr (a, v.find_last_not_of (" \t\r\n") - a + 1);
+    };
+    auto number = [&] (const char *name, const char *what, unsigned lo, unsigned hi,
+                       const char *otherwise) {
+        const std::string v = field (name).empty () ? otherwise : field (name);
+        const bool digits = !v.empty () && v.size () <= 8
+                         && v.find_first_not_of ("0123456789") == std::string::npos;
+        if (!digits || std::stoul (v) < lo || std::stoul (v) > hi)
+            if (why.empty ())
+                why = std::string (what) + " must be a number, " + std::to_string (lo) + " to "
+                    + std::to_string (hi);
+        return v;
+    };
+    auto host = [&] {
+        std::string v = field ("host");
+        for (char c : v)
+            if (!std::isalnum (static_cast<unsigned char> (c))
+                && c != '.' && c != '-' && c != ':' && c != '[' && c != ']' && c != '_')
+                v.clear ();
+        if (v.empty () && why.empty ())
+            why = "give the other node's internet address or host name, as "
+                  "hub.example.org or 192.0.2.7";
+        // host:port typed in the one field.
+        if (std::count (v.begin (), v.end (), ':') == 1 && why.empty ())
+            why = "put the port in its own field, not after the address";
+        if (std::count (v.begin (), v.end (), ':') > 1 && v[0] != '[') v = "[" + v + "]";
+        return v;
+    };
+
+    std::string line;
+    if (kind == "multinet-out") {
+        const std::string h = host ();
+        if (h.find ('[') != std::string::npos && why.empty ())
+            why = "a Multinet connection does not take an IPv6 address: give the node's "
+                  "host name";
+        line = "Multinet " + h + ":" + number ("port", "The port", 1, 65535, "700") + ":connect";
+    } else if (kind == "multinet-in") {
+        const std::string p = number ("port", "The port", 1, 65535, "700");
+        if (why.empty () && web_ports.count (static_cast<unsigned> (std::stoul (p))))
+            why = "port " + p + " is used by these web pages.  Nodes calling by TLS share it "
+                  "already: for those use Incoming connection.  For older nodes choose "
+                  "another port";
+        line = "Multinet :" + p + ":server";
+    } else if (kind == "ethernet") {
+        const std::string i = field ("interface");
+        if (i.empty () || i.find_first_of (" \t:") != std::string::npos)
+            why = "choose the network interface";
+        line = "Ethernet pcap:" + i;
+    } else if (kind == "vxlan-join") {
+        const std::string h = host ();
+        line = "Ethernet vxlan:" + h + ":" + number ("port", "The port", 1, 65535, "4789")
+             + ":" + number ("vni", "The network number", 1, 16777215, "1");
+    } else if (kind == "vxlan-host") {
+        line = "Ethernet vxlan:" + number ("port", "The port", 1, 65535, "4789")
+             + ":" + number ("vni", "The network number", 1, 16777215, "1");
+        std::string allow;
+        for (char c : field ("allow")) {
+            if (std::isspace (static_cast<unsigned char> (c))) c = ',';
+            if (c == ',' && (allow.empty () || allow.back () == ',')) continue;
+            if (!std::isalnum (static_cast<unsigned char> (c)) && c != ',' && c != '.'
+                && c != ':' && c != '/' && why.empty ())
+                why = "the computers allowed are addresses, as 192.0.2.7, 192.0.2.8";
+            allow += c;
+        }
+        while (!allow.empty () && allow.back () == ',') allow.pop_back ();
+        if (!allow.empty ()) line += " --allow " + allow;
+    } else {
+        why = "choose what to connect";
+    }
+    if (line.rfind ("Ethernet", 0) == 0 && !req.form ("mop").empty ()) line += " --mop";
+    if (!field ("cost").empty ())
+        line += " --cost " + number ("cost", "The cost", 1, 25, "");
+    return why.empty () ? line : std::string ();
 }
 
 // A circuit line as shown on the page: the value of --token hidden.
@@ -1012,8 +1125,12 @@ Response Server::config_page (const Request &req, Session *s,
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
                  "<span class=\"kind\">Multinet over TLS</span>Incoming connection</h2>"
                + (server ? badge ("On") : badge ("Off")) + "</div><div class=\"pad\">";
-            if (!server) {
-                b += "<p>This node does not take them yet: it has no TLS server circuit.</p>";
+            if (node_->routing () && node_->routing ()->ntype () == routing::ENDNODE) {
+                b += "<p>This node is an endnode, so others cannot connect to it: a router "
+                     "can take them.</p>";
+            } else if (!server) {
+                b += "<p>Other cppdecnet nodes can call this one on the web pages' own port, "
+                   + std::to_string (https_port_) + ".  It is not turned on yet.</p>";
                 if (admin)
                     b += form_open (here, "add", s)
                        + "<input type=\"hidden\" name=\"name\" value=\"TLS\">"
@@ -1048,36 +1165,107 @@ Response Server::config_page (const Request &req, Session *s,
             }
             b += "</div></section>\n";
         }
-        if (admin)
-            b += "<section class=\"card wide pad\"><h2 class=\"entity\">Add a circuit</h2>"
-               + form_open (here, "add", s)
-               + input ("name", "Name", "text", {}, "placeholder=\"MUL-5\" required")
-               + "<label><span>Type</span><select name=\"type\"><option>Multinet</option>"
-                 "<option>Ethernet</option><option>DDCMP</option></select></label>"
-               + input ("device", "Device", "text", {},
-                        "placeholder=\"host:port:connect\" required")
-               + input ("cost", "Cost", "number", {}, "min=\"1\" max=\"25\" placeholder=\"4\"")
-               + input ("t3", "Hello timer", "number", {}, "min=\"1\" placeholder=\"60\"")
-               + input ("options", "Other options", "text", {}, "placeholder=\"--mop\"")
-               + "<button class=\"btn\">Add</button></form>"
-                 "<p class=\"none small\">Circuits start at once, and removing one "
-                 "stops it at once: Multinet (<code>host:port:connect</code>, "
-                 "<code>:listen</code>, <code>:server</code>, UDP), Ethernet "
-                 "(<code>udp:</code>, <code>tap:</code>, <code>pcap:</code>, "
-                 "<code>vxlan:port</code>, <code>vxlan:host:port</code>, with "
-                 "<code>--mop</code> if wanted) and DDCMP.  Removing a server line "
-                 "closes its connections too.</p></section>\n"
-                 "<section class=\"card wide pad\"><h2 class=\"entity\">Paste a line</h2>"
-               + form_open (here, "paste", s, "stack")
-               + "<label><span>Circuit line</span><textarea name=\"line\" class=\"mono\" "
+        if (admin && live_->full ()) {
+            b += "<section class=\"card wide pad\"><h2 class=\"entity\">Add a connection</h2>"
+                 "<p>This node is an endnode, so it has one connection, and it has it.  To "
+                 "change it, remove the one above first.  To have more, make this node a "
+                 "router: <code>--type l1router</code> on the <code>routing</code> line of "
+                 "its configuration file.</p></section>\n";
+        } else if (admin) {
+            // One question, then only what that kind needs.
+            auto open = [&] (const char *title, const char *about, const char *kind) {
+                return std::string ("<details class=\"choice\" name=\"add\"><summary><b>") + title
+                     + "</b><span>" + about + "</span></summary>"
+                     + form_open (here, kind ? "add" : "paste", s, kind ? "row" : "stack")
+                     + (kind ? std::string ("<input type=\"hidden\" name=\"kind\" value=\"")
+                               + kind + "\">" : std::string ());
+            };
+            const std::string cost = input ("cost", "Cost (optional)", "number", {},
+                                            "min=\"1\" max=\"25\" placeholder=\"usual\"");
+            const std::string done = "<button class=\"btn\">Add</button></form>";
+            const std::string mop = "<label class=\"tick\"><input type=\"checkbox\" name=\"mop\" "
+                                    "value=\"1\" checked><span>MOP: remote consoles, and "
+                                    "addresses for machines that ask</span></label>";
+            auto hint = [] (const std::string &t) {
+                return "<p class=\"none small\">" + t + "</p></details>";
+            };
+
+            std::string ifs;
+            for (const std::string &i : ethernet_interfaces ()) {
+                std::string by;
+                for (const std::string &n : names)
+                    if ((live_->describe (n) + " ").find ("pcap:" + i + " ") != std::string::npos)
+                        by = n;
+                ifs += "<option value=\"" + escape (i) + "\"" + (by.empty () ? "" : " disabled")
+                     + ">" + escape (i) + (by.empty () ? "" : " (already " + escape (by) + ")")
+                     + "</option>";
+            }
+            const std::string iface = ifs.empty ()
+                ? input ("interface", "Network interface", "text", {}, "placeholder=\"eth0\" required")
+                : "<label><span>Network interface</span><select name=\"interface\" required>"
+                  + ifs + "</select></label>";
+
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">New</span>Add a connection</h2><span class=\"meta\">what "
+                 "do you want to connect?</span></div>"
+
+               + open ("Another cppdecnet node, over the internet",
+                       "You have a connection line from it", nullptr)
+               + "<label><span>Paste the line</span><textarea name=\"line\" class=\"mono\" "
                  "rows=\"3\" spellcheck=\"false\" required placeholder=\"circuit HUB Multinet "
                  "hub.example.org:443:connect --tls --tls-peer SHA256:... --token ...\">"
-                 "</textarea></label>"
-                 "<button class=\"btn\">Add</button></form>"
-                 "<p class=\"none small\">A whole circuit line, as a configuration file "
-                 "has it, with or without the word <code>circuit</code>: the line another "
-                 "cppdecnet node shows when you make a Multinet token there, for one.</p>"
-                 "</section>\n";
+                 "</textarea></label>" + done
+               + hint ("The line has everything in it.  The other node's owner makes it on "
+                       "their Circuits page, under Incoming connection.  <b>The other way "
+                       "round</b>, for a node to call this one, use Incoming connection above: "
+                       "it shares the web pages' port, so there is nothing to set up.")
+
+               + open ("DECnet machines on my own network",
+                       "VAXes, PDP-11s and simulators on an Ethernet", "ethernet")
+               + iface + mop + cost + done
+               + hint ("Choose the interface the machines are on.  It has to be wired: Wi-Fi "
+                       "does not carry DECnet.")
+
+               + open ("An older Multinet node: this node calls it",
+                       "VMS with Multinet, or PyDECnet; not encrypted", "multinet-out")
+               + input ("host", "Its address", "text", {}, "placeholder=\"hub.example.org\" required")
+               + input ("port", "Port", "number", "700", "min=\"1\" max=\"65535\"") + cost + done
+               + hint ("The other node has to be listening for this one.")
+
+               + open ("Older Multinet nodes: they call this node",
+                       "VMS with Multinet, or PyDECnet; not encrypted", "multinet-in")
+               + input ("port", "Port to listen on", "number", "700", "min=\"1\" max=\"65535\"")
+               + cost + done
+               + hint ("Any number of nodes can call the one port.  Anyone who can reach it can "
+                       "try, with no password, so cppdecnet nodes do better with Incoming "
+                       "connection.  Ports below 1024 may need extra rights; 7000 does not.")
+
+               + open ("A LAN over the internet (VXLAN): join one",
+                       "Another computer hosts it", "vxlan-join")
+               + input ("host", "Its address", "text", {}, "placeholder=\"hub.example.org\" required")
+               + input ("port", "Port", "number", "4789", "min=\"1\" max=\"65535\"")
+               + input ("vni", "Network number", "number", "1", "min=\"1\" max=\"16777215\"")
+               + mop + cost + done
+               + hint ("The network number (VNI) has to be the one the host uses.")
+
+               + open ("A LAN over the internet (VXLAN): host one",
+                       "Other computers join this node's", "vxlan-host")
+               + input ("port", "Port", "number", "4789", "min=\"1\" max=\"65535\"")
+               + input ("vni", "Network number", "number", "1", "min=\"1\" max=\"16777215\"")
+               + input ("allow", "Computers allowed", "text", {},
+                        "placeholder=\"192.0.2.7, 192.0.2.8\"")
+               + mop + cost + done
+               + hint ("VXLAN has no password and is not encrypted: name the computers "
+                       "allowed, or anyone who can reach the port is on the LAN.")
+
+               + open ("Something else", "Type a circuit line yourself", nullptr)
+               + "<label><span>Circuit line</span><textarea name=\"line\" class=\"mono\" "
+                 "rows=\"2\" spellcheck=\"false\" required placeholder=\"circuit DMC-0 DDCMP "
+                 "tcp:7001:192.0.2.7:7002 --cost 5\"></textarea></label>" + done
+               + hint ("For DDCMP, UDP, TAP and the rest, as a configuration file has it: the "
+                       "README lists them.")
+               + "</section>\n";
+        }
     } else if (section == "shares") {
         // -------------------------------------------------------- shares
         bool any = false;
@@ -2215,6 +2403,17 @@ Response Server::config_post (const Request &req, Session *s)
             if (action == "paste") {
                 line = pasted_line (req.form ("line"));
                 if (line.empty ()) error = "paste a circuit line";
+            } else if (!req.form ("kind").empty ()) {
+                std::set<unsigned> web { https_port_ };
+                if (want_http_) web.insert (port_);
+                line = connection_line (req, web, error);
+                // The first free name of its kind.
+                const std::string base = line.rfind ("Ethernet", 0) == 0 ? "ETH-" : "MUL-";
+                unsigned i = 0;
+                while (!live_->describe (base + std::to_string (i)).empty ()
+                       || (node_->datalink ()
+                           && node_->datalink ()->circuit (base + std::to_string (i)))) ++i;
+                if (!line.empty ()) line = base + std::to_string (i) + " " + line;
             } else {
                 line = req.form ("name") + " " + req.form ("type") + " "
                      + req.form ("device");
@@ -2228,7 +2427,9 @@ Response Server::config_post (const Request &req, Session *s)
                     break;
                 }
             if (error.empty ()) error = live_->add_circuit (line);
-            if (error.empty ()) note = "Circuit added.";
+            if (error.empty ())
+                note = live_->pending ().empty () ? "Circuit added."
+                     : "Circuit added.  Restart decnetd to finish: the button is on the Overview page.";
         } else if (action == "remove") {
             error = live_->remove_circuit (req.form ("name"));
             if (error.empty ()) note = "Circuit " + req.form ("name") + " removed.";

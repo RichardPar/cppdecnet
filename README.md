@@ -697,6 +697,22 @@ unit does) starts it again.
 
 ![Adding and removing circuits](doc/images/web-config-circuits.png)
 
+**Adding a connection.** The Circuits page asks what you want to connect,
+then only what that needs, and names the circuit itself:
+
+- **another cppdecnet node, over the internet**: paste the line its owner
+  made for you. For a node to call this one, use **Incoming connection**
+  on the same page: it shares the web pages' port, so there is nothing to
+  fill in;
+- **DECnet machines on your own network**: choose the interface;
+- **an older Multinet node** (VMS with Multinet, or PyDECnet), called by
+  this node or calling it: an address and a port, or only a port;
+- **a LAN over the internet (VXLAN)**, joined or hosted;
+- **something else**: a circuit line, as under [Circuits](#circuits).
+
+An endnode has one connection, so it has to be removed before another is
+added, and the change takes a restart.
+
 **Where changes are kept.** With `--write-config`, changes are written
 into the main configuration file itself:
 
