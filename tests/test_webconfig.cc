@@ -785,6 +785,46 @@ DN_TEST (web, an_invite_asks_for_the_region)
 
 // "Add a connection": the answers make the circuit line, and wrong ones are
 // explained.  An endnode keeps to one circuit.
+// A server line in the main file is no circuit of the routing layer, but
+// the page must know it: or it says Off, and adds another at every click.
+DN_TEST (web, a_tls_server_in_the_main_file_is_shown)
+{
+    const std::string turn_on = "action=add&name=TLS&type=Multinet&device=%3Aserver"
+                                "&options=--tls";
+    for (bool there : { true, false }) {
+        TempDir d;
+        const std::string main = d.str () + "/node.conf";
+        {
+            std::ofstream f (main);
+            f << "routing 1.1 --type l1router\nnode 1.1 HUB\n"
+                 "http --https-port 8443 --write-config --state " << d.str () << "\n";
+            if (there) f << "circuit tls Multinet :server --tls --cost 3\n";
+        }
+        auto lines = [&] {
+            std::ifstream f (main);
+            int n = 0;
+            for (std::string l; std::getline (f, l);)
+                if (contains (l, ":server")) ++n;
+            return n;
+        };
+        Config c = Config::from_file (main);
+        Node n (c);
+        Server s (&n, 0, 8443);
+        const std::string tok = setup_admin (s), path = "/config/circuits";
+        std::string page = s.serve (req ("GET", path, {}, tok)).body;
+        DN_ASSERT_EQ (contains (page, "Create connection line"), there);
+        DN_ASSERT_EQ (contains (page, "Take incoming connections"), !there);
+        DN_ASSERT_EQ (contains (page, "<td>TLS</td>"), there);
+        for (int i = 0; i < 2; ++i) {
+            s.serve (req ("POST", path, turn_on + "&csrf=" + csrf_of (page), tok));
+            page = s.serve (req ("GET", path, {}, tok)).body;
+            DN_ASSERT (contains (page, "Create connection line"));
+            DN_ASSERT_EQ (lines (), 1);
+        }
+        DN_ASSERT (contains (page, "already: circuit TLS"));
+    }
+}
+
 DN_TEST (web, adding_a_connection_by_what_it_is)
 {
     auto poster = [] (Server &s, const std::string &tok) {

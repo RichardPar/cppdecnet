@@ -73,6 +73,12 @@ public:
     // Where a running circuit came from: "config", "web", or "" for one
     // the node made itself (a Multinet server's connection).
     std::string circuit_origin (const std::string &name) const;
+    // Every circuit line there is, from either file, less what was removed.
+    // With server lines, which are not circuits of the routing layer.
+    std::set<std::string> circuit_names () const;
+    // The line taking Multinet over TLS callers, or empty.  One is enough:
+    // they all come in on the HTTPS port.
+    std::string tls_server () const;
 
     // A circuit's type, device and options as configured, or empty if the
     // configuration has no line for it.

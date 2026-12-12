@@ -1076,7 +1076,7 @@ Response Server::config_page (const Request &req, Session *s,
             for (const auto *c : r->circuits ()) names.push_back (c->name ());
             for (const auto *c : r->lan_circuits ()) names.push_back (c->name ());
         }
-        for (const auto &[n, line] : live_->circuits ())
+        for (const std::string &n : live_->circuit_names ())
             if (std::find (names.begin (), names.end (), n) == names.end ())
                 names.push_back (n);
         std::sort (names.begin (), names.end ());
@@ -1115,13 +1115,7 @@ Response Server::config_page (const Request &req, Session *s,
         // Another node calling this one, by Multinet over TLS: what it
         // needs is a line, with the token of the account it is to be.
         if (acct && tls_) {
-            bool server = false;
-            for (const std::string &n : names) {
-                const std::string how = live_->describe (n);
-                if (!live_->removed_circuits ().count (n)
-                    && how.find (":server") != std::string::npos
-                    && how.find ("--tls") != std::string::npos) server = true;
-            }
+            const bool server = !live_->tls_server ().empty ();
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
                  "<span class=\"kind\">Multinet over TLS</span>Incoming connection</h2>"
                + (server ? badge ("On") : badge ("Off")) + "</div><div class=\"pad\">";
