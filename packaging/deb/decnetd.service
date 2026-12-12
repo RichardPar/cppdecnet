@@ -1,0 +1,22 @@
+[Unit]
+Description=cppdecnet -- DECnet Phase IV node
+Documentation=file:/usr/share/doc/cppdecnet/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/decnet/decnetd.conf
+
+[Service]
+ExecStart=/usr/bin/decnetd --log-level info /etc/decnet/decnetd.conf
+User=decnet
+Group=decnet
+StateDirectory=decnet
+# For pcap: and tap: circuits.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=full
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

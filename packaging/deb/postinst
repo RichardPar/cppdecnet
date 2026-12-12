@@ -1,0 +1,140 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule         # stdout is debconf's from here on
+
+conf=/etc/decnet/decnetd.conf
+state=/var/lib/decnet
+
+# The service is ours to stop and start only if it is this package's unit,
+# not one in /etc/systemd/system from install-decnetd.sh or by hand.
+ours () {
+    [ -d /run/systemd/system ] || return 1
+    case "$(systemctl show -p FragmentPath --value decnetd.service 2>/dev/null)" in
+    /usr/lib/*|/lib/*) return 0 ;;
+    esac
+    return 1
+}
+
+[ "$1" = configure ] || exit 0
+
+getent passwd decnet >/dev/null || useradd --system --user-group \
+    --home-dir "$state" --no-create-home --shell /usr/sbin/nologin decnet >&2
+[ ! -d /run/systemd/system ] || systemctl daemon-reload >&2 || true
+
+written=
+db_get cppdecnet/address; address=$RET
+if [ -n "$address" ] && { [ ! -e "$conf" ] || [ -n "$DEBCONF_RECONFIGURE" ]; }; then
+    db_get cppdecnet/name;      name=$(echo "$RET" | tr a-z A-Z)
+    db_get cppdecnet/type;      type=$RET
+    db_get cppdecnet/interface; interface=$RET
+    db_get cppdecnet/range;     range=$RET
+    db_get cppdecnet/circuit;   circuit=$RET
+    if [ -e "$conf" ]; then
+        bak=$conf.$(date +%Y%m%d-%H%M%S).bak
+        cp -p "$conf" "$bak"
+        echo "cppdecnet: the old configuration is kept as $bak" >&2
+    fi
+    # The connection line has a token in it, so not for everyone to read.
+    install -d -m 755 /etc/decnet
+    install -m 640 -o root -g decnet /dev/null "$conf.new"
+    {
+        echo "# decnetd.conf -- written when cppdecnet was installed."
+        echo "# Edit freely, then: sudo systemctl restart decnetd"
+        echo
+        echo "routing $address --type $type"
+        echo "node $address $name"
+        echo "node @neighbours"
+        echo
+        if [ -n "$interface" ] && [ "$interface" != none ]; then
+            echo "circuit ETH-0 Ethernet pcap:$interface --mop"
+        fi
+        [ -z "$circuit" ] || echo "$circuit"
+        echo
+        echo "# The web pages.  Plain HTTP only sends browsers on to HTTPS."
+        echo "http --http-port 8102 --https-port 8443 --state $state"
+        echo
+        echo "# Which country or region each area is for, for invites and the pages:"
+        echo "# areas @/usr/share/doc/cppdecnet/samples/areas.csv"
+    } > "$conf.new"
+    mv "$conf.new" "$conf"
+    install -d -m 755 -o decnet -g decnet "$state"
+    if [ -n "$range" ] && [ ! -e "$state/mop-autoconfig" ]; then
+        echo "settings enabled $range 604800" > "$state/mop-autoconfig"
+        chown decnet:decnet "$state/mop-autoconfig"
+        chmod 600 "$state/mop-autoconfig"
+    fi
+    written=1
+fi
+# Not left in debconf's database: the token.
+db_set cppdecnet/circuit "" || true
+
+if ours; then
+    if [ -n "$written" ]; then
+        systemctl enable decnetd.service >&2 || true
+        systemctl restart decnetd.service >&2 || true
+    else
+        systemctl try-restart decnetd.service >&2 || true
+    fi
+fi
+
+if [ -n "$written" ]; then
+    ip=$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+    url="https://${ip:-$(uname -n)}:8443/"
+    failed=
+    if ours; then
+        sleep 2
+        [ "$(systemctl is-active decnetd.service)" = active ] || failed=1
+    fi
+    if [ -n "$failed" ]; then
+        cat >&2 <<M
+
+  $conf is written, but decnetd did not start with it.  Why:
+
+M
+        journalctl -u decnetd -n 5 -o cat --no-pager >&2 || true
+        echo "
+  Put it right in that file, then: sudo systemctl restart decnetd
+  or answer the questions again: sudo dpkg-reconfigure cppdecnet
+" >&2
+    elif grep -qs '^[A-Z]' "$state/web-users"; then
+        cat >&2 <<M
+
+  DECnet node $address ($name) is set up.
+
+    Web pages:      $url
+    Login:          the accounts you already have
+    Configuration:  $conf
+
+M
+    else
+        db_subst cppdecnet/done node "$address $name"
+        db_subst cppdecnet/done url "$url"
+        db_fset cppdecnet/done seen false
+        db_input high cppdecnet/done || true
+        db_go || true
+        cat >&2 <<M
+
+  DECnet node $address ($name) is set up.
+
+    Web pages:      $url
+    Login:          none yet, and no default password.  Open that address
+                    from this network: the first visit makes the system
+                    account, with the name and password you choose.
+                    (The browser warns about the certificate: it is this
+                    node's own.)
+    Configuration:  $conf
+    Ask again:      sudo dpkg-reconfigure cppdecnet
+    Log:            journalctl -u decnetd
+
+M
+    fi
+elif [ ! -e "$conf" ]; then
+    cat >&2 <<M
+
+  cppdecnet is installed, but has no configuration.  Either answer the
+  questions with "sudo dpkg-reconfigure cppdecnet", or write $conf
+  (see /usr/share/doc/cppdecnet/samples) and "sudo systemctl enable --now decnetd".
+
+M
+fi
+db_stop

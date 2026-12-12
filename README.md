@@ -74,9 +74,39 @@ node, nsp and routing requests, and the bridge. See [TASKS.md](TASKS.md),
 
 ## Quick start
 
-Ready-built binaries for 64-bit PC and ARM Linux are on the GitHub
-releases page. They are built with pcap, OpenSSL and MOP AUTOCONFIG
-(`MOPAUTO=yes`), and without DECDHCP. To build from source instead:
+Ready-built packages for 64-bit PC (amd64) and ARM (arm64) Linux are on
+the GitHub releases page, as a `.deb` and a `.tar.gz`. They are built with
+pcap, OpenSSL and MOP AUTOCONFIG (`MOPAUTO=yes`), and without DECDHCP.
+
+On Debian 13, Ubuntu 24.04 or later, and systems based on them:
+
+```sh
+sudo apt install ./cppdecnet-VERSION-linux-amd64.deb
+```
+
+It asks for:
+
+- this node's DECnet address and name;
+- what it is: an endnode, a level 1 router or a level 2 router;
+- the Ethernet interface with your other DECnet machines, if any, and the
+  range of addresses it may give them;
+- the connection line from another node's web page, if you joined one.
+
+Then it writes `/etc/decnet/decnetd.conf`, starts the `decnetd` service
+and says where the web pages are: `https://ADDRESS:8443/`. There is no
+default password. The first visit, from your own network, makes the
+system account with the name and password you choose.
+
+`sudo dpkg-reconfigure cppdecnet` asks again, keeping the old file as a
+`.bak`. An upgrade asks nothing and leaves the configuration alone, and
+removing the package leaves it and `/var/lib/decnet` in place. If
+decnetd was already set up by hand or by `install-decnetd.sh`, its
+service in `/etc/systemd/system` is left as it is, running the program it
+names.
+
+`tools/make-packages.sh` makes both packages for the machine it runs on.
+
+To build from source instead:
 
 Requires a C++20 compiler (GCC 13+ or Clang 16+), GNU Make and libcrypt
 (`libcrypt-dev`, for dnfal's password hashes). Two libraries are
