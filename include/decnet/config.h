@@ -261,6 +261,9 @@ public:
     bool mop_client () const noexcept { return mop_client_; }
     bool mop_bootstrapping () const noexcept { return mop_bootstrapping_; }
     std::string mop_address_path () const { return state_dir_ + "/mop-address"; }
+    // The hardware address to ask from where a circuit has none of its
+    // own, made up once and kept: DEC load servers know a station by it.
+    std::string mop_hwaddr_path () const { return state_dir_ + "/mop-hwaddr"; }
     // Take the stored address, or a temporary one.  from_file does this;
     // tests may call it after from_string.
     void finish_mop_client ();

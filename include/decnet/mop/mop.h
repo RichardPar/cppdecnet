@@ -125,13 +125,21 @@ private:
 // CONFIG_xxxx multicast to the load assistance address is answered with a
 // volunteer, if an address can be given; one sent here is answered with
 // the file, in one memory load with transfer address, sent again until
-// the station acknowledges it.  Other programs are left to real load
-// servers.
-class LoadHandler : public Element {
+// the station acknowledges it.  A station that asks for it as a system
+// image (program type 2) is loaded DEC's way instead: the file in a memory
+// load, then a parameter load with its name and address.  Other programs
+// are left to real load servers.
+class LoadHandler : public Element, public Timer {
 public:
     LoadHandler (MopCircuit *parent, datalink::BcDatalink *dl);
 
+    ~LoadHandler () override;
+
     void dispatch (Work &w) override;
+    // Send again whatever a station being loaded has not answered.
+    void timeout () override;
+    Element *timer_owner () noexcept override { return this; }
+    void stop ();
 
     MopCircuit *circuit () const noexcept { return parent_; }
 
@@ -139,18 +147,25 @@ public:
     // (and listen on) its DECnet address, which a renewal must come from.
     void send (Bytes msg, Macaddr dest);
     void set_source (Macaddr a);
+    Macaddr source () const { return port_->macaddr (); }
 
 private:
     struct Sent {
-        Bytes                                 frame;
+        std::vector<Bytes>                    frames;     // by load number
         std::chrono::steady_clock::time_point at;
+        Macaddr                               to;
+        std::size_t                           last = 0;   // the one sent last
+        unsigned                              tries = 0;
+        bool                                  retry = false;  // the server's job
+        Nodeid                                address;        // the lease it gives
     };
+    void transmit (Sent &s, std::size_t n);
     void prune ();
 
     MopCircuit                 *parent_;
     datalink::BcPort           *port_;
-    // The file each station was last sent, by MAC, until it says it has
-    // it, or a minute passes.
+    // What each station is being sent, by MAC, until it says it has it all,
+    // or a minute passes.
     std::map<std::string, Sent> sent_;
 };
 
@@ -159,6 +174,11 @@ private:
 // address, after which it stores the answer and restarts on it; with an
 // address, to renew it, at once and each hour after.  Given another
 // address than its own (CHANGED), it stores that and restarts.
+//
+// With no address it also asks, every other time, as any DEC system does
+// for its operating system, which a load server such as VMS answers if
+// its operator has entered this station's hardware address.  The image it
+// sends is thrown away; the parameter load at the end says who to be.
 class AutoConfigClient : public Element, public Timer {
 public:
     AutoConfigClient (Mop *mop, const Config &config);
@@ -177,9 +197,28 @@ public:
     static bool parse_file (const std::string &text, Nodeid &address,
                             std::string &name);
 
+    // The same file, from a DEC parameter load.  Empty if it has no
+    // address to give.
+    static std::string file_of (const LoadParameters &p);
+
+    // For the web MOP tab.
+    struct Status {
+        bool        asking = false;     // no address yet
+        unsigned    unanswered = 0;     // rounds asked since the last answer
+        // From the stored answer; empty where it does not say.
+        std::string address, name, expires, server, loaded, how, mac;
+        // Where it asks, and from which hardware address.
+        std::vector<std::pair<std::string, Macaddr>> circuits;
+    };
+    Status status () const;
+
 private:
     void ask ();
     void again (double secs);
+    RequestProgram request () const;
+    void acknowledge (std::uint8_t next);
+    void load_failed (const std::string &why);
+    void take_file (std::string text, const char *how);
 
     Mop        *mop_;
     std::string path_;
@@ -188,6 +227,13 @@ private:
     // The server that volunteered this round, and where it was heard.
     LoadHandler *via_ = nullptr;
     Macaddr      server_;
+    std::string  hwaddr_path_;
+    unsigned     asked_ = 0;            // rounds since the last answer
+    unsigned     pressed_ = 0;          // times the server was asked again
+    bool         system_ = false;       // this round asks the DEC way
+    bool         loading_ = false;      // memory loads are arriving
+    std::uint8_t next_load_ = 0;        // the load number wanted next
+    Bytes        image_;                // its start, if it may be the file
 };
 #endif
 
