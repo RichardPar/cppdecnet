@@ -772,7 +772,14 @@ certificate the first time.
   allocation, a new password, and removing it. A zone admin sees only
   its own areas. An account name is up to 16 letters, digits, `$` or
   `_`, and a password 8 or more characters.
-- **Invites.** Accounts are made by invite. You settle the role and the
+- **Creating an account yourself.** **New account** on the Accounts tab
+  (system accounts) makes a system account, zone admin or user at once,
+  with the name and password you type. **Or create the user now**, at the
+  foot of each area, does the same for a user there, and zone admins have
+  it for their areas. Pass the name and password on; the person can change
+  the password.
+- **Invites.** An invite leaves the name and password to the person, so you
+  never know the password. You settle the role and the
   allocation, and may suggest an account name; you get a link
   (`https://HOST/invite?c=CODE`), shown once, to send to the person.
   Opening it, signed in or not, shows what the account will be and who
