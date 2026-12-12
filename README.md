@@ -809,6 +809,11 @@ left out of the build unless asked for: `make MOPAUTO=yes` (CMake:
 `-DCPPDECNET_MOPAUTO=ON`). Switching it rebuilds everything. decnetd is
 the server, and can also be a station itself (`routing mop`, below).
 
+DEC's own message for giving a machine its name and address, MOP's
+Parameter Load, is described in
+[doc/mop-parameter-load.md](doc/mop-parameter-load.md); decnetd does not
+use it.
+
 **How a station asks.** It asks for the program `CONFIG_xxxx`, the
 `xxxx` being its present address as four hex digits of the 16-bit
 address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
