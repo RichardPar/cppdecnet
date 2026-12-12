@@ -9,7 +9,7 @@ namespace decnet::version {
 
 inline constexpr const char *stage   = "V";
 inline constexpr const char *vernum  = "0.6";
-inline constexpr const char *patch   = "0";
+inline constexpr const char *patch   = "1";
 // Empty for a release; "-dev" while it is still being worked on.
 inline constexpr const char *suffix  = "-dev";
 inline constexpr const char *cyear   = "2026";
