@@ -28,6 +28,9 @@ inline constexpr std::uint16_t MOPDL_PROTO   = 0x6001;
 inline constexpr std::uint16_t MOPCONS_PROTO = 0x6002;
 inline constexpr std::uint16_t ROUTING_PROTO = 0x6003;
 
+// A made up address: unicast and locally administered.
+Macaddr random_macaddr ();
+
 // The multicast addresses the routing layer uses.  Ports of the constants
 // at the top of route_eth.py.
 Macaddr all_routers ();
@@ -119,6 +122,10 @@ public:
 
     Macaddr hwaddr () const noexcept { return hwaddr_; }
     void set_hwaddr (Macaddr a) noexcept { hwaddr_ = a; }
+    // Is there no hardware address to know this station by from one start
+    // to the next: none at all, or one made up this time?
+    bool passing_hwaddr () const noexcept
+    { return made_up_ || hwaddr_ == Macaddr (); }
 
     // A broadcast circuit has one port per protocol type, not one port
     // total, so this is the call the upper layers use.
@@ -151,6 +158,7 @@ protected:
 
     std::vector<std::unique_ptr<BcPort>> ports_;
     Macaddr       hwaddr_;
+    bool          made_up_ = false;
     std::uint64_t unk_dest_ = 0;
 };
 

@@ -125,8 +125,6 @@ void BcPort::send (Bytes)
 
 // ----------------------------------------------------------- BcDatalink
 
-namespace {
-
 Macaddr random_macaddr ()
 {
     // Locally administered unicast address: bit 0 clear, bit 1 set.
@@ -140,12 +138,13 @@ Macaddr random_macaddr ()
     return Macaddr (b);
 }
 
-}   // namespace
-
 BcDatalink::BcDatalink (Element *owner, std::string name, bool random_address)
     : Datalink (owner, std::move (name))
 {
-    if (random_address) hwaddr_ = random_macaddr ();
+    if (random_address) {
+        hwaddr_ = random_macaddr ();
+        made_up_ = true;
+    }
 }
 
 BcPort *BcDatalink::create_bc_port (Element *owner, std::uint16_t proto,

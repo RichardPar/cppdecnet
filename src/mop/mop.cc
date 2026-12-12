@@ -8,6 +8,8 @@
 #include "decnet/routing/routing.h"
 #include "decnet/version.h"
 
+#include <algorithm>
+#include <fstream>
 #include <random>
 #include <sstream>
 
@@ -292,6 +294,46 @@ LoadHandler::LoadHandler (MopCircuit *parent, datalink::BcDatalink *dl)
     port_->add_multicast (load_multicast ());
 }
 
+LoadHandler::~LoadHandler () { stop (); }
+
+void LoadHandler::stop ()
+{
+    if (node ()) node ()->timers ().stop (this);
+}
+
+// A load server repeats a message that is not answered; the station does
+// not ask again.  As MOP V4: every 4 seconds, 15 times.
+constexpr std::chrono::seconds load_retry (4);
+constexpr unsigned load_tries = 15;
+
+void LoadHandler::transmit (Sent &s, std::size_t n)
+{
+    s.last = n;
+    s.at = std::chrono::steady_clock::now ();
+    port_->send (s.frames[n], s.to);
+}
+
+void LoadHandler::timeout ()
+{
+    if (parent_->retired ()) return;
+    const auto now = std::chrono::steady_clock::now ();
+    bool more = false;
+    for (auto it = sent_.begin (); it != sent_.end ();) {
+        Sent &s = it->second;
+        if (s.retry && now - s.at >= load_retry) {
+            if (++s.tries > load_tries) {
+                DN_INFO ("MOP AUTOCONFIG: {} stopped answering", it->first);
+                it = sent_.erase (it);
+                continue;
+            }
+            transmit (s, s.last);
+        }
+        more = more || s.retry;
+        ++it;
+    }
+    if (more && node ()) node ()->timers ().start (this, 1.0);
+}
+
 void LoadHandler::prune ()
 {
     auto old = std::chrono::steady_clock::now () - std::chrono::seconds (60);
@@ -314,7 +356,9 @@ void LoadHandler::dispatch (Work &w)
 
     // Answers to this node's own requests.
     if (dynamic_cast<AssistanceVolunteer *> (pkt.get ())
-        || dynamic_cast<MemoryLoadTransfer *> (pkt.get ())) {
+        || dynamic_cast<MemoryLoadTransfer *> (pkt.get ())
+        || dynamic_cast<MemoryLoad *> (pkt.get ())
+        || dynamic_cast<ParameterLoad *> (pkt.get ())) {
         if (AutoConfigClient *cl = n->mop ()->autoconfig_client ())
             cl->received (this, src, *pkt);
         return;
@@ -340,24 +384,45 @@ void LoadHandler::dispatch (Work &w)
         const std::string text = AutoConfig::file_text (
             *lease, named ? named->name : std::string (), n->nicenode ().id,
             n->nicenode ().name, want.current);
-        MemoryLoadTransfer m = MemoryLoadTransfer::of (
-            0, ByteView (reinterpret_cast<const std::uint8_t *> (text.data ()), text.size ()));
-        Bytes frame = m.encode_packet ();
-        sent_[src.str ()] = Sent { frame, std::chrono::steady_clock::now () };
-        port_->send (frame, src);
+        Sent s;
+        s.to = src;
+        if (q->program == PROGRAM_SYSTEM) {
+            // DEC's way: the load of a system ends in its parameters.
+            MemoryLoad file;
+            file.image.assign (text.begin (), text.end ());
+            LoadParameters p;
+            if (named) p.target_name = named->name;
+            p.target = lease->address;
+            p.host_name = n->nicenode ().name;
+            p.host = n->nicenode ().id;
+            p.time = mop_time (AutoConfig::clock ());
+            s.frames = { file.encode_packet (), ParameterLoad::of (1, p).encode_packet () };
+            s.retry = true;
+        } else {
+            s.frames = { MemoryLoadTransfer::of (
+                0, ByteView (reinterpret_cast<const std::uint8_t *> (text.data ()),
+                             text.size ())).encode_packet () };
+        }
+        Sent &now = sent_[src.str ()] = std::move (s);
+        transmit (now, 0);
+        if (now.retry) n->timers ().start (this, 1.0);
         return;
     }
     if (auto *a = dynamic_cast<RequestMemoryLoad *> (pkt.get ())) {
         auto it = sent_.find (src.str ());
         if (it == sent_.end ()) return;
-        if (a->load_number == 1 && a->error == 0) {
-            DN_DEBUG ("MOP AUTOCONFIG: {} has its file", src.str ());
+        Sent &s = it->second;
+        if (a->load_number == s.frames.size () && a->error == 0) {
+            DN_DEBUG ("MOP AUTOCONFIG: {} has its configuration", src.str ());
             sent_.erase (it);
         } else {
-            port_->send (it->second.frame, src);
+            // The piece it asks for, or if that went wrong, the last again.
+            s.tries = 0;
+            transmit (s, a->load_number < s.frames.size () ? a->load_number : s.last);
         }
     }
 }
+
 void LoadHandler::send (Bytes msg, Macaddr dest)
 {
     port_->send (std::move (msg), dest);
@@ -370,23 +435,65 @@ void LoadHandler::set_source (Macaddr a)
 
 // ------------------------------------------------------ AutoConfigClient
 
-// How long to wait for an answer before asking again, and how often to
-// renew once answered.
+// How long to wait for an answer before asking again, how often to renew
+// once answered, and the longest wait when nobody answers a renewal.
 constexpr double ask_interval = 5.0;
 constexpr double renew_interval = 3600.0;
+constexpr double ask_longest = 600.0;
+// With a load under way, a server repeats itself, so silence this long is
+// the end of it (MOP V4).
+constexpr double load_timeout = 60.0;
+// Without an address: this many rounds asking for CONFIG_FFFF, then this
+// many as a DEC system.  VMS may take a while to start its load process.
+constexpr unsigned config_rounds = 2;
+constexpr unsigned system_rounds = 4;
+// More than any file a server here sends.
+constexpr std::size_t file_limit = 2048;
 
 AutoConfigClient::AutoConfigClient (Mop *mop, const Config &config)
     : Element (mop), mop_ (mop), path_ (config.mop_address_path ()),
-      bootstrapping_ (config.mop_bootstrapping ())
+      bootstrapping_ (config.mop_bootstrapping ()),
+      hwaddr_path_ (config.mop_hwaddr_path ())
 {
 }
+
+namespace {
+
+// The address this station asks from where the circuit has none to know it
+// by: the one kept, or one made up now and kept.
+Macaddr kept_hwaddr (const std::string &path)
+{
+    if (std::ifstream f (path); f) {
+        std::string s;
+        if (f >> s) {
+            try {
+                Macaddr a = Macaddr::parse (s);
+                if (a != Macaddr () && !a.is_multicast ()) return a;
+            } catch (const std::exception &) {
+                // Damaged: make another.
+            }
+        }
+    }
+    Macaddr a = datalink::random_macaddr ();
+    if (std::string why = write_file_atomic (path, a.str () + "\n", 0644); !why.empty ())
+        DN_WARN ("MOP AUTOCONFIG: cannot keep the hardware address {}: {}", a.str (), why);
+    return a;
+}
+
+}   // namespace
 
 void AutoConfigClient::start ()
 {
     Node *n = node ();
     if (!n) return;
     if (bootstrapping_) {
-        DN_INFO ("MOP AUTOCONFIG: no address yet; asking for one");
+        for (MopCircuit *c : mop_->circuits ()) {
+            LoadHandler *l = c->load ();
+            if (!l) continue;
+            if (c->datalink ()->passing_hwaddr ()) l->set_source (kept_hwaddr (hwaddr_path_));
+            DN_INFO ("MOP AUTOCONFIG: no address yet; asking for one on {}, from "
+                     "hardware address {}", c->name (), l->source ().str ());
+        }
     } else {
         // A renewal counts only from the DECnet address that goes with it.
         const Macaddr dn = Macaddr::from_nodeid (n->nicenode ().id);
@@ -411,77 +518,202 @@ void AutoConfigClient::again (double secs)
 void AutoConfigClient::timeout ()
 {
     if (done_) return;
+    if (loading_) {
+        load_failed ("the server stopped in the middle of the load");
+        return;
+    }
+    if (via_ && pressed_ < 3) {
+        // It offered, and has sent nothing: perhaps the request was lost.
+        ++pressed_;
+        via_->send (request ().encode_packet (), server_);
+        again (ask_interval);
+        return;
+    }
     ask ();
-    again (ask_interval);
+    // With an address there is no hurry, and there may be nobody to renew
+    // it: one from a DEC load server is for good.
+    double wait = ask_interval;
+    if (!bootstrapping_)
+        for (unsigned i = 1; i < asked_ && wait < ask_longest; ++i) wait *= 2;
+    again (std::min (wait, ask_longest));
+}
+
+RequestProgram AutoConfigClient::request () const
+{
+    RequestProgram q;
+    q.program = PROGRAM_SYSTEM;
+    if (system_) {
+        q.software = SoftwareId::numbered (-1);         // the standard operating system
+    } else {
+        Node *n = node ();
+        q.software = SoftwareId::named (AutoConfig::program_name (
+            bootstrapping_ || !n ? std::nullopt
+                                 : std::optional<Nodeid> (n->nicenode ().id)));
+    }
+    // Data link buffer size (401), or a server may keep to 262 bytes.
+    constexpr unsigned size = 1498;
+    q.info = { 0x91, 0x01, 2, size & 0xff, size >> 8 };
+    return q;
 }
 
 void AutoConfigClient::ask ()
 {
-    Node *n = node ();
-    if (!n) return;
-    RequestProgram q;
-    q.software = SoftwareId::named (AutoConfig::program_name (
-        bootstrapping_ ? std::nullopt : std::optional<Nodeid> (n->nicenode ().id)));
+    system_ = bootstrapping_
+           && asked_ % (config_rounds + system_rounds) >= config_rounds;
+    ++asked_;
     via_ = nullptr;
     server_ = Macaddr ();
+    pressed_ = 0;
     for (MopCircuit *c : mop_->circuits ())
-        if (c->load ()) c->load ()->send (q.encode_packet (), load_multicast ());
+        if (c->load ()) c->load ()->send (request ().encode_packet (), load_multicast ());
+}
+
+void AutoConfigClient::acknowledge (std::uint8_t next)
+{
+    RequestMemoryLoad ack;
+    ack.load_number = next;
+    via_->send (ack.encode_packet (), server_);
+}
+
+void AutoConfigClient::load_failed (const std::string &why)
+{
+    DN_WARN ("MOP AUTOCONFIG: no address from {}: {}", server_.str (), why);
+    via_ = nullptr;
+    loading_ = false;
+    again (load_timeout);
 }
 
 void AutoConfigClient::received (LoadHandler *via, Macaddr from, MopPacketBase &pkt)
 {
-    Node *n = node ();
-    if (done_ || !n) return;
-    const bool renewing = !bootstrapping_;
-    const std::optional<Nodeid> mine =
-        renewing ? std::optional<Nodeid> (n->nicenode ().id) : std::nullopt;
+    if (done_ || !node ()) return;
 
     if (dynamic_cast<AssistanceVolunteer *> (&pkt)) {
         // The first to offer this round; the rest are ignored.
         if (via_) return;
         via_ = via;
         server_ = from;
-        RequestProgram q;
-        q.software = SoftwareId::named (AutoConfig::program_name (mine));
-        via->send (q.encode_packet (), from);
+        loading_ = false;
+        next_load_ = 0;
+        image_.clear ();
+        DN_DEBUG ("MOP AUTOCONFIG: {} offers on {}", from.str (), via->circuit ()->name ());
+        via->send (request ().encode_packet (), from);
+        again (ask_interval);
         return;
     }
-    auto *ml = dynamic_cast<MemoryLoadTransfer *> (&pkt);
-    if (!ml || via != via_ || from != server_ || ml->load_number != 0) return;
+    if (via != via_ || from != server_) return;
 
-    RequestMemoryLoad ack;
-    ack.load_number = 1;
-    via->send (ack.encode_packet (), from);
+    if (auto *m = dynamic_cast<MemoryLoad *> (&pkt)) {
+        loading_ = true;
+        if (m->load_number == next_load_) {
+            // Asked for CONFIG_xxxx, this may be the file.  An operating
+            // system is of no use here.
+            if (!system_ && image_.size () + m->image.size () <= file_limit)
+                image_.insert (image_.end (), m->image.begin (), m->image.end ());
+            ++next_load_;
+        }
+        acknowledge (next_load_);
+        again (load_timeout);
+        return;
+    }
+    if (auto *t = dynamic_cast<MemoryLoadTransfer *> (&pkt)) {
+        const Bytes img = t->image ();
+        if (t->load_number != next_load_) return;
+        if (img.empty ()) {
+            acknowledge (static_cast<std::uint8_t> (next_load_ + 1));
+            load_failed ("the load ended with no parameters");
+            return;
+        }
+        // The file in one message, from a server that sends it so.  With
+        // anything else under way it is a stray loader, to be ignored.
+        if (loading_ || system_) return;
+        acknowledge (1);
+        take_file (std::string (img.begin (), img.end ()));
+        return;
+    }
+    if (auto *l = dynamic_cast<ParameterLoad *> (&pkt)) {
+        if (l->load_number != next_load_) {
+            acknowledge (next_load_);
+            return;
+        }
+        acknowledge (static_cast<std::uint8_t> (next_load_ + 1));
+        auto p = l->parameters ();
+        if (!p) {
+            load_failed ("its parameter load is damaged");
+            return;
+        }
+        // The file says more, if that is what was loaded.
+        std::string text (image_.begin (), image_.end ());
+        Nodeid addr;
+        std::string name;
+        if (system_ || !parse_file (text, addr, name) || addr != p->target)
+            text = file_of (*p);
+        if (text.empty ()) {
+            load_failed ("its parameter load gives no node address");
+            return;
+        }
+        take_file (std::move (text));
+    }
+}
 
-    Bytes img = ml->image ();
-    std::string text (img.begin (), img.end ());
+void AutoConfigClient::take_file (std::string text)
+{
+    Node *n = node ();
+    const bool renewing = !bootstrapping_;
+    const Nodeid mine = n->nicenode ().id;
+    const Macaddr from = server_;
     std::erase (text, '\r');
     Nodeid addr;
     std::string name;
     if (!parse_file (text, addr, name)) {
-        DN_ERROR ("MOP AUTOCONFIG: the file from {} gives no address", from.str ());
+        load_failed ("its file gives no address");
         return;
     }
     via_ = nullptr;
+    loading_ = false;
+    asked_ = 0;
     if (std::string why = write_file_atomic (path_, text, 0644); !why.empty ()) {
         DN_ERROR ("MOP AUTOCONFIG: cannot keep the address {}: {}", addr.str (), why);
         again (ask_interval * 12);
         return;
     }
-    if (renewing && addr == *mine) {
+    if (renewing && addr == mine) {
         DN_DEBUG ("MOP AUTOCONFIG: {} renewed by {}", addr.str (), from.str ());
         again (renew_interval);
         return;
     }
     if (renewing)
         DN_WARN ("MOP AUTOCONFIG: given {} in place of {}; restarting on it",
-                 addr.str (), mine->str ());
+                 addr.str (), mine.str ());
     else
-        DN_INFO ("MOP AUTOCONFIG: this node is {}{}; restarting on it", addr.str (),
-                 name.empty () ? std::string () : " (" + name + ")");
+        DN_INFO ("MOP AUTOCONFIG: this node is {}{}, from {}; restarting on it",
+                 addr.str (), name.empty () ? std::string () : " (" + name + ")",
+                 from.str ());
     done_ = true;
     n->timers ().stop (this);
     n->restart_process ();
+}
+
+std::string AutoConfigClient::file_of (const LoadParameters &p)
+{
+    auto usable = [] (Nodeid a) { return a.area () != 0 && a.tid () != 0; };
+    auto clean = [] (std::string s) {
+        while (!s.empty () && (s.back () == ' ' || s.back () == '\0')) s.pop_back ();
+        try {
+            return nodename (s);
+        } catch (const std::exception &) {
+            return std::string ();      // not a Phase IV name: do without
+        }
+    };
+    if (!usable (p.target)) return {};
+    std::string f = "ADDRESS " + p.target.str () + "\n";
+    if (std::string name = clean (p.target_name); !name.empty ()) f += "NAME " + name + "\n";
+    f += "EXPIRES NEVER\n";
+    if (usable (p.host)) {
+        f += "SERVER " + p.host.str ();
+        if (std::string name = clean (p.host_name); !name.empty ()) f += " " + name;
+        f += "\n";
+    }
+    return f;
 }
 
 bool AutoConfigClient::parse_file (const std::string &text, Nodeid &address,
@@ -546,6 +778,9 @@ void MopCircuit::start () { sysid_->start (); }
 void MopCircuit::stop ()
 {
     sysid_->stop ();
+#ifdef DN_WITH_MOPAUTO
+    load_->stop ();
+#endif
     if (node ()) node ()->timers ().stop (this);
     // Nobody will answer now.
     auto pending = std::move (pending_);
