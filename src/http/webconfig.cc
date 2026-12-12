@@ -1309,6 +1309,63 @@ Response Server::config_page (const Request &req, Session *s,
             b += "<div class=\"card\"><p class=\"none pad\">MOP is not running on this "
                  "node.</p></div>\n";
         } else {
+            // ------------------------- this node's own address (routing mop)
+            if (const mop::AutoConfigClient *cl = node_->mop ()->autoconfig_client ()) {
+                const auto own = cl->status ();
+                auto row = [&b] (const char *what, const std::string &html) {
+                    b += std::string ("<tr><th>") + what + "</th><td>" + html + "</td></tr>";
+                };
+                b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                     "<span class=\"kind\">This node's</span>Address by MOP</h2>"
+                     "<span class=\"meta\">"
+                   + badge (own.asking ? "Asking" : own.unanswered > 1 ? "Not renewed" : "Set")
+                   + "</span></div><table>";
+                if (own.asking) {
+                    row ("Address", "none yet; on the temporary "
+                                    + escape (node_->nicenode ().id.str ()));
+                    row ("Asked", std::to_string (own.unanswered)
+                                  + (own.unanswered == 1 ? " time" : " times"));
+                } else {
+                    row ("Address", escape (own.address)
+                                    + (own.name.empty () ? "" : " (" + escape (own.name) + ")"));
+                    if (!own.server.empty ()) row ("Given by", escape (own.server));
+                    if (own.how == "parameters") row ("Loaded by", "DEC Parameter Load");
+                    else if (own.how == "file") row ("Loaded by", "<code>CONFIG_xxxx</code> file");
+                    if (!own.loaded.empty ()) row ("Last answer", escape (own.loaded));
+                    row ("Expires", own.expires.empty () || own.expires == "NEVER"
+                                    ? std::string ("never") : escape (own.expires));
+                    if (own.unanswered > 1)
+                        row ("Renewal", "asked " + std::to_string (own.unanswered)
+                                        + " times with no answer; still asking");
+                }
+                for (const auto &[name, mac] : own.circuits)
+                    row ("Asks from", "<span class=\"mono\">" + escape (mac.str ())
+                                      + "</span> on " + escape (name));
+                b += "</table>";
+                std::string say;
+                if (own.circuits.empty ())
+                    say = "<p class=\"flash bad\">No circuit has MOP on, so this node cannot "
+                         "ask.</p>";
+                else if (own.asking)
+                    say = "<p class=\"none small\">A cppdecnet node with AUTOCONFIG on gives it "
+                         "the next free address.  A DEC load server, such as VMS, has to know "
+                         "it first.  In NCP there, with an address and a name of your choice, "
+                         "the server's own Ethernet circuit, and service enabled on that "
+                         "circuit:</p><pre class=\"mono\">SET NODE <i>address</i> NAME "
+                         "<i>name</i>\nSET NODE <i>name</i> HARDWARE ADDRESS "
+                       + escape (own.circuits.front ().second.str ())
+                       + "\nSET NODE <i>name</i> SERVICE CIRCUIT <i>circuit</i>\n"
+                         "SET NODE <i>name</i> LOAD FILE MOM$SYSTEM:READ_ADDR.SYS</pre>"
+                         "<p class=\"none small\">Any load file will do: this node throws it "
+                         "away and takes only the name and address.</p>";
+                else if (own.how == "parameters" && (own.expires.empty () || own.expires == "NEVER"))
+                    say = "<p class=\"none small\">This address does not expire.  A DEC load "
+                         "server does not answer renewals, so going without an answer is "
+                         "normal.</p>";
+                if (!say.empty ()) b += "<div class=\"pad\">" + say + "</div>";
+                b += "</section>\n";
+            }
+
             const mop::AutoConfigSettings &st = ac->settings ();
             const long long now = mop::AutoConfig::clock ();
             std::string circuits;
@@ -1326,7 +1383,10 @@ Response Server::config_page (const Request &req, Session *s,
                  "<code>xxxx</code> being its present address as four hex digits "
                  "(<code>CONFIG_74A0</code> is 29.160), or <code>CONFIG_FFFF</code> for "
                  "none.  This node sends it the next free address in the range, leased "
-                 "to its MAC address; asking again with its address renews the lease.</p>";
+                 "to its MAC address; asking again with its address renews the lease.</p>"
+                 "<p>A station that asks for it as its operating system is answered "
+                 "DEC's way: the file, and then a Parameter Load with its name and "
+                 "address, this node's, and the time.</p>";
             if (circuits.empty ())
                 b += "<p class=\"flash bad\">No circuit has MOP on: give the Ethernet "
                      "circuit <code>--mop</code>, or no station can ask.</p>";
@@ -1387,7 +1447,8 @@ Response Server::config_page (const Request &req, Session *s,
                 b += "<p class=\"none pad\">No station has asked yet.</p>";
             } else {
                 b += "<table class=\"list\"><thead><tr><th>Address</th><th>Name</th>"
-                     "<th>MAC address</th><th>Given</th><th>Expires</th><th></th></tr>"
+                     "<th>MAC address</th><th>Loaded by</th><th>Given</th>"
+                     "<th>Expires</th><th></th></tr>"
                      "</thead><tbody>";
                 for (const mop::Lease &l : leases) {
                     const Nodeinfo *ni = node_->find_node (l.address, false);
@@ -1397,6 +1458,10 @@ Response Server::config_page (const Request &req, Session *s,
                     b += "<tr><td class=\"addr\">" + escape (l.address.str ()) + "</td><td>"
                        + (ni && !ni->name.empty () ? escape (ni->name) : std::string ())
                        + "</td><td class=\"mono\">" + escape (l.mac.str ()) + "</td><td>"
+                       + (l.loaded == mop::LoadKind::parameters ? "Parameter Load"
+                          : l.loaded == mop::LoadKind::file ? "File"
+                                                            : "<span class=\"none\">-</span>")
+                       + "</td><td>"
                        + escape (mop::AutoConfig::iso_time (l.granted)) + "</td><td>" + exp
                        + "</td><td>";
                     if (admin)

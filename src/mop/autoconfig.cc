@@ -21,6 +21,11 @@ namespace {
 
 const char *const prefix = "CONFIG_";
 
+const char *kind_text (LoadKind k)
+{
+    return k == LoadKind::file ? "file" : k == LoadKind::parameters ? "parameters" : "-";
+}
+
 std::string expiry_text (long long t)
 {
     return t == 0 ? std::string ("never") : AutoConfig::iso_time (t);
@@ -71,6 +76,11 @@ AutoConfig::AutoConfig (std::string path, Hooks hooks)
                 std::string mac, addr;
                 Lease l;
                 if (!(in >> mac >> addr >> l.expires >> l.granted >> l.renewed)) continue;
+                // Not there in a file from before it was kept.
+                if (std::string how; in >> how)
+                    l.loaded = how == "file" ? LoadKind::file
+                             : how == "parameters" ? LoadKind::parameters
+                                                   : LoadKind::unknown;
                 l.mac = Macaddr::parse (mac);
                 l.address = Nodeid::parse (addr);
                 if (lease_of (l.mac) < 0 && lease_on (l.address) < 0)
@@ -89,7 +99,8 @@ std::string AutoConfig::save ()
          "# decnetd writes this file; change the settings on the web MOP tab.\n"
          "#\n"
          "# settings enabled|disabled FIRST-LAST LEASE-SECONDS|never\n"
-         "# lease MAC ADDRESS EXPIRES(0 = never) GRANTED RENEWED  (seconds since 1970)\n";
+         "# lease MAC ADDRESS EXPIRES(0 = never) GRANTED RENEWED LOADED  (seconds since 1970;\n"
+         "#   loaded by file, parameters or -)\n";
     o << "settings " << (settings_.enabled ? "enabled" : "disabled") << " "
       << (settings_.has_range () ? settings_.first.str () + "-" + settings_.last.str ()
                                  : std::string ("-"))
@@ -97,7 +108,7 @@ std::string AutoConfig::save ()
       << "\n";
     for (const Lease &l : leases_)
         o << "lease " << l.mac.str () << " " << l.address.str () << " " << l.expires
-          << " " << l.granted << " " << l.renewed << "\n";
+          << " " << l.granted << " " << l.renewed << " " << kind_text (l.loaded) << "\n";
     return write_file_atomic (path_, o.str (), 0600);
 }
 
@@ -281,7 +292,7 @@ std::optional<Lease> AutoConfig::allocate (Macaddr from, std::optional<Nodeid> c
                                            return l.mac == from || l.address == p->address;
                                        }),
                        leases_.end ());
-        out = Lease { from, p->address, expires, now, now };
+        out = Lease { from, p->address, expires, now, now, LoadKind::unknown };
         leases_.push_back (out);
     }
     if (std::string err = save (); !err.empty ()) {
@@ -293,6 +304,16 @@ std::optional<Lease> AutoConfig::allocate (Macaddr from, std::optional<Nodeid> c
     DN_INFO ("MOP AUTOCONFIG: {} {} to {}, until {}", p->renew >= 0 ? "renewed" : "gave",
              out.address.str (), from.str (), expiry_text (out.expires));
     return out;
+}
+
+void AutoConfig::loaded (Nodeid address, LoadKind how)
+{
+    const int i = lease_on (address);
+    if (i < 0 || leases_[i].loaded == how) return;
+    leases_[i].loaded = how;
+    // Only for the pages: the lease itself is saved already.
+    if (std::string err = save (); !err.empty ())
+        DN_WARN ("MOP AUTOCONFIG: {}", err);
 }
 
 std::size_t AutoConfig::free_count (long long now) const

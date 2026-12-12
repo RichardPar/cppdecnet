@@ -386,6 +386,7 @@ void LoadHandler::dispatch (Work &w)
             n->nicenode ().name, want.current);
         Sent s;
         s.to = src;
+        s.address = lease->address;
         if (q->program == PROGRAM_SYSTEM) {
             // DEC's way: the load of a system ends in its parameters.
             MemoryLoad file;
@@ -414,6 +415,7 @@ void LoadHandler::dispatch (Work &w)
         Sent &s = it->second;
         if (a->load_number == s.frames.size () && a->error == 0) {
             DN_DEBUG ("MOP AUTOCONFIG: {} has its configuration", src.str ());
+            ac->loaded (s.address, s.retry ? LoadKind::parameters : LoadKind::file);
             sent_.erase (it);
         } else {
             // The piece it asks for, or if that went wrong, the last again.
@@ -627,7 +629,7 @@ void AutoConfigClient::received (LoadHandler *via, Macaddr from, MopPacketBase &
         // anything else under way it is a stray loader, to be ignored.
         if (loading_ || system_) return;
         acknowledge (1);
-        take_file (std::string (img.begin (), img.end ()));
+        take_file (std::string (img.begin (), img.end ()), "file");
         return;
     }
     if (auto *l = dynamic_cast<ParameterLoad *> (&pkt)) {
@@ -651,11 +653,11 @@ void AutoConfigClient::received (LoadHandler *via, Macaddr from, MopPacketBase &
             load_failed ("its parameter load gives no node address");
             return;
         }
-        take_file (std::move (text));
+        take_file (std::move (text), "parameters");
     }
 }
 
-void AutoConfigClient::take_file (std::string text)
+void AutoConfigClient::take_file (std::string text, const char *how)
 {
     Node *n = node ();
     const bool renewing = !bootstrapping_;
@@ -671,6 +673,10 @@ void AutoConfigClient::take_file (std::string text)
     via_ = nullptr;
     loading_ = false;
     asked_ = 0;
+    // When, how and from whom, for the web pages after the restart.
+    if (text.back () != '\n') text += '\n';
+    text += "LOADED " + AutoConfig::iso_time (AutoConfig::clock ()) + " " + how + " "
+          + from.str () + "\n";
     if (std::string why = write_file_atomic (path_, text, 0644); !why.empty ()) {
         DN_ERROR ("MOP AUTOCONFIG: cannot keep the address {}: {}", addr.str (), why);
         again (ask_interval * 12);
@@ -691,6 +697,34 @@ void AutoConfigClient::take_file (std::string text)
     done_ = true;
     n->timers ().stop (this);
     n->restart_process ();
+}
+
+AutoConfigClient::Status AutoConfigClient::status () const
+{
+    Status st;
+    st.asking = bootstrapping_;
+    st.unanswered = asked_;
+    for (MopCircuit *c : mop_->circuits ())
+        if (c->load ()) st.circuits.emplace_back (c->name (), c->load ()->source ());
+    if (bootstrapping_) return st;
+    std::ifstream f (path_);
+    std::string line;
+    while (std::getline (f, line)) {
+        std::istringstream ls (line);
+        std::string key, value;
+        if (!(ls >> key >> value)) continue;
+        if (key == "ADDRESS") st.address = value;
+        else if (key == "NAME") st.name = value;
+        else if (key == "EXPIRES") st.expires = value;
+        else if (key == "SERVER") {
+            st.server = value;
+            if (std::string name; ls >> name) st.server += " (" + name + ")";
+        } else if (key == "LOADED") {
+            st.loaded = value;
+            ls >> st.how >> st.mac;
+        }
+    }
+    return st;
 }
 
 std::string AutoConfigClient::file_of (const LoadParameters &p)

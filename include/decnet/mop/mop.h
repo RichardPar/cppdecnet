@@ -157,6 +157,7 @@ private:
         std::size_t                           last = 0;   // the one sent last
         unsigned                              tries = 0;
         bool                                  retry = false;  // the server's job
+        Nodeid                                address;        // the lease it gives
     };
     void transmit (Sent &s, std::size_t n);
     void prune ();
@@ -200,13 +201,24 @@ public:
     // address to give.
     static std::string file_of (const LoadParameters &p);
 
+    // For the web MOP tab.
+    struct Status {
+        bool        asking = false;     // no address yet
+        unsigned    unanswered = 0;     // rounds asked since the last answer
+        // From the stored answer; empty where it does not say.
+        std::string address, name, expires, server, loaded, how, mac;
+        // Where it asks, and from which hardware address.
+        std::vector<std::pair<std::string, Macaddr>> circuits;
+    };
+    Status status () const;
+
 private:
     void ask ();
     void again (double secs);
     RequestProgram request () const;
     void acknowledge (std::uint8_t next);
     void load_failed (const std::string &why);
-    void take_file (std::string text);
+    void take_file (std::string text, const char *how);
 
     Mop        *mop_;
     std::string path_;

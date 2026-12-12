@@ -880,7 +880,12 @@ accounts change it):
 - turns AUTOCONFIG on and off;
 - sets the range (`29.160-29.199`, or `29.160-199`) and the lease
   length;
-- lists the leases, with **Release**.
+- lists the leases, with **Release**, and how each station was last sent
+  its address: the file, or a DEC Parameter Load;
+- on a node with `routing mop`, shows its own address: who gave it, how,
+  when it was last answered and when it expires. While it has none, it
+  shows the hardware address it asks from and the NCP commands that
+  enter it in a DEC load server such as VMS.
 
 Changes apply at once. A lease outside a narrowed range lasts until it
 expires but is not renewed; that station is given a new address. MOP must
