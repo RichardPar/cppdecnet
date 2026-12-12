@@ -723,6 +723,7 @@ cppdecnet has these built in, and runs your own programs as more.
 | Object | What it does | How to use it |
 |---|---|---|
 | 0, `TIMESTAMP` | tells the time | `NODE::"0=TIMESTAMP"`; see below |
+| 0, `ADDRESS` | gives a neighbour its DECnet address from AUTOCONFIG's range (`MOPAUTO=yes`) | `NODE::"0=ADDRESS"`; see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) |
 | 17, `FAL` | file access, with `dnfal` (configured) | `DIRECTORY NODE::`, `COPY`, `TYPE`; see [File access](#file-access) |
 | 19, `NML` | network management, read only | `NCP> TELL NODE SHOW KNOWN CIRCUITS`; see [NCP](#ncp) |
 | 23 | RSX remote terminal (configured with `chost`) | `>RMT NODE` on RSX; see [SET HOST](#set-host-chost) |
@@ -814,6 +815,20 @@ Parameter Load, is described in
 [doc/mop-parameter-load.md](doc/mop-parameter-load.md). decnetd sends it to
 a station that asks for a system image, and takes it as a station itself.
 
+**Which way to use.** It depends on what the new system is, and on who
+is to choose its address:
+
+| New system | How it asks | Who chooses the address | Set up for each system |
+|---|---|---|---|
+| cppdecnet, with `routing mop` | MOP, from decnetd | decnetd, from its range | nothing |
+| PDP-11 or other station that asks for `CONFIG_xxxx` | MOP, from decnetd | decnetd, from its range | nothing |
+| VMS, started from its own disk | DECnet, from decnetd: [`GETADDR.COM`](VMS/GETADDR.COM), below | decnetd, from its range | a spare address to begin with, and one line in its startup |
+| cppdecnet, with `routing mop` | MOP, from a VMS load server | you, in NCP on VMS | its hardware address, name and address |
+
+VMS is in a row of its own because VMS started from its own disk never
+asks for its address by MOP: it reads the one in its permanent database.
+Only a machine booted over the network asks.
+
 **How a station asks.** It asks for the program `CONFIG_xxxx`, the
 `xxxx` being its present address as four hex digits of the 16-bit
 address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
@@ -881,7 +896,7 @@ accounts change it):
 - sets the range (`29.160-29.199`, or `29.160-199`) and the lease
   length;
 - lists the leases, with **Release**, and how each station was last sent
-  its address: the file, or a DEC Parameter Load;
+  its address: the file, a DEC Parameter Load, or over DECnet;
 - on a node with `routing mop`, shows its own address: who gave it, how,
   when it was last answered and when it expires. While it has none, it
   shows the hardware address it asks from and the NCP commands that
@@ -996,6 +1011,65 @@ If nothing happens, check that `SHOW CIRCUIT SVA-0 CHARACTERISTICS` says
 `Service = enabled`, and that `SHOW NODE VMSTST CHARACTERISTICS` has the
 hardware address the node asks from now. Deleting `mop-hwaddr` changes
 it.
+
+**Giving a VMS system its address.** VMS has to start DECnet to ask, so it
+starts on a spare address, asks decnetd over DECnet for its real one, and
+starts DECnet again on that. It takes only DCL and NCP: nothing is
+installed on VMS but a command procedure,
+[`VMS/GETADDR.COM`](VMS/GETADDR.COM). This is for DECnet Phase IV, and not
+for a VAXcluster member, whose address is tied to `SCSSYSTEMID`.
+
+On decnetd's side AUTOCONFIG must be on with a range, and VMS must be a
+direct neighbour, as on the same LAN. On the new VMS system, from SYSTEM:
+
+1. Copy `GETADDR.COM` to `SYS$MANAGER:`.
+2. Give it a spare address: in decnetd's area, **outside** the AUTOCONFIG
+   range, and used by nothing else. If DECnet has never been set up, run
+   `@SYS$MANAGER:NETCONFIG` and answer with that address. Otherwise:
+
+   ```
+   $ MCR NCP DEFINE EXECUTOR ADDRESS 29.1000
+   $ MCR NCP DEFINE NODE 29.1000 NAME NEWVAX
+   ```
+
+   The name is the one it keeps, unless decnetd's configuration has a name
+   for the address it is given. An address in another area will not do:
+   decnetd, as the area's router, does not take it as a neighbour.
+3. In `SYS$MANAGER:SYSTARTUP_VMS.COM`, add a line after the one that runs
+   `STARTNET`, with decnetd's address:
+
+   ```
+   $ @SYS$MANAGER:GETADDR 29.150
+   ```
+
+4. Reboot.
+
+DECnet starts on the spare address, and some 20 seconds later starts again
+on the real one. Tested with OpenVMS VAX 6.2. At startup VMS may say that
+DECdtm was not started because the address is not equal to `SCSSYSTEMID`;
+that matters only if you use DECdtm.
+
+It logs what happened in `SYS$MANAGER:GETADDR.LOG`. The lease goes by the
+hardware address, so each later boot renews it and gets the same address,
+and DECnet is not restarted. If decnetd does not answer within about a
+minute, VMS stays on the address it has.
+
+Set up one new system at a time: two cannot be on the same spare address.
+The address is renewed only at boot. decnetd does not give an address
+away while the system using it is up, even if its lease has lapsed.
+
+The procedure asks object `ADDRESS`, which other systems can use the same
+way. There is one request, `REQUEST` and the Ethernet hardware address,
+and one answer:
+
+```
+$ OPEN/READ/WRITE A 29846::"0=ADDRESS"          (29.150 as one number)
+$ WRITE A "REQUEST 08-00-2B-46-00-63"
+$ READ A ANSWER                                  (OK 29.161, OK 29.161 NAME or ERR and why)
+$ CLOSE A
+```
+
+It answers only direct neighbours, and is built in with `MOPAUTO=yes`.
 
 ### DECDHCP: handing out addresses
 

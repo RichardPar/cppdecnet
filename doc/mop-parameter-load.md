@@ -202,6 +202,11 @@ The message is 42 bytes, so on Ethernet `2A 00` goes before it.
 - **The load assist agent**, `SYS$SHARE:NISCS_LAA.EXE`, is configured
   with that disk and root as its load assist parameter.
 
+A VMS system started from its own disk never asks: it takes its address
+from its permanent database. To give one its address from decnetd, see
+[Giving a VMS system its address](../README.md#mop-autoconfig-addresses-by-mop-load)
+in the README, which does it over DECnet.
+
 Not found: how the disk and root are laid out in the load. They are not
 among the MOP parameter types above, so loading a real satellite needs
 more than this page.

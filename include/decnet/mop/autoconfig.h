@@ -19,7 +19,7 @@
 //
 // a lease being MAC, address, expiry (0 for never), granted and renewed,
 // in seconds since 1970, and how the station was last sent it: file,
-// parameters (a DEC Parameter Load), or - if it has not said it got it.
+// parameters (a DEC Parameter Load), decnet (the ADDRESS object), or - if it has not said it got it.
 //
 // Built only with DN_WITH_MOPAUTO (make MOPAUTO=yes).  Node thread only.
 
@@ -51,7 +51,7 @@ struct AutoConfigSettings {
 };
 
 // How a station was sent its address.
-enum class LoadKind { unknown, file, parameters };
+enum class LoadKind { unknown, file, parameters, decnet };
 
 struct Lease {
     Macaddr   mac;                      // the station's own, when first given
@@ -96,6 +96,11 @@ public:
                                    std::string &why, long long now = clock ());
     // The station on address has all of what it was sent.
     void loaded (Nodeid address, LoadKind how);
+    // The same for a system already on DECnet, at present on address at,
+    // whose hardware address is hw: the ADDRESS object.  The address it is
+    // on does not count unless it is leased to it.
+    std::optional<Lease> allocate_to (Macaddr hw, Nodeid at, std::string &why,
+                                      long long now = clock ());
     // Could allocate give one?  For deciding whether to volunteer; changes
     // nothing.
     bool can_allocate (Macaddr from, std::optional<Nodeid> current,

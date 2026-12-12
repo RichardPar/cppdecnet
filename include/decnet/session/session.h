@@ -204,6 +204,10 @@ std::unique_ptr<Application> make_mirror ();
 // Time of day application, object TIMESTAMP.  Port of a PyDECnet
 // contributed module.
 std::unique_ptr<Application> make_timestamp ();
+#ifdef DN_WITH_MOPAUTO
+// Object ADDRESS: an address from MOP AUTOCONFIG's range.  See address.cc.
+std::unique_ptr<Application> make_address (Node *n);
+#endif
 
 // TIMESTAMP's answer to one request, "UA", "LB" and so on, at time now.
 Bytes timestamp_reply (ByteView request,
