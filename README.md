@@ -947,8 +947,12 @@ routed.
    NCP> SHOW KNOWN CIRCUITS
    ```
 
-3. Enter the node, with a free address and a name of up to six
-   characters, and the hardware address from step 1:
+3. Choose the address and name VMS is to give the node, and enter them
+   with the hardware address from step 1. The node does not need to know
+   its address; VMS does, because it has no pool to take one from. It
+   looks the hardware address up and sends back the address and name
+   entered for it, so each node is entered by hand. Use a free address,
+   and a name of up to six characters:
 
    ```
    NCP> SET NODE 29.210 NAME VMSTST
