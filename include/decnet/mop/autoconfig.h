@@ -15,10 +15,11 @@
 // The settings and the leases are kept in <state>/mop-autoconfig:
 //
 //     settings enabled 29.160-29.199 604800      (or disabled; never)
-//     lease 08-00-2b-12-34-56 29.160 1797465600 1796860800 1796860800
+//     lease 08-00-2b-12-34-56 29.160 1797465600 1796860800 1796860800 file
 //
 // a lease being MAC, address, expiry (0 for never), granted and renewed,
-// in seconds since 1970.
+// in seconds since 1970, and how the station was last sent it: file,
+// parameters (a DEC Parameter Load), or - if it has not said it got it.
 //
 // Built only with DN_WITH_MOPAUTO (make MOPAUTO=yes).  Node thread only.
 
@@ -49,11 +50,15 @@ struct AutoConfigSettings {
     }
 };
 
+// How a station was sent its address.
+enum class LoadKind { unknown, file, parameters };
+
 struct Lease {
     Macaddr   mac;                      // the station's own, when first given
     Nodeid    address;
     long long expires = 0;              // 0: never
     long long granted = 0, renewed = 0;
+    LoadKind  loaded = LoadKind::unknown;   // the last load it finished
 
     bool live (long long now) const noexcept { return expires == 0 || expires > now; }
 };
@@ -89,6 +94,8 @@ public:
     // newly given.  Nothing, and why set, if none can be given.
     std::optional<Lease> allocate (Macaddr from, std::optional<Nodeid> current,
                                    std::string &why, long long now = clock ());
+    // The station on address has all of what it was sent.
+    void loaded (Nodeid address, LoadKind how);
     // Could allocate give one?  For deciding whether to volunteer; changes
     // nothing.
     bool can_allocate (Macaddr from, std::optional<Nodeid> current,

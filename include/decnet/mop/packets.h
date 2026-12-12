@@ -36,6 +36,7 @@ enum Code : std::uint8_t {
     VOLUNTEER        = 3,       // assistance volunteer
     REQUEST_PROGRAM  = 8,
     REQUEST_LOAD     = 10,      // request memory load: the acknowledgement
+    PARAMETER_LOAD   = 20,      // parameter load with transfer address
 #endif
 
     REQUEST_ID       = 5,
@@ -49,8 +50,8 @@ enum Code : std::uint8_t {
 };
 
 // Software identification field of a system ID message: a counted string,
-// or a signed byte -2 to 0 ("no software id", "maintenance system",
-// "operating system").  Port of mop.C.
+// or a signed byte -2 to 0 ("no software id", "operating system",
+// "maintenance system").  Port of mop.C.
 struct SoftwareId {
     bool         is_code = false;
     std::int8_t  code = 0;
@@ -324,6 +325,58 @@ struct MemoryLoadTransfer : IndexedBody<MemoryLoadTransfer, MopPacketBase, Extra
                                   std::uint32_t xfer = 0);
     // The image, without the transfer address; empty if too short.
     Bytes image () const;
+};
+
+// A piece of the program, with more to come.
+struct MemoryLoad : IndexedBody<MemoryLoad, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "MemoryLoad";
+    std::uint8_t  code = MEMORY_LOAD;
+    std::uint8_t  load_number = 0;
+    std::uint32_t load_address = 0;
+    Bytes         image;
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&MemoryLoad::code, "code"),
+        field<B<1>> (&MemoryLoad::load_number, "load_number"),
+        field<B<4>> (&MemoryLoad::load_address, "load_address"),
+        field<Payload> (&MemoryLoad::image, "image"));
+};
+
+// What a parameter load tells the station: who it is to be, and who its
+// host is.  An address of 0, an empty name or an empty time is left out.
+struct LoadParameters {
+    std::string target_name;
+    Nodeid      target;
+    std::string host_name;
+    Nodeid      host;
+    Bytes       time;                   // ten bytes; see mop_time
+
+    friend bool operator== (const LoadParameters &, const LoadParameters &) = default;
+};
+
+// t (seconds since 1970) as MOP V3 has it, in local time: century, year,
+// month, day, hour, minute, second, hundredths, and the hours and minutes
+// of the time differential.
+Bytes mop_time (long long t);
+
+// DEC's own way to give a station its name and address: the last message
+// of a system load (MOP V3.0.0 5.1.8).  See doc/mop-parameter-load.md.
+struct ParameterLoad : IndexedBody<ParameterLoad, MopPacketBase, Extra::allow> {
+    static constexpr const char *name = "ParameterLoad";
+    std::uint8_t code = PARAMETER_LOAD;
+    std::uint8_t load_number = 0;
+    Bytes        rest;          // parameters, end mark, transfer address
+
+    static constexpr auto layout = fields (
+        field<B<1>> (&ParameterLoad::code, "code"),
+        field<B<1>> (&ParameterLoad::load_number, "load_number"),
+        field<Payload> (&ParameterLoad::rest, "rest"));
+
+    static ParameterLoad of (std::uint8_t number, const LoadParameters &p,
+                             std::uint32_t xfer = 0);
+    // The parameters; nothing if they are damaged.  Types not known here
+    // are skipped.
+    std::optional<LoadParameters> parameters () const;
 };
 
 // The station's acknowledgement: the load number it wants next (one more

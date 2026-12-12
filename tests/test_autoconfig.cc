@@ -114,6 +114,62 @@ DN_TEST (autoconfig, load_messages_round_trip)
     DN_ASSERT (dynamic_cast<AssistanceVolunteer *> (p.get ()));
 }
 
+DN_TEST (autoconfig, parameter_load_round_trips)
+{
+    // The example in doc/mop-parameter-load.md.
+    LoadParameters p;
+    p.target_name = "HOMER";
+    p.target = at ("29.160");
+    p.host_name = "CPPNOD";
+    p.host = at ("29.150");
+    p.time = { 20, 26, 12, 12, 12, 34, 56, 78, 0, 0 };
+    const Bytes want = {
+        0x14, 0x01,
+        0x01, 0x05, 0x48, 0x4F, 0x4D, 0x45, 0x52,
+        0x02, 0x02, 0xA0, 0x74,
+        0x03, 0x06, 0x43, 0x50, 0x50, 0x4E, 0x4F, 0x44,
+        0x04, 0x02, 0x96, 0x74,
+        0x05, 0x0A, 0x14, 0x1A, 0x0C, 0x0C, 0x0C, 0x22, 0x38, 0x4E, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00 };
+    const Bytes got = ParameterLoad::of (1, p).encode_packet ();
+    DN_ASSERT (got == want);
+    auto pkt = MopPacketBase::parse_frame (got);
+    auto *l = dynamic_cast<ParameterLoad *> (pkt.get ());
+    DN_ASSERT (l);
+    DN_ASSERT_EQ (l->load_number, std::uint8_t (1));
+    DN_ASSERT (l->parameters () && *l->parameters () == p);
+
+    // Six byte addresses, as V3 allows, and a type from the future.
+    ParameterLoad six;
+    six.rest = { 99, 1, 7, 2, 6, 0xA0, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    DN_ASSERT (six.parameters () && six.parameters ()->target == at ("29.160"));
+    // Cut short: nothing, at every length.
+    for (std::size_t n = 0; n < 4; ++n) {
+        ParameterLoad cut;
+        cut.rest = Bytes (want.begin () + 2, want.begin () + 2 + std::ptrdiff_t (n));
+        DN_ASSERT (!cut.parameters ());
+    }
+    DN_ASSERT_EQ (mop_time (AutoConfig::clock ()).size (), std::size_t (10));
+    DN_ASSERT_EQ (mop_time (AutoConfig::clock ())[0], std::uint8_t (20));
+}
+
+DN_TEST (autoconfig, a_file_from_a_parameter_load)
+{
+    LoadParameters p;
+    p.target = at ("29.160");
+    p.target_name = "HOMER ";
+    p.host = at ("29.157");
+    p.host_name = "VAXXY";
+    DN_ASSERT_EQ (AutoConfigClient::file_of (p),
+                  std::string ("ADDRESS 29.160\nNAME HOMER\nEXPIRES NEVER\n"
+                               "SERVER 29.157 VAXXY\n"));
+    // A name Phase IV does not allow is left out, not kept to fail on.
+    p.target_name = "MUCH-TOO-LONG";
+    DN_ASSERT (AutoConfigClient::file_of (p).find ("NAME") == std::string::npos);
+    p.target = Nodeid ();
+    DN_ASSERT (AutoConfigClient::file_of (p).empty ());
+}
+
 // ------------------------------------------------------------ allocation
 
 DN_TEST (autoconfig, the_lowest_free_address_goes_first)
@@ -427,7 +483,140 @@ DN_TEST (autoconfig, a_station_gets_its_file_by_mop_load)
     n.stop ();
 }
 
+DN_TEST (autoconfig, a_system_request_gets_a_dec_parameter_load)
+{
+    TempDir d;
+    const std::uint16_t pn = free_udp_port (), ps = free_udp_port ();
+    Config c = Config::from_string (
+        "routing 29.150 --type endnode\nnode 29.150 SERVER\n"
+        "http --state " + d.path.string () + "\n"
+        "circuit eth-0 Ethernet udp:" + std::to_string (pn) + ":127.0.0.1:"
+        + std::to_string (ps) + " --mop\n");
+    Node n (c);
+    DN_ASSERT (n.mop ()->autoconfig ()->set_settings (range ("29.160", "29.199", 0)).empty ());
+    n.start ();
+    Station st (ps, pn);
+    const Macaddr hw = mac ("08-00-2b-12-34-56");
+    Macaddr server;
+    RequestProgram q;
+    q.program = PROGRAM_SYSTEM;
+
+    // A DEC system booting is for real load servers.
+    q.software = SoftwareId::numbered (-1);
+    st.send (load_multicast (), hw, q.encode_packet ());
+    DN_ASSERT (!st.next (server, 600));
+
+    q.software = SoftwareId::named ("CONFIG_FFFF");
+    st.send (load_multicast (), hw, q.encode_packet ());
+    auto m = st.next (server);
+    DN_ASSERT (m && dynamic_cast<AssistanceVolunteer *> (m.get ()));
+    st.send (server, hw, q.encode_packet ());
+    Macaddr from;
+    m = st.next (from);
+    auto *ml = dynamic_cast<MemoryLoad *> (m.get ());
+    DN_ASSERT (ml && ml->load_number == 0);
+    DN_ASSERT (std::string (ml->image.begin (), ml->image.end ()).find ("ADDRESS 29.160\r\n") == 0);
+    // Not answered: the server sends it again, unasked.
+    m = st.next (from, 7000);
+    ml = dynamic_cast<MemoryLoad *> (m.get ());
+    DN_ASSERT (ml && ml->load_number == 0);
+
+    RequestMemoryLoad a;
+    a.load_number = 1;
+    st.send (server, hw, a.encode_packet ());
+    m = st.next (from);
+    auto *pl = dynamic_cast<ParameterLoad *> (m.get ());
+    DN_ASSERT (pl && pl->load_number == 1);
+    auto p = pl->parameters ();
+    DN_ASSERT (p);
+    DN_ASSERT_EQ (p->target, at ("29.160"));
+    DN_ASSERT_EQ (p->host, at ("29.150"));
+    DN_ASSERT_EQ (p->host_name, std::string ("SERVER"));
+    DN_ASSERT_EQ (p->time.size (), std::size_t (10));
+    // The same number again: sent again.  The next: done, and quiet.
+    st.send (server, hw, a.encode_packet ());
+    m = st.next (from);
+    DN_ASSERT (m && dynamic_cast<ParameterLoad *> (m.get ()));
+    a.load_number = 2;
+    st.send (server, hw, a.encode_packet ());
+    DN_ASSERT (!st.next (from, 5500));
+    n.stop ();
+}
+
 // ------------------------------------------------------------- the client
+
+DN_TEST (autoconfig, a_node_gets_its_address_from_a_dec_load_server)
+{
+    TempDir d;
+    const std::uint16_t pn = free_udp_port (), ps = free_udp_port ();
+    Config c = Config::from_string (
+        "routing mop --type endnode\nhttp --state " + d.path.string () + "\n"
+        "circuit eth-0 Ethernet udp:" + std::to_string (pn) + ":127.0.0.1:"
+        + std::to_string (ps) + " --random-address --mop\n");
+    c.finish_mop_client ();
+    Node n (c);
+    std::atomic<bool> restarted { false };
+    n.set_restart_hook ([&] { restarted = true; });
+    n.start ();
+
+    // A load server as VMS is: it has nothing for CONFIG_FFFF.
+    Station vms (ps, pn);
+    const Macaddr vax = mac ("aa-00-04-00-9d-74");
+    Macaddr from;
+    RequestProgram *q = nullptr;
+    std::unique_ptr<MopPacketBase> m;
+    for (int i = 0; i < 12; ++i) {
+        m = vms.next (from, 7000);
+        q = dynamic_cast<RequestProgram *> (m.get ());
+        DN_ASSERT (q);
+        if (q->software.is_code) break;
+        DN_ASSERT_EQ (q->software.text, std::string ("CONFIG_FFFF"));
+    }
+    DN_ASSERT (q->software.is_code && q->software.code == -1);
+    DN_ASSERT_EQ (q->program, std::uint8_t (PROGRAM_SYSTEM));
+    // From the hardware address it keeps, for an operator to enter.
+    const Macaddr station = from;
+    {
+        std::string kept;
+        std::ifstream (d.path / "mop-hwaddr") >> kept;
+        DN_ASSERT_EQ (mac (kept.c_str ()), station);
+    }
+
+    auto wants = [&] (std::uint8_t number) {
+        auto r = vms.next (from);
+        auto *a = dynamic_cast<RequestMemoryLoad *> (r.get ());
+        return a && a->load_number == number && a->error == 0;
+    };
+    vms.send (station, vax, AssistanceVolunteer ().encode_packet ());
+    m = vms.next (from);
+    q = dynamic_cast<RequestProgram *> (m.get ());
+    DN_ASSERT (q && q->software.is_code);
+    MemoryLoad part;
+    part.load_address = 0x1000;
+    part.image = Bytes (1400, 0x55);
+    vms.send (station, vax, part.encode_packet ());
+    DN_ASSERT (wants (1));
+    vms.send (station, vax, part.encode_packet ());     // repeated: still 1
+    DN_ASSERT (wants (1));
+    part.load_number = 1;
+    vms.send (station, vax, part.encode_packet ());
+    DN_ASSERT (wants (2));
+    LoadParameters p;
+    p.target_name = "HOMER";
+    p.target = at ("29.170");
+    p.host_name = "VAXXY";
+    p.host = at ("29.157");
+    vms.send (station, vax, ParameterLoad::of (2, p).encode_packet ());
+    DN_ASSERT (wants (3));
+    DN_ASSERT (wait_until ([&] { return restarted.load (); }, std::chrono::seconds (5)));
+    n.stop ();
+
+    std::string text;
+    std::ifstream f (d.path / "mop-address");
+    std::getline (f, text, '\0');
+    DN_ASSERT_EQ (text, std::string ("ADDRESS 29.170\nNAME HOMER\nEXPIRES NEVER\n"
+                                     "SERVER 29.157 VAXXY\n"));
+}
 
 DN_TEST (autoconfig, routing_mop_needs_an_ethernet_with_mop)
 {

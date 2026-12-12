@@ -6,10 +6,10 @@ network is one MOP message, **Parameter Load with Transfer Address**
 satellites are loaded this way.
 
 This page is for anyone working on cppdecnet's MOP code or writing a
-station that asks it for an address. **cppdecnet does not implement code
-20**: its [MOP AUTOCONFIG](../README.md#mop-autoconfig-addresses-by-mop-load)
-does a related job with a file of its own. The two are
-[compared below](#compared-with-cppdecnets-mop-autoconfig).
+station that asks it for an address. cppdecnet sends and receives code 20
+as part of its [MOP AUTOCONFIG](../README.md#mop-autoconfig-addresses-by-mop-load)
+(built with `MOPAUTO=yes`); [what it does](#what-cppdecnet-does) is below.
+It does not load operating systems.
 
 What the message does not do:
 
@@ -206,23 +206,45 @@ Not found: how the disk and root are laid out in the load. They are not
 among the MOP parameter types above, so loading a real satellite needs
 more than this page.
 
-## Compared with cppdecnet's MOP AUTOCONFIG
+## What cppdecnet does
 
-| | DEC Parameter Load | MOP AUTOCONFIG |
+**As the server.** decnetd answers only requests for `CONFIG_xxxx`, so it
+never gets in the way of a real boot. The program type decides the answer:
+
+| Program type asked for | Answer |
+|---|---|
+| 2, system | DEC's sequence: the AUTOCONFIG file as Memory Load 0, then Parameter Load 1 with target name and address, host name and address, and host time |
+| any other | the file alone, as the image data of one code 0 message |
+
+The target name is left out if the address has no name here. In DEC's
+sequence decnetd repeats a message that is not answered, every 4 seconds
+up to 15 times, as V4 has it. With the code 0 answer the station must ask
+again itself.
+
+The addresses are still leased from AUTOCONFIG's range, which is
+decnetd's own addition: the lease's expiry is in the file, since the
+Parameter Load has nowhere for it.
+
+**As the station** (`routing mop`). With no address yet it asks in turn:
+
+1. for `CONFIG_FFFF`, program type 2, which another decnetd answers;
+2. as a DEC system does, for program type 2 with software ID -1, the
+   standard operating system, which a DEC load server may answer.
+
+It takes either of decnetd's answers. From a DEC load server it
+acknowledges the Memory Loads, throws the image away, and takes its name
+and address from the Parameter Load. Such an address does not expire.
+
+**Compared with DEC's own use:**
+
+| | DEC | cppdecnet |
 |---|---|---|
 | Purpose | identity for a machine being booted | an address for a station already running |
 | Who picks the address | an administrator, for each machine | decnetd, from a range |
 | Lease and renewal | none | yes |
-| Program asked for | the machine's system image | `CONFIG_xxxx` |
-| Answer | Memory Loads, then code 20 | one code 0, the file as its image data |
-| Form of the answer | binary parameters | lines of text: `ADDRESS`, `NAME`, `EXPIRES`, ... |
-| Also carries | host name, address and time | expiry, and `CHANGED` |
 
-AUTOCONFIG uses DEC's messages in a way of its own. It answers with code
-0 and image data whatever program type was asked for, and by the rule
-above a standard MOP client ignores that unless it asked for a secondary
-loader. It works because the stations are written for it: do not expect a
-standard boot ROM or loader to take the file.
+The code 0 answer with image data is not standard: by the rule above, a
+MOP client ignores it unless it asked for a secondary loader.
 
 ## Sources
 

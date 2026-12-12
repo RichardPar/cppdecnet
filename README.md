@@ -811,8 +811,8 @@ the server, and can also be a station itself (`routing mop`, below).
 
 DEC's own message for giving a machine its name and address, MOP's
 Parameter Load, is described in
-[doc/mop-parameter-load.md](doc/mop-parameter-load.md); decnetd does not
-use it.
+[doc/mop-parameter-load.md](doc/mop-parameter-load.md). decnetd sends it to
+a station that asks for a system image, and takes it as a station itself.
 
 **How a station asks.** It asks for the program `CONFIG_xxxx`, the
 `xxxx` being its present address as four hex digits of the 16-bit
@@ -823,11 +823,16 @@ address (area times 1024 plus node). `CONFIG_74A0` is 29.160, and
    AB-00-00-01-00-00. decnetd volunteers if it has an address to give.
    It never answers requests for other programs, so real load servers on
    the LAN carry on as before.
-2. It sends the Request Program again, straight to decnetd. The answer is
-   one Memory Load with Transfer Address, load number 0, holding the
-   file.
-3. It acknowledges with a Request Memory Load for load number 1. Load
-   number 0, or an error, gets the same file again.
+2. It sends the Request Program again, straight to decnetd. The answer
+   depends on the program type it asks for:
+   - **2, a system:** DEC's own sequence. The file comes in a Memory Load,
+     load number 0, then a Parameter Load, number 1, with the station's
+     name and address, decnetd's, and the time. decnetd repeats each until
+     it is answered.
+   - **anything else:** one Memory Load with Transfer Address, load number
+     0, holding the file.
+3. It acknowledges each with a Request Memory Load for the next load
+   number. The same number, or an error, gets the same piece again.
 
 **The file.** ASCII lines ending in CR LF:
 
@@ -875,7 +880,12 @@ accounts change it):
 - turns AUTOCONFIG on and off;
 - sets the range (`29.160-29.199`, or `29.160-199`) and the lease
   length;
-- lists the leases, with **Release**.
+- lists the leases, with **Release**, and how each station was last sent
+  its address: the file, or a DEC Parameter Load;
+- on a node with `routing mop`, shows its own address: who gave it, how,
+  when it was last answered and when it expires. While it has none, it
+  shows the hardware address it asks from and the NCP commands that
+  enter it in a DEC load server such as VMS.
 
 Changes apply at once. A lease outside a narrowed range lasts until it
 expires but is not renewed; that station is given a new address. MOP must
@@ -895,8 +905,10 @@ At least one Ethernet circuit needs `--mop`; the request goes out on
 every one that has it. Any Ethernet does, VXLAN client or not.
 
 1. With no address yet, the node starts on a temporary one in area 63
-   and asks for `CONFIG_FFFF`. It keeps the file it is given as
-   `mop-address` in the state directory and restarts on that address.
+   and asks for `CONFIG_FFFF`. If nothing answers it also asks as a DEC
+   system does when it boots, in turn with the first (see below). It keeps
+   what it is given as `mop-address` in the state directory and restarts
+   on that address.
 2. From then on it starts on the stored address, and renews it at once
    and each hour after, asking for `CONFIG_xxxx` from that address's
    DECnet MAC, as a renewal must. If the server cannot be reached it
@@ -906,6 +918,80 @@ every one that has it. Any Ethernet does, VXLAN client or not.
 The node's name is the file's `NAME`, the one the configuration gives
 its address, or else one made from the address: `N74A0` for 29.160.
 Delete `mop-address` to ask for a new address.
+
+**From a DEC load server.** A DEC load server can give the node its name
+and address too, by Parameter Load. There is no range: its operator enters
+each station by hardware address. The log gives the one this node asks
+from. A circuit with none of its own (a VXLAN client, TAP, or
+`--random-address`) uses one made up once and kept in `mop-hwaddr` in the
+state directory. The server also needs some file to load, whose contents
+are ignored. An address given this way never expires; an unanswered
+renewal is tried less and less often, down to every ten minutes.
+
+**Setting up VMS to give the address.** Tested with OpenVMS VAX 6.2 and
+DECnet Phase IV. VMS and the node must be on the same LAN; MOP is not
+routed.
+
+1. Start the node with `routing mop`, and note the hardware address it
+   asks from. The web MOP tab shows it, and so does the log:
+
+   ```
+   MOP AUTOCONFIG: no address yet; asking for one on ETH-0, from hardware address d6-f8-19-d6-15-94
+   ```
+
+2. On VMS, log in as SYSTEM and find the Ethernet circuit's name. It is
+   `SVA-0` here; other models have `ESA-0`, `ISA-0` and so on.
+
+   ```
+   $ MCR NCP
+   NCP> SHOW KNOWN CIRCUITS
+   ```
+
+3. Enter the node, with a free address and a name of up to six
+   characters, and the hardware address from step 1:
+
+   ```
+   NCP> SET NODE 29.210 NAME VMSTST
+   NCP> SET NODE VMSTST HARDWARE ADDRESS D6-F8-19-D6-15-94
+   NCP> SET NODE VMSTST SERVICE CIRCUIT SVA-0
+   NCP> SET NODE VMSTST LOAD FILE MOM$SYSTEM:READ_ADDR.SYS
+   ```
+
+   `READ_ADDR.SYS` comes with VMS. VMS will not answer without a load
+   file, but the node throws it away.
+
+4. Enable service on the circuit. This can be changed only while the
+   circuit is off ("Component in wrong state" otherwise), which **cuts
+   VMS's DECnet links on it**. Do it from the console or a terminal line,
+   not over `SET HOST`:
+
+   ```
+   NCP> SET CIRCUIT SVA-0 STATE OFF
+   NCP> SET CIRCUIT SVA-0 SERVICE ENABLED
+   NCP> SET CIRCUIT SVA-0 STATE ON
+   ```
+
+The node asks every five seconds, changing between the two ways of
+asking, so it should have its address within half a minute. It logs
+`this node is 29.210 (VMSTST)` and restarts on it.
+
+`SET` changes only the running system. To keep the settings over a reboot
+of VMS, give the same commands with `DEFINE` in place of `SET` as well,
+leaving out the two `STATE` ones. To undo them:
+
+```
+NCP> CLEAR NODE VMSTST ALL
+NCP> PURGE NODE VMSTST ALL              (if it was DEFINEd)
+```
+
+Do not run a cppdecnet AUTOCONFIG server on the same LAN for such a node.
+It needs no entry for the node, so it is likely to answer first, and at
+a renewal it replaces an address outside its own range.
+
+If nothing happens, check that `SHOW CIRCUIT SVA-0 CHARACTERISTICS` says
+`Service = enabled`, and that `SHOW NODE VMSTST CHARACTERISTICS` has the
+hardware address the node asks from now. Deleting `mop-hwaddr` changes
+it.
 
 ### DECDHCP: handing out addresses
 
