@@ -783,6 +783,55 @@ DN_TEST (web, an_invite_asks_for_the_region)
     DN_ASSERT (contains (page, "Small") && contains (page, "nobody yet"));
 }
 
+// "Add a connection": the answers make the circuit line, and wrong ones are
+// explained.  An endnode keeps to one circuit.
+DN_TEST (web, adding_a_connection_by_what_it_is)
+{
+    auto poster = [] (Server &s, const std::string &tok) {
+        return [&s, tok] (const std::string &body) {
+            const std::string path = "/config/circuits";
+            std::string csrf = csrf_of (s.serve (req ("GET", path, {}, tok)).body);
+            s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
+            return s.serve (req ("GET", path, {}, tok)).body;
+        };
+    };
+    {
+        TempDir d;
+        Config c = Config::from_string (router_conf (d.str ()));
+        Node n (c);
+        Server s (&n, 0, 8443);
+        auto post = poster (s, setup_admin (s));
+        std::string page = post ("action=add&kind=multinet-out&host=127.0.0.1&port=1&cost=5");
+        DN_ASSERT (contains (page, "Multinet 127.0.0.1:1:connect --cost 5"));
+        DN_ASSERT (contains (page, "<td>MUL-0</td>"));
+        page = post ("action=add&kind=multinet-out&host=127.0.0.1&port=2");
+        DN_ASSERT (contains (page, "<td>MUL-1</td>"));
+        DN_ASSERT (contains (post ("action=add&kind=multinet-out&host=2001:db8::1&port=1"),
+                             "does not take an IPv6 address"));
+        DN_ASSERT (contains (post ("action=add&kind=multinet-out&host=hub:700&port=700"),
+                             "put the port in its own field"));
+        DN_ASSERT (contains (post ("action=add&kind=multinet-in&port=8443"),
+                             "port 8443 is used by these web pages"));
+        DN_ASSERT (contains (post ("action=add&kind=multinet-in&port=0"), "must be a number"));
+        DN_ASSERT (contains (post ("action=add&kind=ethernet&interface="),
+                             "choose the network interface"));
+    }
+    TempDir d;
+    Config c = Config::from_string ("routing 1.2 --type endnode\nnode 1.2 EN\n"
+                                    "circuit M-0 Multinet 127.0.0.1:1:connect\n"
+                                    "http --https-port 1 --state " + d.str () + "\n");
+    Node n (c);
+    Server s (&n, 0, 1);
+    auto post = poster (s, setup_admin (s));
+    DN_ASSERT (contains (post ("action=add&kind=multinet-out&host=127.0.0.1&port=2"),
+                         "which has one connection"));
+    post ("action=remove&name=M-0");
+    DN_ASSERT (contains (post ("action=add&kind=multinet-in&port=7000"),
+                         "only a router can take connections"));
+    DN_ASSERT (contains (post ("action=add&kind=multinet-out&host=127.0.0.1&port=2"),
+                         "Circuit added."));
+}
+
 // A TLS server line added on the web gets the HTTPS port when it is read
 // back at the next start, as one in the main file does.
 DN_TEST (web, a_tls_server_from_the_web_starts_again)

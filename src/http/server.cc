@@ -345,6 +345,19 @@ button.btn.small { padding: 5px 10px; font-size: 12.5px; }
 table.list td.addr { font-family: var(--mono); white-space: normal; }
 table.list td.addr .also { font-family: var(--sans); color: var(--muted);
                            font-size: 12.5px; }
+details.choice { border-top: 1px solid var(--line); padding: 0 16px; }
+.card-head + details.choice { border-top: 0; }
+details.choice > summary { cursor: pointer; padding: 12px 0; list-style: none;
+                           display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+details.choice > summary::-webkit-details-marker { display: none; }
+details.choice > summary::before { content: "\25b8"; color: var(--accent); }
+details.choice[open] > summary::before { content: "\25be"; }
+details.choice > summary span { color: var(--muted); font-size: 13px; }
+details.choice > summary:hover b { color: var(--accent); }
+details.choice form { padding: 2px 0 4px 20px; }
+details.choice p.none { padding: 6px 0 14px 20px; }
+form label.tick { flex-direction: row; align-items: center; gap: 8px; max-width: 260px; }
+form.row label.tick input { width: auto; }
 details.manage > summary { cursor: pointer; color: var(--accent); font-weight: 600;
                            font-size: 13px; list-style: none; user-select: none; }
 details.manage > summary::-webkit-details-marker { display: none; }

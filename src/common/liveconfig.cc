@@ -559,6 +559,21 @@ std::string LiveConfig::stop_circuit (const std::string &name)
     return "cannot remove that kind of circuit while running";
 }
 
+bool LiveConfig::endnode () const
+{
+    const auto &r = node_->config ().routing ();
+    return r && r->type == NodeType::endnode;
+}
+
+bool LiveConfig::full () const
+{
+    if (!endnode ()) return false;
+    if (!circuits_.empty ()) return true;
+    for (const std::string &n : main_circuits_)
+        if (!removed_circuits_.count (n)) return true;
+    return false;
+}
+
 std::string LiveConfig::add_circuit (const std::string &text)
 {
     CircuitConfig c;
@@ -592,6 +607,13 @@ std::string LiveConfig::add_circuit (const std::string &text)
         return "there is already a circuit " + c.name;
     if (server && (running || (configured && (!dll || dll->servers (c.name).empty ()))))
         return "there is already a circuit " + c.name;
+
+    // Two would stop an endnode from starting next time.
+    if (full ())
+        return "this node is an endnode, which has one connection: remove the one it has "
+               "first, or make it a router";
+    if (server && endnode ())
+        return "this node is an endnode, and only a router can take connections from others";
 
     std::string pend;
     if (live_capable (c.type, c.device)) {

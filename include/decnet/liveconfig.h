@@ -62,6 +62,10 @@ public:
     // Can this circuit be added or removed without a restart?
     bool live_capable (const std::string &type, const std::string &device) const;
 
+    // Is this an endnode that has its one circuit, so cannot have another?
+    bool full () const;
+    bool endnode () const;
+
     // line is a circuit line without "circuit": "NAME TYPE DEVICE [opts]".
     std::string add_circuit (const std::string &line);
     std::string remove_circuit (const std::string &name);
