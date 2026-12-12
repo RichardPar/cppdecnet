@@ -77,6 +77,9 @@ public:
     bool bootstrap_peer (Nodeid id, std::uint8_t ntype, bool allowed_circuit) const;
     // The bootstrap neighbour with this address, if there is one up.
     AdjacencyPtr quarantined (Nodeid id) const;
+    // The neighbour with this address, if it is an endnode of another area
+    // let in by its token (AdjacencyInfo::guest).
+    AdjacencyPtr guest (Nodeid id) const;
 
     // Circuits made and removed while running, for a Multinet server and
     // the web configuration.

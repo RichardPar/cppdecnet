@@ -285,6 +285,10 @@ private:
     // Recompute area routes, then re-derive the attached flag.  Port of
     // L2Router.aroute.
     void compute_areas (unsigned first, unsigned last);
+    // Guests (AdjacencyInfo::guest) have no area router to advertise their
+    // area, so this one does, as it does its own, while it has one there
+    // and no neighbour that is an area router of that area.
+    void stand_in (unsigned area);
 
     RouteMatrix l2_;
     bool        attached_ = false;

@@ -27,6 +27,8 @@ namespace decnet {
 
 class Node;
 class LiveConfig;
+class AreaPlan;
+struct Region;
 #ifdef DN_WITH_DECDHCP
 class DhcpTokens;
 class DhcpServer;
@@ -75,6 +77,7 @@ class Tls;
 class WebAccounts;
 struct WebAccount;
 struct Invite;
+struct AddressRange;
 class Sessions;
 class LoginThrottle;
 struct Session;
@@ -144,6 +147,9 @@ private:
     Response invite (const Request &req);
     Response invite_page (const Request &req, const Invite &inv,
                           const std::string &code, const std::string &error = {});
+    // The first run of count addresses in region r that nobody has: no
+    // account or invite, known node, AUTOCONFIG range or DECDHCP pool.
+    std::optional<AddressRange> free_block (const Region &r, unsigned count) const;
     bool can_set_up (const Request &req) const;
     // Why who may not set or remove the name of the node at id, or empty.
     std::string may_name (const WebAccount &who, Nodeid id) const;
@@ -163,6 +169,7 @@ private:
     Socket            listener_, tls_listener_;
     std::thread       thread_, tls_thread_;
     std::atomic<bool> stopping_ { false };
+    std::unique_ptr<AreaPlan> plan_;    // null without an areas line
 
     // Web configuration: only with HTTPS.
     std::unique_ptr<Tls>           tls_;

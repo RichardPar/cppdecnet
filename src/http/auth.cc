@@ -314,6 +314,8 @@ WebAccounts::WebAccounts (std::string path) : path_ (std::move (path))
         v.role = *r;
         while (in >> word) {
             if (word.rfind ("name=", 0) == 0) v.name = upper (word.substr (5));
+            else if (word.rfind ("pick=", 0) == 0)
+                v.pick = static_cast<unsigned> (std::strtoul (word.c_str () + 5, nullptr, 10));
             else if (alloc.empty ()) alloc = word;
         }
         std::string why;
@@ -576,7 +578,7 @@ std::vector<Invite> WebAccounts::invites () const
 
 std::string WebAccounts::invite (Role role, const Allocation &alloc,
                                  const std::string &by, const std::string &raw_name,
-                                 std::string &code, long long life)
+                                 std::string &code, long long life, unsigned pick)
 {
     if (life <= 0 || life > invite_life_max)
         return "an invite lasts from a few minutes to 30 days";
@@ -587,7 +589,9 @@ std::string WebAccounts::invite (Role role, const Allocation &alloc,
         for (const Invite &v : invites ())
             if (v.name == name) return "there is already an invite for " + name;
     }
-    if (role == Role::user && alloc.ranges.empty ())
+    if (pick > 1023 || (pick && (role != Role::user || !alloc.ranges.empty ())))
+        return "a region to choose is only for a user with no range";
+    if (role == Role::user && alloc.ranges.empty () && !pick)
         return "an invite for a user needs a range, as 1.100-1.200";
     if (std::string why = check_allocation ({}, role, alloc); !why.empty ()) return why;
     std::string c = random_token (16);
@@ -600,6 +604,7 @@ std::string WebAccounts::invite (Role role, const Allocation &alloc,
     v.role = role;
     if (role == Role::zone) v.areas = alloc.areas;
     if (role == Role::user) v.ranges = alloc.ranges;
+    v.pick = pick;
     v.by = upper (by);
     v.name = name;
     v.expires = static_cast<long long> (std::time (nullptr)) + life;
@@ -643,16 +648,18 @@ std::string WebAccounts::cancel_invite (const std::string &hash)
 }
 
 std::string WebAccounts::accept_invite (const std::string &code, const std::string &name,
-                                        const std::string &password, std::string *token)
+                                        const std::string &password, std::string *token,
+                                        const Allocation &chosen)
 {
     auto v = find_invite (code);
     if (!v) return "that invite is not recognised: it may have been used, cancelled "
                    "or have expired";
+    if (v->pick && chosen.ranges.empty ()) return "choose a region";
     // Out of the way, so its own ranges are not held against it.
     auto it = std::find_if (invites_.begin (), invites_.end (),
                             [&] (const Invite &x) { return x.hash == v->hash; });
     invites_.erase (it);
-    Allocation alloc { v->areas, v->ranges };
+    const Allocation alloc = v->pick ? chosen : Allocation { v->areas, v->ranges };
     if (std::string why = add (name, password, v->role, alloc, token); !why.empty ()) {
         invites_.push_back (*v);
         return why;
@@ -660,6 +667,19 @@ std::string WebAccounts::accept_invite (const std::string &code, const std::stri
     if (std::string err = save_invites (); !err.empty ())
         DN_WARN ("web configuration: invite {} used but still on file: {}", v->hint, err);
     return {};
+}
+
+bool WebAccounts::unallocated (Nodeid a) const
+{
+    auto has = [a] (const std::vector<AddressRange> &ranges) {
+        return std::any_of (ranges.begin (), ranges.end (),
+                            [a] (const AddressRange &r) { return r.contains (a); });
+    };
+    for (const WebAccount &o : accounts_)
+        if (has (o.ranges)) return false;
+    for (const Invite &v : invites ())
+        if (has (v.ranges)) return false;
+    return true;
 }
 
 std::string WebAccounts::save_invites ()
@@ -680,6 +700,7 @@ std::string WebAccounts::save_invites ()
         o << v.hint << ":" << v.hash << " " << role_name (v.role) << " " << v.expires
           << " " << v.by;
         if (std::string al = v.allocation (); !al.empty ()) o << " " << al;
+        if (v.pick) o << " pick=" << v.pick;
         if (!v.name.empty ()) o << " name=" << v.name;
         o << "\n";
     }

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # Only this package's service; see postinst.
+    case "$(systemctl show -p FragmentPath --value decnetd.service 2>/dev/null)" in
+    /usr/lib/*|/lib/*) systemctl disable --now decnetd.service || true ;;
+    esac
+fi

@@ -4,6 +4,7 @@
 #include "harness.h"
 
 #include "decnet/common/socket.h"
+#include "decnet/areaplan.h"
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/http/auth.h"
@@ -712,6 +713,65 @@ DN_TEST (web, a_new_token_shows_the_line_to_paste)
     DN_ASSERT (contains (page, "Circuit added."));
     DN_ASSERT (contains (page, "HUB"));
     DN_ASSERT (!contains (page, token));
+}
+
+// The numbering plan: headings, commas in names, and bad lines left out.
+DN_TEST (web, the_area_plan_is_read)
+{
+    AreaPlan p ("/nonexistent/areas.csv");
+    DN_ASSERT_EQ (p.problems ().size (), std::size_t (1));
+    p.parse ("COUNTRY_OR_REGION,RANGE\r\n# a comment\r\n\r\nGermany,16.1-16.1023\r\n"
+             "\"Land, Far\",17.1-17.500\r\nSpare,53.1-63.1023,closed\r\n"
+             "Clash,16.5-16.9\r\nNonsense\r\nBack,18.9-18.1\r\n");
+    DN_ASSERT_EQ (p.regions ().size (), std::size_t (3));
+    DN_ASSERT_EQ (p.problems ().size (), std::size_t (3));
+    DN_ASSERT_EQ (p.names (16), std::string ("Germany"));
+    DN_ASSERT_EQ (p.names (17), std::string ("Land, Far"));
+    DN_ASSERT_EQ (p.names (60), std::string ("Spare"));
+    DN_ASSERT (p.names (20).empty ());
+    DN_ASSERT (p.find ("16.1-16.1023")->open && !p.find ("53.1-63.1023")->open);
+}
+
+// An invite that leaves the region to whoever uses it: they are asked, and
+// given the first free addresses there.
+DN_TEST (web, an_invite_asks_for_the_region)
+{
+    TempDir d;
+    { std::ofstream f (d.str () + "/areas.csv");
+      f << "Germany,16.1-16.1023\nSmall,17.1-17.5\nSpare,18.1-18.1023,closed\n"; }
+    Config c = Config::from_string (router_conf (d.str ()) + "\nareas @" + d.str ()
+                                    + "/areas.csv\nnode 16.3 TAKEN\n");
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto invite = [&] {
+        std::string csrf = csrf_of (s.serve (req ("GET", "/accounts", {}, boss)).body);
+        s.serve (req ("POST", "/accounts", "action=invite&role=user&count=10&csrf=" + csrf, boss));
+        std::string page = s.serve (req ("GET", "/accounts", {}, boss)).body;
+        auto at = page.find ("/invite?c=");
+        DN_ASSERT (at != std::string::npos);
+        return page.substr (at + 10, 32);
+    };
+    auto join = [&] (const std::string &code, const std::string &name, const std::string &region) {
+        return s.serve (req ("POST", "/invite", "code=" + code + "&name=" + name + "&region="
+                             + region + "&password=long+enough&password2=long+enough")).status;
+    };
+    std::string code = invite ();
+    Request get = req ("GET", "/invite");
+    get.query = "c=" + code;
+    std::string page = s.serve (get).body;
+    DN_ASSERT (contains (page, "What region are you in?") && contains (page, "Germany"));
+    DN_ASSERT (!contains (page, "Spare"));
+    DN_ASSERT_EQ (join (code, "anna", ""), 200);                // asked again
+    DN_ASSERT_EQ (join (code, "anna", "18.1-18.1023"), 200);    // closed
+    DN_ASSERT_EQ (join (code, "anna", "17.1-17.5"), 200);       // no room
+    DN_ASSERT_EQ (join (code, "anna", "16.1-16.1023"), 303);
+    DN_ASSERT_EQ (join (invite (), "bert", "16.1-16.1023"), 303);
+    page = s.serve (req ("GET", "/accounts", {}, boss)).body;
+    DN_ASSERT (contains (page, "16.4-16.13") && contains (page, "16.14-16.23"));
+    // Every region is on the areas page, with nobody there yet.
+    page = s.serve (req ("GET", "/areas", {}, boss)).body;
+    DN_ASSERT (contains (page, "Small") && contains (page, "nobody yet"));
 }
 
 // Accounts are made by invite: the role and allocation are decided by who

@@ -89,6 +89,7 @@ public:
     static constexpr const char *class_name = "Multinet";
 
     const MultinetDevice &device () const noexcept { return dev_; }
+    bool calls_with_token () const noexcept override { return !dev_.token.empty (); }
 
     // Factory: builds the right subclass for the mode.
     static std::unique_ptr<Datalink> create (Element *owner,

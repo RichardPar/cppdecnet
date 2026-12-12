@@ -84,8 +84,9 @@ void L1Router::start ()
 void L1Router::adj_up (const AdjacencyPtr &adj)
 {
     BaseRouter::adj_up (adj);
-    // A bootstrap node is never routed to, and never advertised.
-    if (adj->quarantined ()) return;
+    // A bootstrap node is never routed to, and never advertised.  Nor is a
+    // guest from another area: find_oadj has it by its address.
+    if (adj->quarantined () || adj->guest ()) return;
     unsigned tid_ = adj->nodeid ().tid ();
 
     if (adj->ntype () == L1ROUTER || adj->ntype () == L2ROUTER) {
@@ -115,7 +116,7 @@ void L1Router::adj_down (const AdjacencyPtr &adj)
     std::uint8_t ntype = adj->ntype ();
     unsigned tid_ = adj->nodeid ().tid ();
     BaseRouter::adj_down (adj);
-    if (adj->quarantined ()) return;
+    if (adj->quarantined () || adj->guest ()) return;
 
     if (ntype == L1ROUTER || ntype == L2ROUTER) {
         l1_.columns.erase (adj.get ());
@@ -277,6 +278,7 @@ void L1Router::compute_routes (unsigned first, unsigned last)
 Adjacency *L1Router::find_oadj (Nodeid dest, bool &out_of_range) const
 {
     out_of_range = false;
+    if (AdjacencyPtr g = guest (dest)) return g.get ();    // held while it is up
     unsigned area = dest.area ();
     unsigned t = dest.tid ();
     if (area != homearea ()) {
@@ -488,6 +490,7 @@ void L2Router::adj_up (const AdjacencyPtr &adj)
     // work for an out of area neighbour.
     L1Router::adj_up (adj);
     if (adj->ntype () == L2ROUTER) set_asrm (1, maxarea_);
+    stand_in (adj->nodeid ().area ());
 }
 
 void L2Router::adj_down (const AdjacencyPtr &adj)
@@ -499,6 +502,28 @@ void L2Router::adj_down (const AdjacencyPtr &adj)
         l2_.columns.erase (raw);
         compute_areas (1, maxarea_);
     }
+    stand_in (adj->nodeid ().area ());
+}
+
+void L2Router::stand_in (unsigned area)
+{
+    if (area < 1 || area > maxarea_ || area == homearea ()) return;
+    auto it = l2_.columns.find (selfadj_.get ());
+    if (it == l2_.columns.end () || !it->second) return;
+    bool guests = false, router = false;
+    for (const auto &[id, a] : adjacencies ()) {
+        if (!a || a->nodeid ().area () != area) continue;
+        if (a->guest ()) guests = true;
+        if (a->ntype () == L2ROUTER) router = true;
+    }
+    const bool ours = guests && !router;
+    RouteInfo &self = *it->second;
+    if ((self.hops[area] == 0) == ours) return;
+    self.hops[area] = ours ? 0 : static_cast<std::uint8_t> (INFHOPS);
+    self.cost[area] = ours ? 0 : static_cast<std::uint16_t> (INFCOST);
+    DN_INFO ("area {}: {}", area, ours ? "standing in as its router, for the nodes of it here"
+                                       : "no longer standing in as its router");
+    compute_areas (area, area);
 }
 
 void L2Router::routing_message (const RoutingMessage &msg, Adjacency *from,
@@ -579,6 +604,7 @@ void L2Router::compute_areas (unsigned first, unsigned last)
 Adjacency *L2Router::find_oadj (Nodeid dest, bool &out_of_range) const
 {
     out_of_range = false;
+    if (AdjacencyPtr g = guest (dest)) return g.get ();    // held while it is up
     unsigned area = dest.area ();
     if (attached_ && area != homearea ()) {
         // We can reach other areas ourselves, so route by area.
@@ -586,7 +612,10 @@ Adjacency *L2Router::find_oadj (Nodeid dest, bool &out_of_range) const
             out_of_range = true;
             return nullptr;
         }
-        return l2_.oadj[area];
+        // Standing in for that area: its nodes here were found above, and
+        // it has no others.
+        Adjacency *a = l2_.oadj[area];
+        return a == selfadj_.get () ? nullptr : a;
     }
     // Otherwise fall back to the level 1 table, which sends out of area
     // traffic to the nearest area router at destination 0.

@@ -267,6 +267,16 @@ void L1Router::reach (const NiceRequest &req, ReplyDict &resp,
             resp.node_entry (id).params.set (0, Value::c (5));
         }
     }
+    // Endnodes of other areas that are our neighbours.
+    for (const auto &[id, adj] : adjacencies_) {
+        if (!adj || !adj->guest () || !adj->circuit ()
+            || (qual && adj->circuit ()->name () != *qual)) continue;
+        NiceReply &r = resp.node_entry (adj->nodeid ());
+        r.params.set (0, Value::c (4));
+        r.params.set (822, Value::ai (adj->circuit ()->name ()));
+        if (!req.stat ())
+            r.params.set (830, node_value (node ()->nicenode (adj->nodeid ())));
+    }
 }
 
 void L1Router::nice_read (const NiceRequest &req, ReplyDict &resp)

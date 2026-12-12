@@ -17,6 +17,7 @@
 
 #include "decnet/http/server.h"
 
+#include "decnet/areaplan.h"
 #include "decnet/common/logging.h"
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
@@ -243,6 +244,69 @@ std::string what_role_gives (const WebAccount &a)
                "the nodes in that range, and connect a cppdecnet node of its own, with "
                "an address there, to this one by Multinet over TLS";
     }
+    return {};
+}
+
+// Whose areas an account's allocation is in, by the numbering plan:
+// " Area 29 is United Kingdom."  Empty for those not in it.
+std::string whose_areas (const AreaPlan *plan, const WebAccount &a)
+{
+    if (!plan) return {};
+    std::set<unsigned> in (a.areas.begin (), a.areas.end ());
+    for (const AddressRange &r : a.ranges) in.insert (r.first.area ());
+    std::string out;
+    for (unsigned n : in)
+        if (std::string who = plan->names (n); !who.empty ())
+            out += " Area " + std::to_string (n) + " is " + escape (who) + ".";
+    return out;
+}
+
+// What was typed as an allocation, in a region of the plan: a user's
+// ranges may leave the area out (100-199), and a zone admin's may be left
+// out altogether, for all of the region's areas.  Empty and why set if it
+// cannot be.
+std::string in_region (const Region &r, Role role, const std::string &typed,
+                       std::string &why)
+{
+    if (role == Role::system) return typed;
+    if (typed.find_first_not_of (" \t,") == std::string::npos) {
+        if (role == Role::user) return {};      // the server finds some
+        std::string all;
+        for (unsigned a = r.first.area (); a <= r.last.area (); ++a) {
+            if (!r.has_all_of (a)) {
+                why = r.name + " has only part of area " + std::to_string (a)
+                    + ", and a zone admin has whole areas";
+                return {};
+            }
+            all += (all.empty () ? "" : ",") + std::to_string (a);
+        }
+        return all;
+    }
+    if (role == Role::zone || !r.one_area ()) return typed;
+    std::string out, item;
+    auto done = [&] {
+        if (!item.empty () && item.substr (0, item.find ('-')).find ('.') == std::string::npos)
+            item = std::to_string (r.first.area ()) + "." + item;
+        out += item;
+        item.clear ();
+    };
+    for (char c : typed) {
+        if (c == ',' || std::isspace (static_cast<unsigned char> (c))) { done (); out += c; }
+        else item += c;
+    }
+    done ();
+    return out;
+}
+
+// Is all of alloc in the region?  Empty, or why not.
+std::string outside_region (const Region &r, const Allocation &alloc)
+{
+    for (unsigned a : alloc.areas)
+        if (!r.has_all_of (a))
+            return "area " + std::to_string (a) + " is not in " + r.name + ", " + r.range ();
+    for (const AddressRange &x : alloc.ranges)
+        if (!r.contains (x.first, x.last))
+            return x.str () + " is not in " + r.name + ", " + r.range ();
     return {};
 }
 
@@ -628,8 +692,25 @@ Response Server::invite (const Request &req)
 
     if (req.form ("password") != req.form ("password2"))
         return invite_page (req, *inv, code, "the two passwords are not the same");
+    // The region they chose, and addresses for them there.
+    Allocation chosen;
+    std::string where;
+    if (inv->pick) {
+        if (plan_) plan_->refresh ();
+        const Region *region = plan_ ? plan_->find (req.form ("region")) : nullptr;
+        if (!region || !region->open)
+            return invite_page (req, *inv, code, "choose your region");
+        auto got = free_block (*region, inv->pick);
+        if (!got)
+            return invite_page (req, *inv, code, region->name + " has no room left for "
+                                + std::to_string (inv->pick) + " addresses together: choose "
+                                  "another region, or ask " + inv->by);
+        chosen.ranges.push_back (*got);
+        where = "  Your addresses are " + got->str () + ", in " + region->name + ".";
+    }
     std::string name = trim (req.form ("name")), token;
-    if (std::string why = accounts_->accept_invite (code, name, req.form ("password"), &token);
+    if (std::string why = accounts_->accept_invite (code, name, req.form ("password"), &token,
+                                                    chosen);
         !why.empty ())
         return invite_page (req, *inv, code, why);
     throttle_->succeeded (addr, key);
@@ -639,7 +720,7 @@ Response Server::invite (const Request &req)
     // Signed in as the new account, whoever was before.
     const Session &made = sessions_->open (*accounts_->find (name));
     if (Session *ns = sessions_->find (made.token)) {
-        ns->note = "Welcome, " + name + ".  Your account is ready.";
+        ns->note = "Welcome, " + name + ".  Your account is ready." + where;
         if (!token.empty ()) {
             ns->note += "  Its Multinet token, shown only now: " + token + ".";
             if (tls_)
@@ -653,15 +734,66 @@ Response Server::invite (const Request &req)
     return r;
 }
 
+std::optional<AddressRange> Server::free_block (const Region &r, unsigned count) const
+{
+    if (!count || !accounts_) return std::nullopt;
+    const Config &cfg = node_->config ();
+    std::set<Nodeid> known;
+    for (const Nodeinfo *n : node_->known_nodes ()) known.insert (n->id);
+    known.insert (node_->nicenode ().id);
+    auto free = [&] (Nodeid a) {
+        if (known.count (a) || !accounts_->unallocated (a)) return false;
+        for (const Config::DhcpPool &p : cfg.dhcp_pools ())
+            if (p.first <= a && a <= p.last) return false;
+#ifdef DN_WITH_MOPAUTO
+        if (node_->mop () && node_->mop ()->autoconfig ()
+            && node_->mop ()->autoconfig ()->settings ().in_range (a)) return false;
+#endif
+        return true;
+    };
+    for (unsigned area = r.first.area (); area <= r.last.area (); ++area) {
+        // Systems waiting for an address use this one.
+        if (area == cfg.dhcp_bootstrap_area ()) continue;
+        const unsigned lo = area == r.first.area () ? r.first.tid () : 1;
+        const unsigned hi = area == r.last.area () ? r.last.tid () : 1023;
+        unsigned run = 0;
+        for (unsigned t = lo; t <= hi; ++t) {
+            run = free (Nodeid (area, t)) ? run + 1 : 0;
+            if (run == count)
+                return AddressRange { Nodeid (area, t - count + 1), Nodeid (area, t) };
+        }
+    }
+    return std::nullopt;
+}
+
 Response Server::invite_page (const Request &req, const Invite &inv,
                               const std::string &code, const std::string &error)
 {
     const std::string node = node_->name ();
+    std::string gives = what_role_gives (inv.as_account ()), regions;
+    if (inv.pick) {
+        gives = "a <b>User</b> with " + std::to_string (inv.pick) + " DECnet address"
+              + (inv.pick == 1 ? "" : "es") + " in the region you choose: it may name the "
+                "nodes there, and connect cppdecnet endnodes of its own, with those "
+                "addresses, to this one by Multinet over TLS";
+        if (plan_) plan_->refresh ();
+        const std::string was = req.method == "POST" ? req.form ("region") : std::string ();
+        regions = "<label><span>What region are you in?</span><select name=\"region\" "
+                  "required><option value=\"\">Choose\xe2\x80\xa6</option>";
+        if (plan_)
+            for (const Region &r : plan_->regions ())
+                if (r.open)
+                    regions += "<option value=\"" + escape (r.range ()) + "\""
+                             + (r.range () == was ? " selected" : "") + ">"
+                             + escape (r.name) + "</option>";
+        regions += "</select></label>";
+    }
     std::string b = "<div class=\"narrow\"><h1>Join " + escape (node) + "</h1>\n"
         + notice ({}, error)
         + "<div class=\"card pad\"><p>" + escape (inv.by) + " has invited you to an "
           "account on " + escape (node) + "'s pages.  It will be "
-        + what_role_gives (inv.as_account ()) + ".</p>"
+        + gives + "."
+        + whose_areas (plan_.get (), inv.as_account ()) + "</p>"
           "<p class=\"none small\">Choose a name and a password for it.  The invite "
           "works once, until " + when_text (inv.expires) + ".</p>"
           "<form method=\"post\" action=\"/invite\" class=\"stack\">"
@@ -669,6 +801,7 @@ Response Server::invite_page (const Request &req, const Invite &inv,
         + input ("name", "Account name", "text",
                  req.method == "POST" ? req.form ("name") : inv.name,
                  "autocomplete=\"username\" maxlength=\"16\" autofocus required")
+        + regions
         + input ("password", "Password (8 or more characters)", "password", {},
                  "autocomplete=\"new-password\" required")
         + input ("password2", "Password again", "password", {},
@@ -1616,11 +1749,36 @@ Response Server::accounts_page (const Request &req, Session *s,
     // ------------------------------------------------ an invite, at top
     // Accounts are made by invite: the role and allocation are settled
     // here, and whoever opens the link chooses a name and password.
+    if (plan_) plan_->refresh ();
     if (admin) {
+        std::string regions, about;
+        if (plan_ && !plan_->regions ().empty ()) {
+            regions = "<label><span>Country or region</span><select name=\"region\">"
+                      "<option value=\"\">asked when they join</option>";
+            for (const Region &r : plan_->regions ())
+                regions += "<option value=\"" + escape (r.range ()) + "\">"
+                         + escape (r.name) + " (" + r.areas () + ")</option>";
+            regions += "</select></label>"
+                     + input ("count", "Addresses", "number", "10", "min=\"1\" max=\"1023\"");
+            about = " Leave a user's allocation empty to have this node find that many free "
+                    "addresses, in the country or region chosen here, or else in the one "
+                    "they choose when they join. With one chosen here, a range typed may "
+                    "leave out the area (<code>100-199</code>), and a zone admin with no "
+                    "allocation gets all of it.";
+        }
+        if (plan_ && !plan_->problems ().empty ()) {
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Countries and regions</span>Problems in the file</h2>"
+                 "</div><div class=\"pad\">";
+            for (const std::string &p : plan_->problems ())
+                b += "<p class=\"none small\">" + escape (p) + "</p>";
+            b += "</div></section>\n";
+        }
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
              "<span class=\"kind\">New</span>Invite</h2></div><div class=\"pad\">"
            + form_open (here, "invite", s)
            + "<label><span>Role</span>" + role_select (Role::user) + "</label>"
+           + regions
            + input ("allocation", "Allocation", "text", {}, "placeholder=\"29 or 29.100-29.199\"")
            + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
            + expiry_select ()
@@ -1629,7 +1787,8 @@ Response Server::accounts_page (const Request &req, Session *s,
              "(<code>29.100-199</code>); a <b>zone admin</b>'s, its areas "
              "(<code>29</code>, <code>29,30</code>); a <b>system</b> account needs none. "
              "You get a link to send: whoever opens it chooses the name (the one given "
-             "here is filled in) and a password, and gets that role and allocation.</p>"
+             "here is filled in) and a password, and gets that role and allocation."
+           + about + "</p>"
              "</div></section>\n";
     }
 
@@ -1650,7 +1809,9 @@ Response Server::accounts_page (const Request &req, Session *s,
                 const std::string al = v.allocation ();
                 b += "<tr><td class=\"mono\">" + escape (v.hint) + "\xe2\x80\xa6</td><td>"
                    + badge (role_title (v.role)) + "</td><td class=\"addr\">"
-                   + (v.role == Role::system ? std::string ("the whole node") : escape (al))
+                   + (v.role == Role::system ? std::string ("the whole node")
+                      : v.pick ? std::to_string (v.pick) + " in a region they choose"
+                      : escape (al))
                    + "</td><td>"
                    + (v.name.empty () ? std::string ("<span class=\"none\">their choice</span>")
                                       : escape (v.name))
@@ -1713,7 +1874,10 @@ Response Server::accounts_page (const Request &req, Session *s,
 
         const std::string an = std::to_string (area);
         b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-             "<span class=\"kind\">Area</span>" + an + "</h2><span class=\"meta\">"
+             "<span class=\"kind\">Area</span>" + an
+           + (plan_ && !plan_->names (area).empty ()
+                  ? " \xc2\xb7 " + escape (plan_->names (area)) : std::string ())
+           + "</h2><span class=\"meta\">"
            + plural (zones.size (), "zone admin", "zone admins") + " \xc2\xb7 "
            + plural (users.size (), "user", "users") + "</span></div>";
         if (zones.empty () && users.empty ()) {
@@ -1839,12 +2003,43 @@ Response Server::config_post (const Request &req, Session *s)
         const WebAccount *them = accounts_->find (name);
         Role role = Role::user;
         Allocation alloc;
+        unsigned pick = 0;      // for an invite: they choose the region
         if (action == "add" || action == "role" || action == "invite") {
             auto r = parse_role (req.form ("role"));
             if (!r) error = "no such role";
             else role = *r;
-            if (error.empty ())
-                alloc = parse_allocation (role, req.form ("allocation"), error);
+            // A country or region of the numbering plan, by its range.
+            std::string typed = req.form ("allocation");
+            const std::string chosen = req.form ("region");
+            const Region *region = nullptr;
+            if (error.empty () && !chosen.empty ()) {
+                if (plan_) plan_->refresh ();
+                region = plan_ ? plan_->find (chosen) : nullptr;
+                if (!region) error = "that country or region is no longer in the file";
+                else typed = in_region (*region, role, typed, error);
+            }
+            if (error.empty ()) alloc = parse_allocation (role, typed, error);
+            if (error.empty () && region) error = outside_region (*region, alloc);
+            // No range for a user: some the node finds, in the region
+            // chosen, or in the one they choose when they join.
+            if (error.empty () && role == Role::user && alloc.ranges.empty ()
+                && (region || (action == "invite" && admin && plan_))) {
+                const std::string n = req.form ("count");
+                const bool digits = !n.empty () && n.size () <= 4
+                    && n.find_first_not_of ("0123456789") == std::string::npos;
+                const unsigned count = n.empty () ? 10
+                                     : digits ? static_cast<unsigned> (std::stoul (n)) : 0;
+                if (count < 1 || count > 1023) {
+                    error = "the number of addresses is 1 to 1023";
+                } else if (!region) {
+                    pick = count;
+                } else if (auto got = free_block (*region, count)) {
+                    alloc.ranges.push_back (*got);
+                } else {
+                    error = region->name + " has no room left for " + std::to_string (count)
+                          + " addresses together";
+                }
+            }
             if (error.empty () && !admin) {
                 if (role != Role::user)
                     error = "a zone admin may make only users";
@@ -1873,7 +2068,7 @@ Response Server::config_post (const Request &req, Session *s)
             std::string code;
             const long long life = chosen_lifetime (req.form ("expires"));
             if (!life) error = "no such expiry";
-            else error = accounts_->invite (role, alloc, s->user, trim (name), code, life);
+            else error = accounts_->invite (role, alloc, s->user, trim (name), code, life, pick);
             if (error.empty ()) {
                 note = "Invite made.  It works until "
                      + when_text (static_cast<long long> (std::time (nullptr)) + life) + ".";

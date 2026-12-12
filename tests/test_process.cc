@@ -227,8 +227,13 @@ DN_TEST (process, a_configured_object_replaces_the_builtin)
     Node n (c);
     DN_ASSERT (n.session ()->find_object (25) != nullptr);
     // Object 25 appears once: the configured program replaced the built-in.
-    // The others are 19 (NML), 26 (event logger) and TIMESTAMP.
+    // The others are 19 (NML), 26 (event logger), TIMESTAMP and, with MOP
+    // AUTOCONFIG, ADDRESS.
+#ifdef DN_WITH_MOPAUTO
+    DN_ASSERT_EQ (n.session ()->object_count (), 5u);
+#else
     DN_ASSERT_EQ (n.session ()->object_count (), 4u);
+#endif
     DN_ASSERT (n.session ()->find_object (19) != nullptr);
     DN_ASSERT (n.session ()->find_object (26) != nullptr);
     DN_ASSERT (n.session ()->find_object ("TIMESTAMP") != nullptr);

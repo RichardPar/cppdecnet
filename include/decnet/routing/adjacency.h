@@ -34,6 +34,9 @@ struct AdjacencyInfo {
     // A node asking DECDHCP for an address, on a temporary one: it may
     // reach only this node, and is never routed to or advertised.
     bool          quarantine = false;
+    // An endnode in another area, let in by its token.  It is reached by
+    // its own address, and is in no routing table.
+    bool          guest = false;
 };
 
 class Adjacency : public Element, public Timer,
@@ -57,6 +60,7 @@ public:
     // designated router election; zero everywhere else.
     unsigned      priority () const noexcept { return info_.priority; }
     bool          quarantined () const noexcept { return info_.quarantine; }
+    bool          guest () const noexcept { return info_.guest; }
 
     // The cost of the circuit this adjacency is on; zero for the self
     // adjacency, which costs nothing to reach.

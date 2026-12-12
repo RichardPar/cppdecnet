@@ -134,6 +134,13 @@ AdjacencyPtr BaseRouter::quarantined (Nodeid id) const
     return (a && a->quarantined ()) ? a : nullptr;
 }
 
+AdjacencyPtr BaseRouter::guest (Nodeid id) const
+{
+    if (id.area () == homearea ()) return nullptr;
+    AdjacencyPtr a = find_adjacency (id);
+    return (a && a->guest ()) ? a : nullptr;
+}
+
 bool BaseRouter::add_dynamic_circuit (const CircuitConfig &c,
                                       datalink::Datalink *dl)
 {
