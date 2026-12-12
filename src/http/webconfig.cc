@@ -65,7 +65,8 @@ constexpr Section sections[] = {
 #ifdef DN_WITH_MOPAUTO
     { "mop",      "MOP",       Role::user },
 #endif
-    { "password", "Password",  Role::user },
+    // Not a tab: the name in the header and the Accounts page lead there.
+    { "password", "Your password", Role::user },
 };
 
 // The Host header, if it is a plain host[:port], without the port.
@@ -839,10 +840,12 @@ Response Server::config_page (const Request &req, Session *s,
 
     // The toolbar: the title and the sections.  Who is signed in, and
     // the way out, are in the header, as on every page.
-    std::string b = "<div class=\"toolbar\"><h1>Configuration</h1></div>\n"
+    const bool password_page = std::string (sec->slug) == "password";
+    std::string b = std::string ("<div class=\"toolbar\"><h1>")
+        + (password_page ? "Your password" : "Configuration") + "</h1></div>\n"
           "<div class=\"seg sub\">";
     for (const Section &x : sections) {
-        if (s->role < x.least) continue;
+        if (s->role < x.least || std::string (x.slug) == "password") continue;
 #ifdef DN_WITH_DECDHCP
         if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
 #endif
@@ -868,6 +871,9 @@ Response Server::config_page (const Request &req, Session *s,
                        acct->areas.size () == 1 ? " " : "s ") + escape (scope) + "."
                  : "You can change the names of nodes in " + escape (scope) + ".")
            + "</p>\n";
+    } else if (!admin && section == "circuits") {
+        b += "<p class=\"none\">You can make the line for a node of yours to connect "
+             "here.  Other changes need a system account.</p>\n";
     } else if (!admin && section != "password") {
         b += "<p class=\"none\">You can look; changes here need a system account.</p>\n";
     }
@@ -969,7 +975,9 @@ Response Server::config_page (const Request &req, Session *s,
         for (const std::string &n : names) {
             std::string origin = live_->circuit_origin (n);
             std::string how = live_->describe (n);
-            bool running = node_->datalink () && node_->datalink ()->circuit (n);
+            // A server line has no circuit of its own, only its listener.
+            bool running = node_->datalink () && (node_->datalink ()->circuit (n)
+                                                  || !node_->datalink ()->servers (n).empty ());
             bool removed = live_->removed_circuits ().count (n) > 0;
             b += "<tr><td>" + escape (n) + "</td><td class=\"dir\">"
                + (!how.empty () ? escape (hide_token (how))
@@ -991,6 +999,55 @@ Response Server::config_page (const Request &req, Session *s,
             b += "</td></tr>";
         }
         b += "</tbody></table></section>\n";
+        // Another node calling this one, by Multinet over TLS: what it
+        // needs is a line, with the token of the account it is to be.
+        if (acct && tls_) {
+            bool server = false;
+            for (const std::string &n : names) {
+                const std::string how = live_->describe (n);
+                if (!live_->removed_circuits ().count (n)
+                    && how.find (":server") != std::string::npos
+                    && how.find ("--tls") != std::string::npos) server = true;
+            }
+            b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+                 "<span class=\"kind\">Multinet over TLS</span>Incoming connection</h2>"
+               + (server ? badge ("On") : badge ("Off")) + "</div><div class=\"pad\">";
+            if (!server) {
+                b += "<p>This node does not take them yet: it has no TLS server circuit.</p>";
+                if (admin)
+                    b += form_open (here, "add", s)
+                       + "<input type=\"hidden\" name=\"name\" value=\"TLS\">"
+                         "<input type=\"hidden\" name=\"type\" value=\"Multinet\">"
+                         "<input type=\"hidden\" name=\"device\" value=\":server\">"
+                         "<input type=\"hidden\" name=\"options\" value=\"--tls\">"
+                         "<button class=\"btn\">Take incoming connections</button></form>";
+                else
+                    b += "<p class=\"none small\">A system account can turn them on.</p>";
+            } else {
+                b += form_open (here, "token", s)
+                   + "<label><span>Account of the node calling</span><select name=\"account\">";
+                auto option = [&] (const WebAccount &a) {
+                    const std::string al = a.allocation ();
+                    b += "<option value=\"" + escape (a.name) + "\">" + escape (a.name)
+                       + (a.name == acct->name ? " (you)" : "")
+                       + (a.role == Role::system ? ", any address"
+                          : al.empty () ? ", no addresses"
+                          : a.role == Role::zone ? ", area " + escape (al) : ", " + escape (al))
+                       + (a.token_hint.empty () ? "" : ", has a token") + "</option>";
+                };
+                option (*acct);
+                for (const WebAccount &a : accounts_->all ())
+                    if (acct->manages (a)) option (a);
+                b += "</select></label><button class=\"btn\">Create connection line</button>"
+                     "</form><p class=\"none small\">You get the line to put in the other "
+                     "node, shown once.  That node may then use any address the account has.  "
+                     "An account has one token, for all its nodes: making a line replaces "
+                     "it, so nodes already using the old one need the new line the next "
+                     "time they connect.</p><p class=\"none small\">This node's key "
+                     "fingerprint: <code>" + escape (tls_->fingerprint ()) + "</code></p>";
+            }
+            b += "</div></section>\n";
+        }
         if (admin)
             b += "<section class=\"card wide pad\"><h2 class=\"entity\">Add a circuit</h2>"
                + form_open (here, "add", s)
@@ -1625,26 +1682,6 @@ Response Server::config_page (const Request &req, Session *s,
            + input ("password2", "New password again", "password", {},
                     "autocomplete=\"new-password\" required")
            + "<button class=\"btn\">Change</button></form></section>";
-        // What another node needs to connect as this account.
-        if (acct && tls_) {
-            b += "<section class=\"card pad\">"
-                 "<h2 class=\"entity\">Connect a node by Multinet over TLS</h2>"
-                 "<p>Another cppdecnet node can connect here over HTTPS's port, as "
-               + escape (acct->name) + ", with this node's key fingerprint and your "
-                 "token.  It may then be any node your allocation covers.</p>"
-                 "<p class=\"mono\">circuit HUB Multinet " + escape (host_of (req)) + ":"
-               + std::to_string (https_port_) + ":connect --tls --tls-peer "
-               + escape (tls_->fingerprint ()) + " --token <i>TOKEN</i></p>"
-                 "<p>Your token: "
-               + (acct->token_hint.empty () ? std::string ("none yet")
-                                          : "<span class=\"mono\">" + escape (acct->token_hint)
-                                            + "\xe2\x80\xa6</span>")
-               + " \xc2\xb7 it is shown in full only when it is made.  New token "
-                 "makes one and shows the whole line, token and all, to copy into "
-                 "the other node.</p>"
-               + form_open (here, "token", s, "inline")
-               + "<button class=\"btn ghost\">New token</button></form></section>";
-        }
         b += "</div>\n";
     }
 
@@ -1696,7 +1733,9 @@ Response Server::accounts_page (const Request &req, Session *s,
     auto manage = [&] (const WebAccount &a) {
         const bool may = me->manages (a);
         const bool mine = a.name == s->user;
-        if (!may && !(admin && mine)) return std::string ();
+        const std::string own = "<a class=\"btn small ghost\" href=\"/config/password\">"
+                                "Change your password</a>";
+        if (!may && !(admin && mine)) return mine ? own : std::string ();
         std::string h = "<details class=\"manage\"><summary>Manage</summary>"
                         "<div class=\"forms\">";
         if (may) {
@@ -1716,6 +1755,7 @@ Response Server::accounts_page (const Request &req, Session *s,
                                         : escape (a.token_hint) + "\xe2\x80\xa6")
                + "</span><button class=\"btn small ghost\">New token</button></form>";
         }
+        if (mine) h += own;
         // A system account may remove itself, while another remains.
         h += form_open (here, "remove", s, "inline") + hidden ("name", a.name)
            + "<button class=\"btn small danger\">Remove " + escape (a.name)
@@ -1998,11 +2038,18 @@ Response Server::config_post (const Request &req, Session *s)
             error = "the two new passwords are not the same";
         else if ((error = accounts_->set_password (s->user, req.form ("password"))).empty ())
             note = "Your password is changed.";
-    } else if (here == "/config/password" && action == "token") {
+    } else if (here == "/config/circuits" && action == "token" && me) {
+        // An incoming connection: your own node's, or one of an account
+        // you look after.
+        const std::string who = req.form ("account").empty ()
+                              ? me->name : WebAccounts::normal (trim (req.form ("account")));
+        const WebAccount *them = accounts_->find (who);
         std::string token;
-        if ((error = accounts_->new_token (s->user, token)).empty ()) {
-            note = "Your new Multinet token, shown only now: " + token
-                 + ".  The old one no longer works.";
+        if (!them || (them->name != me->name && !me->manages (*them)))
+            error = "you cannot make a connection line for " + who;
+        else if ((error = accounts_->new_token (who, token)).empty ()) {
+            note = "Connection line made for " + who + ".  Any token it had before "
+                   "no longer works.";
             s->connect_line = connect_line (req, token);
         }
     } else if (here == "/config/nodes" && me) {

@@ -330,6 +330,9 @@ public:
 
 private:
     void apply (ConfigLine line);
+    // A Multinet --tls server line is on the HTTPS port: check that, and
+    // fill the port in where it is left out.
+    void finish_tls_servers ();
 
     // Read a file and apply each of its lines with a component name in
     // front, which is what "node @file" means: the file holds the arguments
