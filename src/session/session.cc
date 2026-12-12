@@ -427,6 +427,14 @@ void add_default_objects (Session &s)
     // node::"0=TIMESTAMP".
     if (!s.find_object ("TIMESTAMP"))
         s.add_object (0, "TIMESTAMP", [] { return make_timestamp (); });
+#ifdef DN_WITH_MOPAUTO
+    // ADDRESS, for a system on the LAN that cannot ask for its address by
+    // MOP: node::"0=ADDRESS".
+    if (!s.find_object ("ADDRESS")) {
+        Node *n = s.node ();
+        s.add_object (0, "ADDRESS", [n] { return make_address (n); });
+    }
+#endif
     // Object 26 is the event logger's receiving end: another node connects
     // to it to send us its event records.
     if (!s.find_object (26) && !s.find_object ("EVENTLOGGER")) {

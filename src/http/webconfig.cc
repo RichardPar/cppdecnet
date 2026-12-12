@@ -1386,7 +1386,10 @@ Response Server::config_page (const Request &req, Session *s,
                  "to its MAC address; asking again with its address renews the lease.</p>"
                  "<p>A station that asks for it as its operating system is answered "
                  "DEC's way: the file, and then a Parameter Load with its name and "
-                 "address, this node's, and the time.</p>";
+                 "address, this node's, and the time.</p>"
+                 "<p>A system that cannot ask by MOP, such as VMS from its own disk, "
+                 "starts on a spare address and asks over DECnet, with "
+                 "<code>GETADDR.COM</code>.</p>";
             if (circuits.empty ())
                 b += "<p class=\"flash bad\">No circuit has MOP on: give the Ethernet "
                      "circuit <code>--mop</code>, or no station can ask.</p>";
@@ -1460,6 +1463,7 @@ Response Server::config_page (const Request &req, Session *s,
                        + "</td><td class=\"mono\">" + escape (l.mac.str ()) + "</td><td>"
                        + (l.loaded == mop::LoadKind::parameters ? "Parameter Load"
                           : l.loaded == mop::LoadKind::file ? "File"
+                          : l.loaded == mop::LoadKind::decnet ? "DECnet"
                                                             : "<span class=\"none\">-</span>")
                        + "</td><td>"
                        + escape (mop::AutoConfig::iso_time (l.granted)) + "</td><td>" + exp

@@ -23,7 +23,8 @@ const char *const prefix = "CONFIG_";
 
 const char *kind_text (LoadKind k)
 {
-    return k == LoadKind::file ? "file" : k == LoadKind::parameters ? "parameters" : "-";
+    return k == LoadKind::file ? "file" : k == LoadKind::parameters ? "parameters"
+         : k == LoadKind::decnet ? "decnet" : "-";
 }
 
 std::string expiry_text (long long t)
@@ -80,6 +81,7 @@ AutoConfig::AutoConfig (std::string path, Hooks hooks)
                 if (std::string how; in >> how)
                     l.loaded = how == "file" ? LoadKind::file
                              : how == "parameters" ? LoadKind::parameters
+                             : how == "decnet" ? LoadKind::decnet
                                                    : LoadKind::unknown;
                 l.mac = Macaddr::parse (mac);
                 l.address = Nodeid::parse (addr);
@@ -100,7 +102,7 @@ std::string AutoConfig::save ()
          "#\n"
          "# settings enabled|disabled FIRST-LAST LEASE-SECONDS|never\n"
          "# lease MAC ADDRESS EXPIRES(0 = never) GRANTED RENEWED LOADED  (seconds since 1970;\n"
-         "#   loaded by file, parameters or -)\n";
+         "#   loaded by file, parameters, decnet or -)\n";
     o << "settings " << (settings_.enabled ? "enabled" : "disabled") << " "
       << (settings_.has_range () ? settings_.first.str () + "-" + settings_.last.str ()
                                  : std::string ("-"))
@@ -304,6 +306,17 @@ std::optional<Lease> AutoConfig::allocate (Macaddr from, std::optional<Nodeid> c
     DN_INFO ("MOP AUTOCONFIG: {} {} to {}, until {}", p->renew >= 0 ? "renewed" : "gave",
              out.address.str (), from.str (), expiry_text (out.expires));
     return out;
+}
+
+std::optional<Lease> AutoConfig::allocate_to (Macaddr hw, Nodeid at, std::string &why,
+                                              long long now)
+{
+    // On its own lease, it renews it, lapsed or not.  That is asked for
+    // from the DECnet MAC address, as by MOP: its being up there must not
+    // count against it.
+    if (const int l = lease_on (at); l >= 0 && leases_[l].mac == hw && settings_.in_range (at))
+        return allocate (Macaddr::from_nodeid (at), at, why, now);
+    return allocate (hw, std::nullopt, why, now);
 }
 
 void AutoConfig::loaded (Nodeid address, LoadKind how)
