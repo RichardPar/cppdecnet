@@ -1751,15 +1751,19 @@ Response Server::accounts_page (const Request &req, Session *s,
     // here, and whoever opens the link chooses a name and password.
     if (plan_) plan_->refresh ();
     if (admin) {
-        std::string regions, about;
+        std::string regions, about, made_regions;
         if (plan_ && !plan_->regions ().empty ()) {
-            regions = "<label><span>Country or region</span><select name=\"region\">"
-                      "<option value=\"\">asked when they join</option>";
-            for (const Region &r : plan_->regions ())
-                regions += "<option value=\"" + escape (r.range ()) + "\">"
-                         + escape (r.name) + " (" + r.areas () + ")</option>";
-            regions += "</select></label>"
+            auto choose = [&] (const char *none) {
+                std::string h = std::string ("<label><span>Country or region</span>"
+                    "<select name=\"region\"><option value=\"\">") + none + "</option>";
+                for (const Region &r : plan_->regions ())
+                    h += "<option value=\"" + escape (r.range ()) + "\">"
+                       + escape (r.name) + " (" + r.areas () + ")</option>";
+                return h + "</select></label>"
                      + input ("count", "Addresses", "number", "10", "min=\"1\" max=\"1023\"");
+            };
+            regions = choose ("asked when they join");
+            made_regions = choose ("as typed");
             about = " Leave a user's allocation empty to have this node find that many free "
                     "addresses, in the country or region chosen here, or else in the one "
                     "they choose when they join. With one chosen here, a range typed may "
@@ -1790,6 +1794,25 @@ Response Server::accounts_page (const Request &req, Session *s,
              "here is filled in) and a password, and gets that role and allocation."
            + about + "</p>"
              "</div></section>\n";
+        // Or made here and now, with a password to pass on.
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">New</span>Account</h2><span class=\"meta\">without an "
+             "invite</span></div><div class=\"pad\">"
+           + form_open (here, "add", s)
+           + input ("name", "Account name", "text", {}, "maxlength=\"16\" required")
+           + input ("password", "Password (8 or more characters)", "password", {},
+                    "autocomplete=\"new-password\" required")
+           + "<label><span>Role</span>" + role_select (Role::user) + "</label>"
+           + made_regions
+           + input ("allocation", "Allocation", "text", {}, "placeholder=\"29 or 29.100-29.199\"")
+           + "<button class=\"btn\">Create account</button></form>"
+             "<p class=\"none small\">It works at once. Give the person the name and password, "
+             "and they can change the password when signed in. The allocation is written as "
+             "for an invite"
+           + (made_regions.empty () ? std::string (".")
+                : std::string ("; with a country or region chosen and none typed, a user gets "
+                               "that many free addresses there, and a zone admin all of it."))
+           + "</p></div></section>\n";
     }
 
     // ------------------------------------------------ invites waiting
@@ -1915,7 +1938,15 @@ Response Server::accounts_page (const Request &req, Session *s,
                         ("placeholder=\"" + an + ".100-" + an + ".199\" required").c_str ())
                + input ("name", "Account name (optional)", "text", {}, "maxlength=\"16\"")
                + expiry_select ()
-               + "<button class=\"btn\">Make invite</button></form></div>";
+               + "<button class=\"btn\">Make invite</button></form>"
+                 "<h3>Or create the user now</h3>"
+               + form_open (here, "add", s) + hidden ("role", "user")
+               + input ("allocation", "Range", "text", an + ".",
+                        ("placeholder=\"" + an + ".100-" + an + ".199\" required").c_str ())
+               + input ("name", "Account name", "text", {}, "maxlength=\"16\" required")
+               + input ("password", "Password (8 or more characters)", "password", {},
+                        "autocomplete=\"new-password\" required")
+               + "<button class=\"btn\">Create user</button></form></div>";
         }
         b += "</section>\n";
     }
@@ -2059,7 +2090,10 @@ Response Server::config_post (const Request &req, Session *s)
             std::string token;
             error = accounts_->add (name, req.form ("password"), role, alloc, &token);
             if (error.empty ()) {
-                note = "Account " + WebAccounts::normal (name) + " added."
+                const WebAccount *made = accounts_->find (name);
+                note = "Account " + WebAccounts::normal (name) + " added"
+                     + (made && !made->allocation ().empty ()
+                            ? ", for " + made->allocation () : std::string ()) + "."
                      + (token.empty () ? std::string ()
                         : "  Its Multinet token, shown only now: " + token + ".");
                 if (!token.empty ()) s->connect_line = connect_line (req, token);
