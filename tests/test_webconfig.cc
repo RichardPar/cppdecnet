@@ -664,12 +664,21 @@ DN_TEST (web, the_token_is_shown_once_when_made)
     page = post (boss, "/accounts", "action=token&name=bob");
     DN_ASSERT (contains (page, "A new Multinet token for BOB, shown only now: "));
 
-    // A user makes its own, from the password page.
+    // A user makes its own, from the circuits page, and nobody else's.
     std::string bob = token_of (s.serve (req ("POST", "/login",
                                               "name=bob&password=long+enough")));
     DN_ASSERT (!bob.empty ());
-    page = post (bob, "/config/password", "action=token");
-    DN_ASSERT (contains (page, "Your new Multinet token, shown only now: "));
+    page = post (bob, "/config/circuits", "action=token");
+    DN_ASSERT (contains (page, "Connection line made for BOB"));
+    DN_ASSERT (contains (page, "--token "));
+    page = post (bob, "/config/circuits", "action=token&account=boss");
+    DN_ASSERT (contains (page, "you cannot make a connection line for BOSS"));
+    DN_ASSERT (!contains (page, "circuit HUB Multinet rtr"));
+    // Whoever looks after bob can make his.
+    page = post (boss, "/config/circuits", "action=token&account=bob");
+    DN_ASSERT (contains (page, "Connection line made for BOB"));
+    // The password page is no longer a tab.
+    DN_ASSERT (!contains (page, ">Password</a>"));
 }
 
 // With the token, the whole line for the other node, once: pasted into
@@ -686,7 +695,7 @@ DN_TEST (web, a_new_token_shows_the_line_to_paste)
         s.serve (req ("POST", path, body + "&csrf=" + csrf, tok));
         return s.serve (req ("GET", path, {}, tok)).body;
     };
-    std::string page = post (boss, "/config/password", "action=token");
+    std::string page = post (boss, "/config/circuits", "action=token");
     const std::string head = "circuit HUB Multinet ";
     auto at = page.find (head);
     DN_ASSERT (at != std::string::npos);
@@ -697,7 +706,7 @@ DN_TEST (web, a_new_token_shows_the_line_to_paste)
     std::string token = line.substr (tk + 8);
     DN_ASSERT_EQ (token.size (), std::size_t (32));
     // Once.
-    page = s.serve (req ("GET", "/config/password", {}, boss)).body;
+    page = s.serve (req ("GET", "/config/circuits", {}, boss)).body;
     DN_ASSERT (!contains (page, token));
 
     // Pasted, broken over lines as a shell would have it, it is a circuit;
@@ -772,6 +781,19 @@ DN_TEST (web, an_invite_asks_for_the_region)
     // Every region is on the areas page, with nobody there yet.
     page = s.serve (req ("GET", "/areas", {}, boss)).body;
     DN_ASSERT (contains (page, "Small") && contains (page, "nobody yet"));
+}
+
+// A TLS server line added on the web gets the HTTPS port when it is read
+// back at the next start, as one in the main file does.
+DN_TEST (web, a_tls_server_from_the_web_starts_again)
+{
+    TempDir d;
+    const std::string overlay = d.str () + "/web.conf";
+    { std::ofstream f (overlay); f << "circuit TLS Multinet :server --tls\n"; }
+    Config c = Config::from_string (router_conf (d.str ()));
+    c.load_overlay (overlay);
+    DN_ASSERT_EQ (c.circuits ().size (), std::size_t (1));
+    DN_ASSERT_EQ (c.circuits ()[0].device, std::string (":1:server"));
 }
 
 // Accounts are made by invite: the role and allocation are decided by who

@@ -276,13 +276,16 @@ circuit hub Multinet hub.example.org:443:connect --tls --tls-peer SHA256:26fc...
 ```
 
 `samples/tls-client.conf` is a complete calling node. When a token is
-made (a new account, or **New token**), the hub's page shows that whole
-line, token included, once: copy it into the calling node's Circuits page
-(**Paste a line**) or its configuration file.
+made, the hub's page shows that whole line, token included, once: copy it
+into the calling node's Circuits page (**Paste a line**) or its
+configuration file. Make one on the hub's **Config**, **Circuits** page:
+**Incoming connection** asks whose node is calling (your own, or an account
+you look after), and turns the server line on if there is none. A new
+account comes with one, too.
 
 - **The hub proves who it is** with its key. `--tls-peer` is the SHA-256
   of the hub's public key: the hub logs it at start (`tls: this node's
-  key fingerprint is ...`), shows it on each account's password page, and
+  key fingerprint is ...`), shows it on its Circuits page, and
   `decnetd --tls-fingerprint <config>` prints it. The key is the one the
   HTTPS pages use, so a certificate renewed with the same key keeps the
   same fingerprint. A caller that finds a different key logs both and
@@ -674,12 +677,12 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
 | Page | Changes | Takes effect |
 |---|---|---|
 | Nodes | set or remove a node's name (zone admins and users: inside their allocation) | at once |
-| Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP | at once |
+| Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP; **Incoming connection** makes the line for another node to call this one by Multinet over TLS (anyone, for their own account) | at once |
 | Shares | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
 | MOP | MOP AUTOCONFIG: on or off, the address range and lease length, and the leases given, with **Release** (built with `MOPAUTO=yes`); see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) | at once |
 | Accounts (its own tab) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
-| Password | your own password | at once |
+| Your password (click your name in the header, or **Change your password** on the Accounts tab) | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
 being added or removed is touched: the others carry on.
@@ -808,11 +811,10 @@ certificate the first time.
   name in the header.
 - **Tokens.** Every account has a token, for a node of its to connect by
   Multinet over TLS (see Circuits). It is shown once, when the account
-  is made or **New token** is pressed, under **Manage** or on your own
-  password page. Afterwards only its first four characters are shown;
+  is made, when **Incoming connection** on the Circuits page makes a line,
+  or with **New token** under **Manage**. Afterwards only its first four characters are shown;
   `web-users` keeps only those and its SHA-256. A new token stops the old
-  one at once, though a circuit already up stays up. Your password page
-  also shows the circuit line to use, with this node's fingerprint. Accounts from before the three roles carry on:
+  one at once, though a circuit already up stays up. Accounts from before the three roles carry on:
   `admin` reads as a system account, `viewer` as a user with no range.
 - **Sessions.** The header of every page shows who is signed in, with a
   **Sign out** button. A session ends on **Sign out**, after two hours

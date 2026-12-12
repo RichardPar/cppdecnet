@@ -174,37 +174,7 @@ Config Config::from_string (const std::string &text, const std::string &source)
             throw std::runtime_error (where + ": " + e.what ());
         }
     }
-    // A TLS server line checks callers' tokens against the web accounts,
-    // and takes them on the HTTPS port, where the web server hands them
-    // over: its own port is left out or is the same.
-    for (CircuitConfig &c : cfg.circuits_) {
-        const std::string suffix = ":server";
-        if (!c.tls || c.device.size () < suffix.size ()
-            || c.device.compare (c.device.size () - suffix.size (), suffix.size (), suffix) != 0)
-            continue;
-        if (!cfg.web_config ())
-            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
-                                      "server line checks callers' tokens "
-                                      "against the web accounts, so it needs "
-                                      "an http line with HTTPS");
-        // [host][:port]:server
-        std::string base = c.device.substr (0, c.device.size () - suffix.size ());
-        std::string host = base, port;
-        std::size_t colon = base.rfind (':');
-        std::size_t bracket = base.rfind (']');
-        if (colon != std::string::npos
-            && (bracket == std::string::npos || colon > bracket)) {
-            host = base.substr (0, colon);
-            port = base.substr (colon + 1);
-        }
-        const std::string https = std::to_string (cfg.https_port ());
-        if (!port.empty () && port != https)
-            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
-                                      "server line is on the HTTPS port, "
-                                      + https + ": give :" + https
-                                      + ":server or leave the port out");
-        c.device = host + ":" + https + suffix;
-    }
+    cfg.finish_tls_servers ();
     return cfg;
 }
 
@@ -258,6 +228,41 @@ Config Config::from_file (const std::string &path)
     return cfg;
 }
 
+void Config::finish_tls_servers ()
+{
+    // A TLS server line checks callers' tokens against the web accounts,
+    // and takes them on the HTTPS port, where the web server hands them
+    // over: its own port is left out or is the same.
+    for (CircuitConfig &c : circuits_) {
+        const std::string suffix = ":server";
+        if (!c.tls || c.device.size () < suffix.size ()
+            || c.device.compare (c.device.size () - suffix.size (), suffix.size (), suffix) != 0)
+            continue;
+        if (!web_config ())
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line checks callers' tokens "
+                                      "against the web accounts, so it needs "
+                                      "an http line with HTTPS");
+        // [host][:port]:server
+        std::string base = c.device.substr (0, c.device.size () - suffix.size ());
+        std::string host = base, port;
+        std::size_t colon = base.rfind (':');
+        std::size_t bracket = base.rfind (']');
+        if (colon != std::string::npos
+            && (bracket == std::string::npos || colon > bracket)) {
+            host = base.substr (0, colon);
+            port = base.substr (colon + 1);
+        }
+        const std::string https = std::to_string (https_port ());
+        if (!port.empty () && port != https)
+            throw std::runtime_error (c.raw.source + ": a Multinet --tls "
+                                      "server line is on the HTTPS port, "
+                                      + https + ": give :" + https
+                                      + ":server or leave the port out");
+        c.device = host + ":" + https + suffix;
+    }
+}
+
 void Config::load_overlay (const std::string &path)
 {
     std::ifstream f (path);
@@ -288,6 +293,7 @@ void Config::load_overlay (const std::string &path)
         throw;
     }
     in_overlay_ = false;
+    finish_tls_servers ();
 }
 
 void Config::finish_dhcp_client ()
