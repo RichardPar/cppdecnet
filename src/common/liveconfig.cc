@@ -480,6 +480,29 @@ std::string LiveConfig::circuit_origin (const std::string &name) const
     return {};
 }
 
+std::set<std::string> LiveConfig::circuit_names () const
+{
+    std::set<std::string> out = main_circuits_;
+    for (const auto &[n, line] : circuits_) out.insert (n);
+    for (const std::string &n : removed_circuits_) out.erase (n);
+    return out;
+}
+
+std::string LiveConfig::tls_server () const
+{
+    datalink::DatalinkLayer *dll = node_->datalink ();
+    for (const std::string &n : circuit_names ()) {
+        // Lines may share a name, and describe knows only the last.
+        if (dll)
+            for (const datalink::MultinetServer *srv : dll->servers (n))
+                if (srv->shares_https ()) return n;
+        const std::string how = describe (n);
+        if (how.find (":server") != std::string::npos
+            && how.find ("--tls") != std::string::npos) return n;
+    }
+    return {};
+}
+
 std::string LiveConfig::start_circuit (const CircuitConfig &c)
 {
     datalink::DatalinkLayer *dll = node_->datalink ();
@@ -614,6 +637,9 @@ std::string LiveConfig::add_circuit (const std::string &text)
                "first, or make it a router";
     if (server && endnode ())
         return "this node is an endnode, and only a router can take connections from others";
+    if (server && c.tls)
+        if (std::string n = tls_server (); !n.empty ())
+            return "this node takes incoming TLS connections already: circuit " + n;
 
     std::string pend;
     if (live_capable (c.type, c.device)) {
