@@ -22,9 +22,9 @@ inline constexpr const char *authors = "Richard";
 #define DN_GITREV ""
 #endif
 
-std::string kit_version ();     // "V0.6.0-dev"
-std::string full_version ();    // "V0.6.0-dev (abc1234)"
-std::string ident ();           // "DECnet/C++ V0.6.0-dev (abc1234)"
+std::string kit_version ();     // "V0.6.1-dev"
+std::string full_version ();    // "V0.6.1-dev (abc1234)"
+std::string ident ();           // "DECnet/C++ V0.6.1-dev (abc1234)"
 std::string banner ();          // ident plus copyright
 
 }   // namespace decnet::version
