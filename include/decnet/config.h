@@ -241,6 +241,10 @@ public:
     // True once web configuration is possible: HTTPS is configured.
     bool web_config () const noexcept { return https_port_ != 0; }
 
+    // areas @FILE: the numbering plan, which country or region each range
+    // of addresses is for (decnet/areaplan.h).  Empty without one.
+    const std::string &areas_path () const noexcept { return areas_path_; }
+
     // http --write-config: the web configuration writes its changes into
     // the main configuration file itself (keeping its comments) rather
     // than an overlay, when decnetd may write that file.
@@ -363,6 +367,7 @@ private:
     bool                         in_overlay_ = false;
     bool                         write_config_ = false;
     std::string                  main_path_;
+    std::string                  areas_path_;
     std::vector<DhcpPool>        dhcp_pools_;
     unsigned                     dhcp_area_ = 63;
     bool                         dhcp_client_ = false;

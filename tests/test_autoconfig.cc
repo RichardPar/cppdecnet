@@ -614,8 +614,10 @@ DN_TEST (autoconfig, a_node_gets_its_address_from_a_dec_load_server)
     std::string text;
     std::ifstream f (d.path / "mop-address");
     std::getline (f, text, '\0');
-    DN_ASSERT_EQ (text, std::string ("ADDRESS 29.170\nNAME HOMER\nEXPIRES NEVER\n"
-                                     "SERVER 29.157 VAXXY\n"));
+    const std::string answer = "ADDRESS 29.170\nNAME HOMER\nEXPIRES NEVER\nSERVER 29.157 VAXXY\n";
+    DN_ASSERT_EQ (text.substr (0, answer.size ()), answer);
+    // Then when, how and from where it came.
+    DN_ASSERT_EQ (text.substr (answer.size (), 7), std::string ("LOADED "));
 }
 
 DN_TEST (autoconfig, routing_mop_needs_an_ethernet_with_mop)

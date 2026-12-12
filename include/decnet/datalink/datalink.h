@@ -210,6 +210,10 @@ public:
     virtual void nice_read_line (const nice::NiceRequest &req,
                                  nice::ReplyDict &resp);
 
+    // Does this end call with a token?  Then the router it names may be in
+    // another area.
+    virtual bool calls_with_token () const noexcept { return false; }
+
     // Set when the far end was let in by a token: which nodes it may be.
     // Node thread only.
     const Admission *admission () const noexcept

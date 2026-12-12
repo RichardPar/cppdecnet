@@ -9,12 +9,14 @@
 
 #include "decnet/common/logging.h"
 #include "decnet/common/work.h"
+#include "decnet/areaplan.h"
 #include "decnet/config.h"
 #include "decnet/dap/fal_users.h"
 #include "decnet/datalink/multinet.h"
 #include "decnet/nice/nml.h"
 #include "decnet/nice/packets.h"
 #include "decnet/node.h"
+#include "decnet/routing/l1router.h"
 #include "decnet/routing/lan.h"
 #include "decnet/routing/routing.h"
 #include "decnet/session/session.h"
@@ -860,6 +862,8 @@ Server::Server (Node *node, unsigned port, unsigned https_port,
     : Element (node), node_ (node), port_ (port), https_port_ (https_port),
       want_http_ (want_http)
 {
+    if (node_ && !node_->config ().areas_path ().empty ())
+        plan_ = std::make_unique<AreaPlan> (node_->config ().areas_path ());
     if (!node_ || !https_port_) return;
     const Config &cfg = node_->config ();
     tls_ = std::make_unique<Tls> ();
@@ -1325,6 +1329,41 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
     // offers all=1.
     replies.want_every_address (true);
     int err = const_cast<Node *> (node_)->nice_read (req, replies);
+    if (plan_ && kind == nice::Entity::area) {
+        // Every region of the plan, whether or not anyone is there yet.
+        plan_->refresh ();
+        const routing::BaseRouter *r = node_->routing ();
+        const auto *l2 = dynamic_cast<const routing::L2Router *> (r);
+        std::map<unsigned, std::size_t> here;
+        if (r) {
+            here[r->homearea ()];               // this node's own
+            for (const auto &[id, a] : r->adjacencies ())
+                if (a) ++here[a->nodeid ().area ()];
+        }
+        std::string t;
+        std::size_t live = 0;
+        for (const Region &g : plan_->regions ()) {
+            std::size_t n = 0;
+            bool up = false;
+            for (unsigned a = g.first.area (); a <= g.last.area (); ++a) {
+                if (auto it = here.find (a); it != here.end ()) { up = true; n += it->second; }
+                if (l2 && l2->area_reachable (a)) up = true;
+            }
+            live += up;
+            t += "<tr><td class=\"addr\">" + g.areas () + "</td><td>" + escape (g.name)
+               + "</td><td>" + (up ? badge ("Reachable")
+                                   : std::string ("<span class=\"none\">nobody yet</span>"))
+               + "</td><td>" + (n ? std::to_string (n) : std::string ()) + "</td></tr>";
+        }
+        b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
+             "<span class=\"kind\">Numbering plan</span>Countries and regions</h2>"
+             "<span class=\"meta\">" + std::to_string (live) + " of "
+           + std::to_string (plan_->regions ().size ()) + " reachable</span></div>"
+             "<table class=\"list\"><thead><tr><th>Area</th><th>Country or region</th>"
+             "<th>State</th><th>Neighbours</th></tr></thead><tbody>" + t
+           + "</tbody></table></section>\n";
+        if (err != 0) return page (title, nav, b);      // not an area router
+    }
     if (err != 0) {
         b += "<p class=\"none\">this node has nothing to say about ";
         b += escape (pd->title);
@@ -1386,6 +1425,7 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
 
     // One card per entity, its state as a badge in the corner.
     const bool counters = info == nice::info_counters;
+    if (plan_ && kind == nice::Entity::area) plan_->refresh ();
     b += "<div class=\"grid\">\n";
     for (const auto &group : groups) {
         for (const nice::NiceReply *rep : group) {
@@ -1399,6 +1439,9 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
                  "<h2 class=\"entity\">";
             b += entity_title (rep->entity.str ());
             b += "</h2>";
+            if (plan_ && kind == nice::Entity::area)
+                b += "<span class=\"meta\">" + escape (plan_->names (rep->entity.as_area ()))
+                   + "</span>";
             std::string state = value_of (lines, "State");
             if (!state.empty ()) b += badge (state);
             std::string sub = value_of (lines, "Substate");

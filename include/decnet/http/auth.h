@@ -114,6 +114,10 @@ Allocation parse_allocation (Role role, const std::string &text, std::string &wh
 //
 //     # code            role  expires     by       allocation     name
 //     3f9a:9c2e...      user  1797465600  ALICE    1.100-1.200    name=BOB
+//
+// A user's may say pick=N for the allocation: whoever uses it chooses a
+// region of the numbering plan (decnet/areaplan.h), and is given N
+// addresses there.
 struct Invite {
     std::string hint;                   // the code's first characters
     std::string hash;                   // its SHA-256, hex: names it in forms
@@ -123,6 +127,7 @@ struct Invite {
     std::string by;                     // the account that made it
     std::string name;                   // the account name suggested, or empty
     long long   expires = 0;            // seconds since 1970
+    unsigned    pick = 0;               // addresses to give in a region they choose
 
     // The account it will make, without name or password: for covers,
     // manages and allocation.
@@ -177,15 +182,19 @@ public:
     // may have them while it waits.
     std::string invite (Role role, const Allocation &alloc, const std::string &by,
                         const std::string &name, std::string &code,
-                        long long life = invite_life);
+                        long long life = invite_life, unsigned pick = 0);
     // The live invite with this code, or nothing.
     std::optional<Invite> find_invite (const std::string &code) const;
     // The invite whose hash is given goes.
     std::string cancel_invite (const std::string &hash);
     // Use the invite: account name with password, as the invite says.
     // The invite is gone once it has worked.  token as add gives it.
+    // chosen is the allocation for one with pick set, needed then.
     std::string accept_invite (const std::string &code, const std::string &name,
-                               const std::string &password, std::string *token = nullptr);
+                               const std::string &password, std::string *token = nullptr,
+                               const Allocation &chosen = {});
+    // Is a in no user's ranges, nor held for a live invite?
+    bool unallocated (Nodeid a) const;
 
     // An account name as stored: upper case.
     static std::string normal (const std::string &name);

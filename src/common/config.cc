@@ -642,6 +642,17 @@ void Config::apply (ConfigLine line)
         return;
     }
 
+    if (line.command == "areas") {
+        // areas @FILE: an extension.  Only the web pages read it, so one
+        // that is missing or wrong is said there and in the log.
+        if (line.positional.size () != 1 || line.positional[0].size () < 2
+            || line.positional[0][0] != '@')
+            throw std::runtime_error ("areas needs a file: areas @FILE");
+        areas_path_ = line.positional[0].substr (1);
+        if (areas_path_[0] != '/') areas_path_ = base_dir_ + areas_path_;
+        return;
+    }
+
     if (line.command == "node") {
         if (line.positional.empty ())
             throw std::runtime_error ("node needs an address");

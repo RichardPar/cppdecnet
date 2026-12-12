@@ -437,6 +437,95 @@ node @neighbours
 If a simulator on the same host shares the Ethernet segment, the host
 needs a bridge and a tap device; see `samples/gateway/README.txt`.
 
+### Countries and regions
+
+`areas @<file>` names the country or region each range of addresses is
+for, the network's numbering plan:
+
+```
+areas @areas.csv
+```
+
+The file is CSV, a line for each range, and a relative path is beside
+the configuration file. [samples/areas.csv](samples/areas.csv) is a plan
+to start from:
+
+```
+COUNTRY_OR_REGION,RANGE
+Germany,16.1-16.1023
+United Kingdom (Primary),29.1-29.1023
+```
+
+A range may be part of an area or run over several, and no two may
+overlap. A name may have commas in it. Lines starting with `#` are
+comments.
+
+`,closed` after a range keeps that region off the list offered to people
+joining, as the sample does for the backbone and the unallocated areas.
+
+**Asking people for their region.** On the **Accounts** tab, make a
+**New invite** for a user with the allocation left empty and **Country or
+region** at "asked when they join". **Addresses** says how many they get,
+10 unless changed. Whoever opens the invite is asked "What region are you
+in?", and decnetd gives their account the first free run of that many
+addresses there. They see it on the page they arrive at:
+
+```
+Welcome, ANNA.  Your account is ready.  Your addresses are 16.1-16.10, in Germany.
+```
+
+Addresses count as taken if another user or a waiting invite has them, a
+node this one knows of does, or they are in MOP AUTOCONFIG's range or a
+DECDHCP pool. The temporary area (63) is never used. With no room for
+them all together, they are asked to choose another region.
+
+On the same form you can choose the region yourself: the addresses are
+then found and held at once. A range typed there may leave out the area
+(`100-199`) and must be inside the region, and a zone admin with no
+allocation typed gets the whole region.
+
+**One backbone for every region.** One decnetd can serve all the regions
+until they have routers of their own. Run it as an area router:
+
+```
+routing 29.150 --type l2router
+```
+
+| Who connects | Their `routing` line | Needs |
+|---|---|---|
+| a user with a few nodes, in any area | `16.4 --type endnode`, each node on its own | their token, and cppdecnet |
+| a home cluster or LAN in the backbone's own area | `29.20 --type l1router` | nothing special: ordinary DECnet |
+| a country or region with its own hub | `20.1 --type l2router` | nothing special; if by token, a zone admin's, whose area it is |
+| a cluster behind a region's hub | `20.2 --type l1router`, connected to that hub | nothing special |
+
+- **Level 1 routers** (`l1router`) know the nodes of one area, and send
+  everything else to the nearest area router. One can connect only to
+  routers and nodes of its own area, so a cluster in area 20 needs area
+  20's hub.
+- **Level 2 routers** (`l2router`, area routers) also know the way to each
+  area, by lowest cost. They link countries, regions and hubs.
+- **Users' endnodes in other areas.** The backbone takes one when it
+  connects by Multinet over TLS with the account's token and the address
+  is in the account's allocation. Both ends must be cppdecnet with this
+  feature: other systems turn down a router in another area. While a
+  region has no area router connected to the backbone, the backbone stands in as
+  one, so every other region can reach those users.
+- **When a region gets its own hub**, connect the hub straight to the
+  backbone and have that region's users connect to it. The backbone
+  passes the area on to the hub as soon as it is up, and a user still on
+  the backbone is then out of reach of nodes behind that hub.
+- A token lets an area router in only if its account has the whole area,
+  so a user with ten addresses cannot answer for a country.
+
+`/areas` lists every region of the file, with whether it can be reached
+and how many neighbours are in it.
+
+The names also show beside area numbers, on `/areas`, the **Accounts** tab
+and an invite's page. The file does not limit which addresses nodes use.
+Changes to it are picked up without a restart. A line that is wrong is
+left out, and shown in the log and to system accounts on the Accounts
+tab; it never stops the node.
+
 ## Monitoring
 
 ### NCP
@@ -491,7 +580,7 @@ at all.
 | `/nodes` | nodes (`?all=1` includes unreachable nodes) |
 | `/circuits` | circuits and adjacencies |
 | `/lines` | lines |
-| `/areas` | reachable areas |
+| `/areas` | reachable areas, with their [countries or regions](#countries-and-regions) |
 | `/modules` | modules |
 | `/logging` | event sinks and filters |
 | `/files` | file sharing: see [File access](#file-access) |

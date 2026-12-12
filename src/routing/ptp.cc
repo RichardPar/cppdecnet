@@ -292,14 +292,16 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
         const bool bootstrap = parent_->bootstrap_peer (init->srcnode, init->ntype,
                                                         wait_for_init_);
         const bool asking = node () && node ()->config ().dhcp_bootstrapping ();
-        if (!bootstrap && !asking
-            && ((router && tid > parent_->maxnodes ())
-                || (both_l2 && !(area >= 1 && area <= parent_->maxarea ()))
-                || (!both_l2 && area != parent_->homearea ()))) {
-            return restart ("node id out of range", { 4, 12 },
-                            events::reason::address_out_of_range);
-        }
-
+        // An endnode in another area whose token says it may be that node: a
+        // guest.  This is how one router serves every area before they have
+        // routers of their own.  And as that endnode, take the router called.
+        const datalink::Admission *token = dl_ ? dl_->admission () : nullptr;
+        const bool guest = !bootstrap && router && init->ntype == ENDNODE
+                        && area != parent_->homearea ()
+                        && area >= 1 && area <= parent_->maxarea ()
+                        && token && token->covers (init->srcnode);
+        const bool visiting = parent_->ntype () == ENDNODE && init->ntype != ENDNODE
+                           && dl_ && dl_->calls_with_token ();
         // Let in by a token (Multinet over TLS): the node must be one its
         // account was given.
         if (const datalink::Admission *adm = dl_ ? dl_->admission () : nullptr;
@@ -314,6 +316,35 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
             ++counters_.init_fail;
             clear_neighbour ();
             // Held off, then restarted, as for a conflict below.
+            reject_holdoff_ = true;
+            if (node ()) node ()->timers ().start (this, reject_holdoff);
+            return DN_MY_STATE (PtpCircuit, ds);
+        }
+
+        // An area router speaks for all of its area, so a token must give it
+        // all of it: a user's few addresses do not.
+        bool usurper = token && both_l2 && area != parent_->homearea ();
+        if (usurper) {
+            usurper = false;
+            for (unsigned t = 1; t <= 1023 && !usurper; ++t)
+                usurper = !token->covers (Nodeid (area, t));
+        }
+        if (!bootstrap && !asking && !guest && !visiting
+            && (usurper
+                || (router && tid > parent_->maxnodes ())
+                || (both_l2 && !(area >= 1 && area <= parent_->maxarea ()))
+                || (!both_l2 && area != parent_->homearea ()))) {
+            if (!token)
+                return restart ("node id out of range", { 4, 12 },
+                                events::reason::address_out_of_range);
+            // It would call again at once, so hold it off as above.
+            DN_INFO ("{}: rejecting neighbour {}, of {}: from another area, "
+                     "only an endnode or the whole area's router may come in", name_, init->srcnode.str (),
+                     token->account);
+            info_.id = init->srcnode;
+            routeevent ({ 4, 12 }, events::reason::address_out_of_range);
+            ++counters_.init_fail;
+            clear_neighbour ();
             reject_holdoff_ = true;
             if (node ()) node ()->timers ().start (this, reject_holdoff);
             return DN_MY_STATE (PtpCircuit, ds);
@@ -361,6 +392,7 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
         info_.rphase  = 4;
         info_.id      = init->srcnode;
         info_.quarantine = bootstrap;
+        info_.guest = guest;
         if (bootstrap)
             DN_INFO ("{}: {} is asking for an address (DECDHCP)", name_,
                      init->srcnode.str ());
