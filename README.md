@@ -928,6 +928,71 @@ state directory. The server also needs some file to load, whose contents
 are ignored. An address given this way never expires; an unanswered
 renewal is tried less and less often, down to every ten minutes.
 
+**Setting up VMS to give the address.** Tested with OpenVMS VAX 6.2 and
+DECnet Phase IV. VMS and the node must be on the same LAN; MOP is not
+routed.
+
+1. Start the node with `routing mop`, and note the hardware address it
+   asks from. The web MOP tab shows it, and so does the log:
+
+   ```
+   MOP AUTOCONFIG: no address yet; asking for one on ETH-0, from hardware address d6-f8-19-d6-15-94
+   ```
+
+2. On VMS, log in as SYSTEM and find the Ethernet circuit's name. It is
+   `SVA-0` here; other models have `ESA-0`, `ISA-0` and so on.
+
+   ```
+   $ MCR NCP
+   NCP> SHOW KNOWN CIRCUITS
+   ```
+
+3. Enter the node, with a free address and a name of up to six
+   characters, and the hardware address from step 1:
+
+   ```
+   NCP> SET NODE 29.210 NAME VMSTST
+   NCP> SET NODE VMSTST HARDWARE ADDRESS D6-F8-19-D6-15-94
+   NCP> SET NODE VMSTST SERVICE CIRCUIT SVA-0
+   NCP> SET NODE VMSTST LOAD FILE MOM$SYSTEM:READ_ADDR.SYS
+   ```
+
+   `READ_ADDR.SYS` comes with VMS. VMS will not answer without a load
+   file, but the node throws it away.
+
+4. Enable service on the circuit. This can be changed only while the
+   circuit is off ("Component in wrong state" otherwise), which **cuts
+   VMS's DECnet links on it**. Do it from the console or a terminal line,
+   not over `SET HOST`:
+
+   ```
+   NCP> SET CIRCUIT SVA-0 STATE OFF
+   NCP> SET CIRCUIT SVA-0 SERVICE ENABLED
+   NCP> SET CIRCUIT SVA-0 STATE ON
+   ```
+
+The node asks every five seconds, changing between the two ways of
+asking, so it should have its address within half a minute. It logs
+`this node is 29.210 (VMSTST)` and restarts on it.
+
+`SET` changes only the running system. To keep the settings over a reboot
+of VMS, give the same commands with `DEFINE` in place of `SET` as well,
+leaving out the two `STATE` ones. To undo them:
+
+```
+NCP> CLEAR NODE VMSTST ALL
+NCP> PURGE NODE VMSTST ALL              (if it was DEFINEd)
+```
+
+Do not run a cppdecnet AUTOCONFIG server on the same LAN for such a node.
+It needs no entry for the node, so it is likely to answer first, and at
+a renewal it replaces an address outside its own range.
+
+If nothing happens, check that `SHOW CIRCUIT SVA-0 CHARACTERISTICS` says
+`Service = enabled`, and that `SHOW NODE VMSTST CHARACTERISTICS` has the
+hardware address the node asks from now. Deleting `mop-hwaddr` changes
+it.
+
 ### DECDHCP: handing out addresses
 
 DECDHCP is left out of the build unless asked for: build with `make
