@@ -881,6 +881,14 @@ std::string client_address (const std::string &peer, const std::string &cf_ip)
     return v + ":" + port;
 }
 
+bool from_loopback (const std::string &peer)
+{
+    std::string addr = peer;
+    if (auto c = addr.rfind (':'); c != std::string::npos) addr.erase (c);
+    auto ip = parse_ip (addr);
+    return ip && is_loopback (*ip);
+}
+
 bool on_home_network (const std::string &client,
                       const std::vector<std::string> &networks)
 {

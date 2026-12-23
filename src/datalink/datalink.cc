@@ -156,13 +156,13 @@ std::unique_ptr<MultinetServer> DatalinkLayer::remove_server (MultinetServer *s)
 std::string DatalinkLayer::adopt_tls (unsigned port, Socket &conn,
                                       std::unique_ptr<tls::Session> &s,
                                       const Endpoint &peer,
-                                      const std::string &token)
+                                      const std::string &token, bool websocket)
 {
     std::lock_guard l (servers_m_);
     for (const auto &srv : servers_) {
         if (!srv->shares_https () || srv->port () != port) continue;
         std::string why;
-        if (srv->adopt (conn, s, peer, token, why)) return {};
+        if (srv->adopt (conn, s, peer, token, why, websocket)) return {};
         return why;
     }
     return "no Multinet server on this port";

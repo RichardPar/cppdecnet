@@ -447,7 +447,8 @@ void Config::apply (ConfigLine line)
         c.tls      = has (line, "tls");
         c.tls_peer = opt (line, "tls-peer", empty);
         c.token    = opt (line, "token", empty);
-        if (c.tls || !c.tls_peer.empty () || !c.token.empty ()) {
+        c.websocket = has (line, "websocket");
+        if (c.tls || !c.tls_peer.empty () || !c.token.empty () || c.websocket) {
             auto ends = [&] (const char *t) {
                 std::string tail = t;
                 return c.device.size () >= tail.size ()
@@ -458,7 +459,7 @@ void Config::apply (ConfigLine line)
             if (c.type != "Multinet")
                 throw std::runtime_error ("--tls is for Multinet circuits");
             if (!c.tls)
-                throw std::runtime_error ("--tls-peer and --token need --tls");
+                throw std::runtime_error ("--tls-peer, --token and --websocket need --tls");
             if (!tls::available ())
                 throw std::runtime_error ("--tls: this decnetd was built "
                                           "without OpenSSL");
@@ -466,7 +467,12 @@ void Config::apply (ConfigLine line)
                 throw std::runtime_error ("--tls is for a connect circuit or a "
                                           "server line (host:port:server), which "
                                           "makes a circuit for each caller");
-            if (connect && !tls::valid_fingerprint (c.tls_peer))
+            if (c.websocket && !connect)
+                throw std::runtime_error ("--websocket is for a connect circuit: "
+                                          "a --tls server line takes WebSocket "
+                                          "callers as it is");
+            if (connect && (!c.websocket || !c.tls_peer.empty ())
+                && !tls::valid_fingerprint (c.tls_peer))
                 throw std::runtime_error ("--tls on a connect circuit needs "
                                           "--tls-peer SHA256:<64 hex digits>, "
                                           "the other node's key fingerprint");

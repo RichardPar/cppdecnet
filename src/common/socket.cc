@@ -354,7 +354,9 @@ Socket SourceAddress::create_server () const
     for (int family : { AF_INET6, AF_INET }) {
         Socket s = open_socket (family, SOCK_STREAM, 0, true);
         if (!s) continue;
-        if (::listen (s.fd (), 1) < 0) {
+        // Room for a few callers at once: with 1, a second is turned away
+        // while the first is taken.
+        if (::listen (s.fd (), 16) < 0) {
             DN_TRACE ("listen failed: {}", sock_strerror (sock_errno ()));
             continue;
         }

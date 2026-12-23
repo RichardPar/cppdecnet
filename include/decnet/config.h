@@ -60,6 +60,12 @@ struct CircuitConfig {
     bool        tls = false;
     std::string tls_peer;
     std::string token;
+    // A connect circuit with --tls --websocket goes as a WebSocket to
+    // https://host/multinet, which a web proxy such as a Cloudflare tunnel
+    // passes on.  Then --tls-peer may be left out: the certificate must be
+    // one a browser would take for that name.  Server lines need nothing:
+    // they take WebSocket callers too.
+    bool        websocket = false;
     // Set on the circuits a Multinet server makes, not from the config:
     // send our routing init only once the neighbour's has been accepted,
     // so a neighbour that is refused never sees us as up.

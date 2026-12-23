@@ -16,8 +16,10 @@
 #include "decnet/common/types.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -47,7 +49,8 @@ struct Request {
     std::map<std::string, std::string> headers;    // names in lower case
     std::string body;
     std::string peer;           // the client, "address:port"
-    bool        secure = false; // came over HTTPS
+    bool        secure = false; // came over HTTPS, or by a Cloudflare tunnel
+    bool        tunnel = false; // by a Cloudflare tunnel (cloudflared on this host)
 
     // The value of one query parameter, empty if it is not there.
     std::string param (const std::string &name) const;
@@ -74,6 +77,7 @@ struct Response {
 };
 
 class Tls;
+class Stream;
 class WebAccounts;
 struct WebAccount;
 struct Invite;
@@ -122,6 +126,13 @@ private:
     // A caller that asked for ALPN decnet-multinet: to the Multinet server
     // sharing this port.
     void hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s);
+    // A caller asking for a WebSocket to ws::path: to the TLS server line,
+    // if it may (over HTTPS, or from a proxy on this host).
+    void hand_websocket (Socket conn, std::unique_ptr<Stream> io, const Request &req,
+                         bool from_here);
+    // The line another node calls this one with, giving token: by
+    // WebSocket to the public name when the page came by a tunnel.
+    std::string connect_line (const Request &req, const std::string &token) const;
 
     // Page builders.  Each returns the body of a page.
     // who is the account signed in, for the header; null with no sign-in.
@@ -169,6 +180,14 @@ private:
     Socket            listener_, tls_listener_;
     std::thread       thread_, tls_thread_;
     std::atomic<bool> stopping_ { false };
+    // Each connection is served on a thread of its own, so one that is slow
+    // holds up nobody else: at most max_conns at once, and per_host from
+    // any one address but this host's own (where cloudflared is).
+    static constexpr unsigned max_conns = 32, per_host = 8;
+    std::mutex                      conns_m_;
+    std::condition_variable         conns_cv_;
+    unsigned                        conns_ = 0;
+    std::map<std::string, unsigned> conns_from_;
     std::unique_ptr<AreaPlan> plan_;    // null without an areas line
 
     // Web configuration: only with HTTPS.

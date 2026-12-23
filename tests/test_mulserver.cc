@@ -11,6 +11,7 @@
 #include "decnet/routing/ptp.h"
 
 #include <chrono>
+#include <deque>
 #include <future>
 #include <set>
 #include <stdexcept>
@@ -21,6 +22,14 @@ using namespace decnet::routing;
 using decnet::datalink::MultinetDevice;
 
 namespace {
+
+// A Node keeps a reference to its Config: the test's must outlive it.
+const Config &keep (Config c)
+{
+    static std::deque<Config> kept;
+    kept.push_back (std::move (c));
+    return kept.back ();
+}
 
 std::uint16_t free_port ()
 {
@@ -87,7 +96,7 @@ std::unique_ptr<Node> make_router (std::uint16_t port,
         "routing 1.1 --type l1router\nnode 1.1 RTR\n"
         "circuit mul Multinet 127.0.0.1:" + std::to_string (port)
         + ":server --t3 2" + extra + "\n");
-    return std::make_unique<Node> (cfg);
+    return std::make_unique<Node> (keep (std::move (cfg)));
 }
 
 // An endnode with address 1.<tid> that dials the router's server.
@@ -99,7 +108,7 @@ std::unique_ptr<Node> make_endnode (unsigned tid, std::uint16_t port)
         + std::to_string (tid) + "\nnode 1.1 RTR\n"
         "circuit mul-0 Multinet 127.0.0.1:" + std::to_string (port)
         + ":connect --t3 2\n");
-    return std::make_unique<Node> (cfg);
+    return std::make_unique<Node> (keep (std::move (cfg)));
 }
 
 bool endnode_up (Node &n) { return n.routing ()->adjacency_count () >= 1; }

@@ -20,6 +20,8 @@ constexpr std::size_t hdrlen = 4;
 
 // Largest accepted frame.  Limits allocation from a bad peer.
 constexpr std::size_t max_frame = 65535;
+// One frame per WebSocket message, kept small for web proxies.
+static_assert (max_frame + 4 <= ws::max_sent);
 
 bool to_port (std::string_view s, std::uint16_t &out)
 {
@@ -37,6 +39,31 @@ constexpr int tls_wait_ms = 10000;
 std::string who (const Admission &a)
 {
     return "account " + a.account;
+}
+
+}   // namespace
+
+namespace {
+
+// Write all of s to a non-blocking socket, waiting at most timeout_ms.
+bool send_all (int fd, const Bytes &s, int timeout_ms)
+{
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now () + std::chrono::milliseconds (timeout_ms);
+    std::size_t at = 0;
+    while (at < s.size ()) {
+        ssize_t r = sock_send (fd, s.data () + at, s.size () - at);
+        if (r > 0) { at += static_cast<std::size_t> (r); continue; }
+        int err = sock_errno ();
+        if (r < 0 && sock_interrupted (err)) continue;
+        if (r < 0 && !sock_would_block (err)) return false;
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds> (
+            deadline - clock::now ()).count ();
+        if (left <= 0) return false;
+        PollResult p = poll_socket (fd, false, true, static_cast<int> (left));
+        if (p.error) return false;
+    }
+    return true;
 }
 
 }   // namespace
@@ -115,6 +142,7 @@ MultinetDevice MultinetDevice::from (const CircuitConfig &c)
     d.tls      = c.tls;
     d.tls_peer = c.tls_peer;
     d.token    = c.token;
+    d.websocket = c.websocket;
     if (d.tls && d.mode != Mode::connect && d.mode != Mode::server)
         throw std::invalid_argument ("Multinet over TLS is connect or server: "
                                      "the answering end makes a circuit for "
@@ -130,7 +158,7 @@ std::string MultinetDevice::str () const
     return std::string (m) + " dest " + (destination.empty () ? "*" : destination)
         + ":" + std::to_string (dest_port)
         + " source :" + std::to_string (source_port)
-        + (tls ? " tls" : "");
+        + (tls ? " tls" : "") + (websocket ? " websocket" : "");
 }
 
 // -------------------------------------------------------------- Multinet
@@ -277,6 +305,8 @@ void TcpMultinet::disconnect ()
             tls_->shutdown ();
             tls_.reset ();
         }
+        ws_ = Ws::none;
+        wsin_.reset ();
     }
     if (socket_) {
         socket_.shutdown ();
@@ -288,6 +318,13 @@ void TcpMultinet::use_tls (std::unique_ptr<tls::Session> s)
 {
     std::lock_guard l (txm_);
     tls_ = std::move (s);
+}
+
+void TcpMultinet::use_websocket (bool client)
+{
+    std::lock_guard l (txm_);
+    ws_ = client ? Ws::client : Ws::server;
+    wsin_.reset ();
 }
 
 long TcpMultinet::io_send (const std::uint8_t *p, std::size_t n)
@@ -382,8 +419,10 @@ void TcpMultinet::receive_loop ()
     // nothing of (more), and a read may need to write (read_wants_write).
     bool secure;
     bool more = false, read_wants_write = false;
+    Ws ws;
     {
         std::lock_guard l (txm_);
+        ws = ws_;
         secure = tls_ != nullptr;
         more = secure && tls_->pending () > 0;
     }
@@ -458,6 +497,28 @@ void TcpMultinet::receive_loop ()
         // left over from the last read to complete.
         const std::uint8_t *data = buf.data ();
         std::size_t len = static_cast<std::size_t> (got);
+        // In WebSocket messages: what they carry is the stream.
+        Bytes carried;
+        if (ws != Ws::none) {
+            ws::Decoder::Found f = wsin_.feed (data, len, carried);
+            if (!f.pings.empty ()) {
+                std::lock_guard l (txm_);
+                for (const Bytes &p : f.pings)
+                    ws::frame (txbuf_, ws::pong, p.data (), p.size (), ws == Ws::client);
+                if (!blocked_ && !flush ()) {
+                    DN_TRACE ("receive loop on {} ending: send failed", name_);
+                    return;
+                }
+            }
+            if (f.bad || f.closed) {
+                DN_TRACE ("receive loop on {} ending: WebSocket {}", name_,
+                          f.bad ? "garbled" : "closed");
+                return;
+            }
+            data = carried.data ();
+            len = carried.size ();
+            if (!len) continue;
+        }
         if (!in.empty ()) {
             in.insert (in.end (), data, data + len);
             data = in.data ();
@@ -510,8 +571,13 @@ void TcpMultinet::send (Bytes msg)
         const std::uint8_t hdr[hdrlen] = {
             static_cast<std::uint8_t> (mlen & 0xff),
             static_cast<std::uint8_t> (mlen >> 8), 0, 0 };
-        txbuf_.insert (txbuf_.end (), hdr, hdr + hdrlen);
-        txbuf_.insert (txbuf_.end (), msg.begin (), msg.end ());
+        if (ws_ != Ws::none) {
+            msg.insert (msg.begin (), hdr, hdr + hdrlen);
+            ws::frame (txbuf_, ws::binary, msg.data (), msg.size (), ws_ == Ws::client);
+        } else {
+            txbuf_.insert (txbuf_.end (), hdr, hdr + hdrlen);
+            txbuf_.insert (txbuf_.end (), msg.begin (), msg.end ());
+        }
 
         if (blocked_) {
             // The receive thread writes it as the connection drains.
@@ -585,7 +651,12 @@ bool ConnectMultinet::start_tls ()
 {
     const std::string where = dev_.destination + ":" + std::to_string (dev_.dest_port);
     std::string why;
-    if (!ctx_) ctx_ = tls::Context::client (tls::multinet_alpn, why);
+    // A WebSocket is asked for as a web page is, and without --tls-peer
+    // the certificate is checked as a browser would.
+    const bool pinned = !dev_.websocket || !dev_.tls_peer.empty ();
+    if (!ctx_)
+        ctx_ = dev_.websocket ? tls::Context::client ("http/1.1", why, !pinned)
+                              : tls::Context::client (tls::multinet_alpn, why);
     if (!ctx_) {
         DN_ERROR ("Multinet {}: no TLS: {}", name_, why);
         return false;
@@ -596,6 +667,7 @@ bool ConnectMultinet::start_tls ()
         if (std::isalpha (static_cast<unsigned char> (c))) named = true;
     auto s = std::make_unique<tls::Session> (*ctx_, socket_.fd (), false,
                                              named ? dev_.destination : "");
+    if (!pinned) s->verify_host (dev_.destination);
     why = s->handshake (tls_wait_ms, [this] { return stopping (); });
     if (!why.empty ()) {
         if (!stopping ())
@@ -604,11 +676,18 @@ bool ConnectMultinet::start_tls ()
     }
     // Before the token goes: only to the node meant.
     std::string fp = s->peer_fingerprint ();
-    if (!tls::same_fingerprint (fp, dev_.tls_peer)) {
+    if (pinned && !tls::same_fingerprint (fp, dev_.tls_peer)) {
         DN_WARN ("Multinet {}: {} is not the node expected: its key is {}, "
                  "--tls-peer says {}", name_, where,
                  fp.empty () ? std::string ("missing") : fp, dev_.tls_peer);
         return false;
+    }
+    if (dev_.websocket) {
+        if (!start_websocket (*s, where)) return false;
+        DN_DEBUG ("Multinet {}: WebSocket with {} up", name_, where);
+        use_tls (std::move (s));
+        use_websocket (true);
+        return true;
     }
     std::string line;
     if (!s->write_all ("DNMT1 " + dev_.token + "\n", tls_wait_ms)
@@ -623,6 +702,72 @@ bool ConnectMultinet::start_tls ()
     }
     DN_DEBUG ("Multinet {}: TLS with {} up", name_, where);
     use_tls (std::move (s));
+    return true;
+}
+
+bool ConnectMultinet::start_websocket (tls::Session &s, const std::string &where)
+{
+    std::string host = dev_.destination;
+    if (host.find (':') != std::string::npos) host = "[" + host + "]";
+    if (dev_.dest_port != 443) host += ":" + std::to_string (dev_.dest_port);
+    const std::string key = ws::new_key ();
+    const std::string ask = std::string ("GET ") + ws::path + " HTTP/1.1\r\n"
+        "Host: " + host + "\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+        + ws::token_header + ": " + dev_.token + "\r\n"
+        "User-Agent: cppdecnet\r\n\r\n";
+    std::string status, line, accept;
+    if (!s.write_all (ask, tls_wait_ms) || !s.read_line (status, tls_wait_ms, 1024)) {
+        DN_INFO ("Multinet {}: {} gave no answer to our WebSocket", name_, where);
+        return false;
+    }
+    for (int n = 0; ; ++n) {
+        if (n > 100 || !s.read_line (line, tls_wait_ms, 8192)) {
+            DN_INFO ("Multinet {}: {} sent no whole answer", name_, where);
+            return false;
+        }
+        if (line.empty ()) break;
+        auto c = line.find (':');
+        if (c == std::string::npos) continue;
+        std::string k = line.substr (0, c);
+        for (char &ch : k) ch = static_cast<char> (std::tolower (static_cast<unsigned char> (ch)));
+        if (k == "sec-websocket-accept") {
+            accept = line.substr (c + 1);
+            while (!accept.empty () && accept.front () == ' ') accept.erase (0, 1);
+            while (!accept.empty () && accept.back () == ' ') accept.pop_back ();
+        }
+    }
+    if (status.compare (0, 12, "HTTP/1.1 101") != 0) {
+        // A 404 is a node older than this, or a tunnel to the wrong port.
+        DN_WARN ("Multinet {}: {} did not take the WebSocket: {}", name_, where,
+                 status);
+        return false;
+    }
+    if (accept != ws::accept_key (key)) {
+        DN_WARN ("Multinet {}: {} answered the WebSocket wrongly", name_, where);
+        return false;
+    }
+    // The answer to the token, in one short text message.
+    std::uint8_t h[2];
+    std::string answer;
+    bool ok = s.read_exact (h, 2, tls_wait_ms) && (h[0] & 0x0f) == ws::text
+           && !(h[1] & 0x80) && (h[1] & 0x7f) < 126;
+    if (ok) {
+        answer.resize (h[1] & 0x7f);
+        ok = answer.empty () || s.read_exact (answer.data (), answer.size (), tls_wait_ms);
+    }
+    if (!ok) {
+        DN_INFO ("Multinet {}: {} gave no answer to our token", name_, where);
+        return false;
+    }
+    while (!answer.empty () && (answer.back () == '\n' || answer.back () == '\r'))
+        answer.pop_back ();
+    if (answer != "OK") {
+        DN_WARN ("Multinet {}: {} refused us: {}", name_, where,
+                 answer.rfind ("NO ", 0) == 0 ? answer.substr (3) : answer);
+        return false;
+    }
     return true;
 }
 
@@ -774,7 +919,8 @@ void UdpMultinet::send (Bytes msg)
 AcceptedMultinet::AcceptedMultinet (Element *owner, std::string name,
                                     MultinetDevice dev, Socket conn,
                                     std::string peer, RetireFn retire,
-                                    std::unique_ptr<tls::Session> tls)
+                                    std::unique_ptr<tls::Session> tls,
+                                    bool websocket)
     : TcpMultinet (owner, std::move (name), std::move (dev)),
       peer_ (std::move (peer)), retire_ (std::move (retire))
 {
@@ -782,6 +928,7 @@ AcceptedMultinet::AcceptedMultinet (Element *owner, std::string name,
     // set well before anything reads it.
     socket_ = std::move (conn);
     if (tls) use_tls (std::move (tls));
+    if (websocket) use_websocket (false);
 }
 
 bool AcceptedMultinet::validate (Work &w)
@@ -964,7 +1111,7 @@ void MultinetServer::accept_loop ()
 }
 
 void MultinetServer::take (Socket conn, std::unique_ptr<tls::Session> s,
-                           const Endpoint &peer, std::string token)
+                           const Endpoint &peer, std::string token, bool websocket)
 {
     claimed_.fetch_add (1);
     // Hand it to the node thread, which owns the circuit tables.  The
@@ -975,12 +1122,14 @@ void MultinetServer::take (Socket conn, std::unique_ptr<tls::Session> s,
     std::string desc = peer.str ();
     if (node ())
         node ()->add_work (std::make_unique<CallbackWork> (
-            [this, sp, ss, desc, token] { accepted (sp, ss, desc, token); }));
+            [this, sp, ss, desc, token, websocket] {
+                accepted (sp, ss, desc, token, websocket);
+            }));
 }
 
 bool MultinetServer::adopt (Socket &conn, std::unique_ptr<tls::Session> &s,
                             const Endpoint &peer, const std::string &token,
-                            std::string &why)
+                            std::string &why, bool websocket)
 {
     if (stopping_.load ()) { why = "not taking callers now"; return false; }
     if (!allowed (peer)) {
@@ -997,7 +1146,7 @@ bool MultinetServer::adopt (Socket &conn, std::unique_ptr<tls::Session> &s,
         return false;
     }
     conn.set_nodelay ();
-    take (std::move (conn), std::move (s), peer, token);
+    take (std::move (conn), std::move (s), peer, token, websocket);
     return true;
 }
 
@@ -1014,12 +1163,17 @@ std::string MultinetServer::next_name () const
 
 void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
                                const std::shared_ptr<std::unique_ptr<tls::Session>> &s,
-                               const std::string &peer, const std::string &token)
+                               const std::string &peer, const std::string &token,
+                               bool websocket)
 {
-    // A TLS caller is told why it is turned away.
-    auto refuse = [&] (const std::string &why) {
-        if (*s) (*s)->write_all ("NO " + why + "\n", 1000);
+    // A TLS or WebSocket caller is answered: OK, or why it is turned away.
+    auto answer = [&] (const std::string &line, int ms) {
+        if (!websocket) return *s && (*s)->write_all (line, ms);
+        const Bytes f = ws::frame (ws::text, line, false);
+        if (*s) return (*s)->write_all (std::string (f.begin (), f.end ()), ms);
+        return send_all (conn->fd (), f, ms);
     };
+    auto refuse = [&] (const std::string &why) { answer ("NO " + why + "\n", 1000); };
     // Accepted just before the server was stopped (its line removed, or
     // the node stopping): there is no server to make a circuit for now.
     if (stopping_.load ()) {
@@ -1049,7 +1203,7 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
 
     // A TLS caller's token says whose it is, and so which nodes it may be.
     std::optional<Admission> adm;
-    if (*s) {
+    if (*s || websocket) {
         Admission a;
         if (!node () || !node ()->admit_token (token, a)) {
             DN_INFO ("Multinet server {} refused connection from {}: token "
@@ -1059,7 +1213,7 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
             return;
         }
         // Before the circuit's thread starts: one thread at a time.
-        if (!(*s)->write_all ("OK\n", 2000)) {
+        if (!answer ("OK\n", 2000)) {
             claimed_.fetch_sub (1);
             return;
         }
@@ -1069,7 +1223,7 @@ void MultinetServer::accepted (const std::shared_ptr<Socket> &conn,
     std::string name = next_name ();
     auto dl = std::make_unique<AcceptedMultinet> (
         dll, name, dev_, std::move (*conn), peer,
-        [this] (const std::string &n) { retire (n); }, std::move (*s));
+        [this] (const std::string &n) { retire (n); }, std::move (*s), websocket);
     dl->set_admission (adm);
     Datalink *raw = dl.get ();
     dll->add_circuit (std::move (dl));

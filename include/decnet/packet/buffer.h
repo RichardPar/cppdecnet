@@ -69,8 +69,11 @@ public:
     std::uint64_t uint (std::size_t n)
     {
         need (n);
+        // A field wider than 8 bytes (a NICE value may say 31) is read
+        // whole, but only its low 64 bits are kept: shifting further is
+        // undefined.
         std::uint64_t v = 0;
-        for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t i = 0; i < n && i < 8; ++i)
             v |= static_cast<std::uint64_t> (buf_[pos_ + i]) << (8 * i);
         pos_ += n;
         return v;
@@ -92,7 +95,7 @@ public:
     {
         if (remaining () < n) return 0;
         std::uint64_t v = 0;
-        for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t i = 0; i < n && i < 8; ++i)
             v |= static_cast<std::uint64_t> (buf_[pos_ + i]) << (8 * i);
         return v;
     }

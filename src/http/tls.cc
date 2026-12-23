@@ -23,7 +23,8 @@ private:
 class TlsStream : public Stream {
 public:
     explicit TlsStream (std::unique_ptr<tls::Session> s) : s_ (std::move (s)) {}
-    ~TlsStream () override { s_->shutdown (); }
+    ~TlsStream () override { if (s_) s_->shutdown (); }
+    std::unique_ptr<tls::Session> release () override { return std::move (s_); }
     long read (char *buf, std::size_t len) override
     {
         long n = s_->read (buf, len);

@@ -289,6 +289,9 @@ bool on_home_network (const std::string &client,
 // not an address.
 std::string client_address (const std::string &peer, const std::string &cf_ip);
 
+// Is peer (as Endpoint::str gives it) this host's loopback?
+bool from_loopback (const std::string &peer);
+
 }   // namespace decnet::http
 
 #endif  // DECNET_HTTP_AUTH_H

@@ -65,10 +65,13 @@ public:
                                             const std::string &key,
                                             std::vector<std::string> alpn,
                                             std::string &why);
-    // A client context offering alpn.  It does not check the server's
-    // certificate chain: the caller checks its key fingerprint.
+    // A client context offering alpn.  Unless verify, it does not check
+    // the server's certificate chain: the caller checks its key
+    // fingerprint.  With verify the chain must lead to one of this system's
+    // trusted authorities, as for a web site, and Session::verify_host
+    // names who it must be for.
     static std::unique_ptr<Context> client (const std::string &alpn,
-                                            std::string &why);
+                                            std::string &why, bool verify = false);
 
     void *raw () const noexcept { return ctx_; }
 
@@ -111,6 +114,11 @@ public:
     // error, the end, or timeout_ms passing.  A line is read a byte at a
     // time, so nothing after it is taken from the connection.
     bool write_all (const std::string &s, int timeout_ms);
+    // Read exactly n bytes, the same way.
+    bool read_exact (void *buf, std::size_t n, int timeout_ms);
+    // Before the handshake, on a client of a verifying context: the
+    // certificate must be for host, a name or an address.
+    void verify_host (const std::string &host);
     bool read_line (std::string &line, int timeout_ms, std::size_t max = 512);
 
     // The peer certificate's key fingerprint, or empty if it sent none.
