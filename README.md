@@ -102,6 +102,8 @@ Then the **setup wizard** asks what the node is to be:
 - **Endnode on this LAN.** One computer on the DECnet already on its wired
   Ethernet.
 
+![The setup wizard](doc/images/web-setup-wizard.png)
+
 Each asks for the node's address and name. The answers go in
 `/var/lib/decnet/setup.conf`, and decnetd restarts on them. That file is
 read only while the main file has no `routing` line; delete it and
@@ -286,15 +288,16 @@ circuit hub Multinet hub.example.org:443:connect --tls --tls-peer SHA256:26fc...
 
 `samples/tls-client.conf` is a complete calling node. When a token is
 made, the hub's page shows that whole line, token included, once: copy it
-into the calling node's Circuits page (**Paste a line**) or its
-configuration file. Make one on the hub's **Config**, **Circuits** page:
+into the calling node's **Settings**, **Connections** page (**Connect to
+another cppdecnet node**) or its configuration file. Make one on the
+hub's **Settings**, **Connections** page:
 **Incoming connection** asks whose node is calling (your own, or an account
 you look after), and turns the server line on if there is none. A new
 account comes with one, too.
 
 - **The hub proves who it is** with its key. `--tls-peer` is the SHA-256
   of the hub's public key: the hub logs it at start (`tls: this node's
-  key fingerprint is ...`), shows it on its Circuits page, and
+  key fingerprint is ...`), shows it on its Connections page, and
   `decnetd --tls-fingerprint <config>` prints it. The key is the one the
   HTTPS pages use, so a certificate renewed with the same key keeps the
   same fingerprint. A caller that finds a different key logs both and
@@ -346,7 +349,7 @@ circuit hub Multinet decnet.example.org:443:connect --tls --websocket --token 3f
   HTTPS port.
 - **The token** goes in a `DECnet-Token` header; the answer, `OK` or
   `NO why`, is the same as over plain TLS, and so are the checks.
-- **The line to paste.** Open the hub's Circuits page by the tunnel's name
+- **The line to paste.** Open the hub's Connections page by the tunnel's name
   and **Create connection line** makes the `--websocket` line for that
   name. By its own address it makes the direct `--tls-peer` line.
 - **Cloudflare's 100 MB limit** is on one request's body. Each Multinet
@@ -553,7 +556,7 @@ comments.
 `,closed` after a range keeps that region off the list offered to people
 joining, as the sample does for the backbone and the unallocated areas.
 
-**Asking people for their region.** On the **Accounts** tab, make a
+**Asking people for their region.** On the **Accounts** page, make a
 **New invite** for a user with the allocation left empty and **Country or
 region** at "asked when they join". **Addresses** says how many they get,
 10 unless changed. Whoever opens the invite is asked "What region are you
@@ -610,7 +613,7 @@ routing 29.150 --type l2router
 `/areas` lists every region of the file, with whether it can be reached
 and how many neighbours are in it.
 
-The names also show beside area numbers, on `/areas`, the **Accounts** tab
+The names also show beside area numbers, on `/areas`, the **Accounts** page
 and an invite's page. The file does not limit which addresses nodes use.
 Changes to it are picked up without a restart. A line that is wrong is
 left out, and shown in the log and to system accounts on the Accounts
@@ -659,12 +662,17 @@ as most certificate authorities issue it. The key must be readable by
 the user decnetd runs as, and by nobody else.
 
 `--https-port 0` turns HTTPS off, and with it the sign-in: the pages are
-then served to anyone over plain HTTP, read only, with no **Config** tab.
+then served to anyone over plain HTTP, read only, with no **Settings** tab.
 That is also the only way to have pages on a decnetd built without
 OpenSSL; with HTTPS asked for and not working, the pages are not served
 at all.
 
 ![The overview page](doc/images/web-overview.png)
+
+The tabs are **Overview**, **Network** (the entity pages below, each a
+choice in the row under it), **Files**, and, when signed in over HTTPS,
+**Settings**. Your name at the top right opens a menu: **Accounts** (system
+accounts and zone admins), **Your password** and **Sign out**.
 
 | Page | Contents |
 |---|---|
@@ -721,7 +729,7 @@ still not kept and why.
 
 ### Web configuration
 
-With HTTPS (the default), the pages gain a **Config** tab that changes the
+With HTTPS (the default), the pages gain a **Settings** tab that changes the
 running node and keeps the changes:
 
 ```
@@ -729,26 +737,27 @@ http --http-port 8102 --https-port 8443 [--state /var/lib/decnet]
      [--write-config] [--cert FILE --key FILE] [--setup-from 192.168.10.0/24]
 ```
 
-![The configuration overview](doc/images/web-config.png)
+![Settings, General](doc/images/web-config.png)
 
 **What it can change:**
 
 | Page | Changes | Takes effect |
 |---|---|---|
-| Nodes | set or remove a node's name (zone admins and users: inside their allocation) | at once |
-| Circuits | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP; **Incoming connection** makes the line for another node to call this one by Multinet over TLS (anyone, for their own account) | at once |
-| Shares | add or remove users of a file share that has a users file | at the next connection |
+| General | where changes are kept, what waits for a restart, and **Restart decnetd** | |
+| Node names | set or remove a node's name (zone admins and users: inside their allocation) | at once |
+| Connections | add or remove a circuit: Multinet (connect, listen, UDP, `:server`), Ethernet (`udp:`, `tap:`, `pcap:`, with `--mop`), DDCMP; **Incoming connection** makes the line for another node to call this one by Multinet over TLS (anyone, for their own account) | at once |
+| File shares (**Files**, **Manage**) | add or remove users of a file share that has a users file | at the next connection |
 | DECDHCP | make and revoke tokens for nodes asking for an address, each with its own pool (built with `DECDHCP=yes`, and a `dhcp --pool` line); see [DECDHCP](#decdhcp-handing-out-addresses) | at once |
-| MOP | MOP AUTOCONFIG: on or off, the address range and lease length, and the leases given, with **Release** (built with `MOPAUTO=yes`); see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) | at once |
-| Accounts (its own tab) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
-| Your password (click your name in the header, or **Change your password** on the Accounts tab) | your own password | at once |
+| Boot (MOP) | MOP AUTOCONFIG: on or off, the address range and lease length, and the leases given, with **Release** (built with `MOPAUTO=yes`); see [MOP AUTOCONFIG](#mop-autoconfig-addresses-by-mop-load) | at once |
+| Accounts (in the menu under your name) | web accounts, their roles and allocations, and invites to make them (system accounts; zone admins for the users in their areas) | at once |
+| Your password (in the menu under your name) | your own password | at once |
 
 Changes apply to the running node as they are made, and only the circuit
 being added or removed is touched: the others carry on.
 Removing a Multinet server line closes the connections it accepted.
 
 The one change that still needs a restart is this node's own name. It is
-listed on the overview, with a **Restart decnetd** button. decnetd stops
+listed on **Settings**, **General**, with a **Restart decnetd** button. decnetd stops
 the node cleanly and starts itself again in place, as the same process.
 If it cannot (on a system other than Linux), it exits with status 75,
 so a service manager that restarts it on failure (as the installer's
@@ -756,7 +765,7 @@ unit does) starts it again.
 
 ![Adding and removing circuits](doc/images/web-config-circuits.png)
 
-**Adding a connection.** The Circuits page asks what you want to connect,
+**Adding a connection.** The Connections page asks what you want to connect,
 then only what that needs, and names the circuit itself:
 
 - **another cppdecnet node, over the internet**: paste the line its owner
@@ -843,14 +852,14 @@ certificate the first time.
   name needs a system account. Everyone may see every page, monitoring
   and configuration; the allocation only limits what they may change.
   The last system account cannot be removed or demoted.
-- **Accounts.** System accounts and zone admins have an **Accounts** tab
-  (`/accounts`). It is laid out as addresses are: the system accounts,
+- **Accounts.** System accounts and zone admins have an **Accounts** page
+  (`/accounts`), in the menu under their name. It is laid out as addresses are: the system accounts,
   then a card for each area with its zone admins and its users in
   address order. Each row's **Manage** opens its changes: role and
   allocation, a new password, and removing it. A zone admin sees only
   its own areas. An account name is up to 16 letters, digits, `$` or
   `_`, and a password 8 or more characters.
-- **Creating an account yourself.** **New account** on the Accounts tab
+- **Creating an account yourself.** **New account** on the Accounts page
   (system accounts) makes a system account, zone admin or user at once,
   with the name and password you type. **Or create the user now**, at the
   foot of each area, does the same for a user there, and zone admins have
@@ -864,13 +873,13 @@ certificate the first time.
   invited them; they choose the name (yours is filled in) and a
   password, and are signed in with that role and allocation, their
   Multinet token and circuit line on the page. **New invite** at the top
-  of the Accounts tab (system accounts) makes an invite for any role;
+  of the Accounts page (system accounts) makes an invite for any role;
   **Invite a user in area N** at the foot of each area (system accounts,
   and that area's zone admins) makes one for a user, the area filled in.
   A zone admin may invite only users, in its own areas.
   - An invite works once, until it expires: **Expires after** on the form
     chooses 1 hour, 1 day, 3 days, 7 days (the default) or 30 days, and
-    the note under the link says when. **Invites** on the Accounts tab
+    the note under the link says when. **Invites** on the Accounts page
     lists those waiting, by the code's first four characters, with when
     each expires and **Cancel**.
   - A user invite's ranges are held for it: no account or other invite
@@ -882,11 +891,11 @@ certificate the first time.
     codes are held back as failed logins are.
 - **Removing and passwords.** Removing an
   account, or setting a new password for someone else, ends their
-  sessions at once. Everyone can change their own password: click your
-  name in the header.
+  sessions at once. Everyone can change their own password: **Your
+  password**, in the menu under their name.
 - **Tokens.** Every account has a token, for a node of its to connect by
   Multinet over TLS (see Circuits). It is shown once, when the account
-  is made, when **Incoming connection** on the Circuits page makes a line,
+  is made, when **Incoming connection** on the Connections page makes a line,
   or with **New token** under **Manage**. Afterwards only its first four characters are shown;
   `web-users` keeps only those and its SHA-256. A new token stops the old
   one at once, though a circuit already up stays up. Accounts from before the three roles carry on:
@@ -1307,7 +1316,7 @@ http --http-port 8102 --https-port 8443 --write-config
 An address counts as free if no node has its name, it is not reachable,
 and no token has given it out.
 
-**Tokens.** On the **DECDHCP** page of the Config tab, an admin makes a
+**Tokens.** On the **DECDHCP** page of the Settings tab, an admin makes a
 token for each person setting up nodes, such as `4-9F3A6C21B0D4E8F2`.
 
 - **A name.** The admin types the name of the person the token and its
@@ -1510,7 +1519,7 @@ CPPNOD gave them in testing; only the name, addresses, token and
 hardware address are made up.
 
 **1. On CPPNOD: a token for Alice.** Log in as an admin, go to
-**Config**, then **DECDHCP**, and make a token with name `Alice`, first
+**Settings**, then **DECDHCP**, and make a token with name `Alice`, first
 address `29.152` and last address `29.154`. The page opens Alice's pool:
 her token, and the line for each kind of system, filled in. The log
 records it, without the secret:
@@ -1835,7 +1844,7 @@ your Linux login name.
 
 **Users added on the web.** With the
 [web configuration](#web-configuration), a system account can add users to a share
-on the **Shares** page of the Config tab: a name, a password, a directory
+on the **Files** tab, under **Manage**: a name, a password, a directory
 inside the share, and read only or read and write. They apply at the next
 connection, with no restart.
 

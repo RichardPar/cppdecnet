@@ -2687,7 +2687,7 @@ Response Server::config_post (const Request &req, Session *s)
             if (error.empty ()) error = live_->add_circuit (line);
             if (error.empty ())
                 note = live_->pending ().empty () ? "Circuit added."
-                     : "Circuit added.  Restart decnetd to finish: the button is on the Overview page.";
+                     : "Circuit added.  Restart decnetd to finish: the button is under Settings, General.";
         } else if (action == "remove") {
             error = live_->remove_circuit (req.form ("name"));
             if (error.empty ()) note = "Circuit " + req.form ("name") + " removed.";
