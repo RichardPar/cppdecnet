@@ -1,5 +1,6 @@
 // src/http/server.cc -- the monitoring pages.  Port of http.py and html.py.
 
+#include <cctype>
 #include "decnet/http/server.h"
 #include "decnet/http/auth.h"
 #include "decnet/http/tls.h"
@@ -101,12 +102,11 @@ std::pair<std::string, std::string> split_at (const std::string &s, char c)
 // suit the browser.
 const char *style = R"(
 :root {
-  --bg: #f4f6fa; --panel: #ffffff; --ink: #1c2433; --muted: #6b7486;
-  --line: #e3e7ef; --head: #f7f9fc; --accent: #2f6fde; --accent-ink: #ffffff;
+  --bg: #f7f8fb; --panel: #ffffff; --ink: #1c2433; --muted: #6b7486;
+  --line: #e8ebf1; --head: #fafbfd; --accent: #2f6fde; --accent-ink: #ffffff;
   --ok: #1f9d55; --ok-bg: #e5f6ec; --warn: #b7791f; --warn-bg: #fdf3e1;
   --off: #8a93a5; --off-bg: #eef0f4; --bad: #c53030; --bad-bg: #fde8e8;
-  --bar1: #14213d; --bar2: #23407a;
-  --shadow: 0 1px 2px rgba(20,33,61,.06), 0 4px 14px rgba(20,33,61,.06);
+    --shadow: 0 1px 2px rgba(20,33,61,.04);
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas,
           "DejaVu Sans Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
@@ -118,8 +118,7 @@ const char *style = R"(
     --line: #263042; --head: #1c2433; --accent: #5b8ff9; --accent-ink: #0f141c;
     --ok: #48c78e; --ok-bg: #143326; --warn: #e9b85a; --warn-bg: #3a2d12;
     --off: #8d97aa; --off-bg: #222b3a; --bad: #f07178; --bad-bg: #3b1b1f;
-    --bar1: #0b1220; --bar2: #18284a;
-    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 18px rgba(0,0,0,.25);
+    --shadow: none;
   }
 }
 * { box-sizing: border-box; }
@@ -129,53 +128,69 @@ body { margin: 0; font: 15px/1.45 var(--sans); color: var(--ink);
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-header.bar { background: linear-gradient(120deg, var(--bar1), var(--bar2));
-             color: #fff; padding: 18px 28px 0; }
-.brand { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.logo { width: 40px; height: 40px; flex: none; display: block; }
-.brand a { color: #fff; }
-.brand a.name { display: flex; flex-direction: column; line-height: 1.1; }
+header.bar { background: var(--panel); color: var(--ink); padding: 14px 28px 0;
+             border-bottom: 1px solid var(--line); position: sticky; top: 0;
+             z-index: 5; }
+.brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.logo { width: 32px; height: 32px; flex: none; display: block; }
+.brand a { color: var(--ink); }
+.brand a.name { display: flex; align-items: baseline; gap: 8px; }
 .brand a.name:hover { text-decoration: none; }
-.brand .net { font-size: 12px; font-weight: 650; letter-spacing: 1.2px;
-              opacity: .7; margin-bottom: 2px; }
-.brand .name b { font-size: 20px; font-weight: 650; letter-spacing: .3px; }
-.brand .addr { font: 13px var(--mono); padding: 2px 8px; border-radius: 999px;
-               background: rgba(255,255,255,.14); }
-.brand .soft { margin-left: auto; font-size: 12.5px; opacity: .7; }
-.brand .user { display: flex; align-items: center; gap: 10px; font-size: 13px; }
-.brand .user .acct { font-weight: 600; }
-.brand .user a.acct:hover { text-decoration: underline; }
-.brand .user .role { opacity: .7; font-size: 12px; }
-.brand .user button { font: 600 12.5px var(--sans); color: #fff; cursor: pointer;
-                      background: rgba(255,255,255,.12); border: 0;
-                      border-radius: 8px; padding: 6px 12px; }
-.brand .user button:hover { background: rgba(255,255,255,.22); }
-nav.tabs { display: flex; gap: 2px; margin-top: 16px; overflow-x: auto; }
-nav.tabs a { color: rgba(255,255,255,.75); padding: 9px 14px 11px;
-             border-radius: 9px 9px 0 0; font-weight: 550; font-size: 14px;
-             white-space: nowrap; }
-nav.tabs a:hover { color: #fff; background: rgba(255,255,255,.08);
-                   text-decoration: none; }
-nav.tabs a.on { color: var(--ink); background: var(--bg); }
+.brand .net { font-size: 12px; font-weight: 600; letter-spacing: 1px;
+              color: var(--muted); }
+.brand .name b { font-size: 17px; font-weight: 650; }
+.brand .addr { font: 12.5px var(--mono); padding: 2px 9px; border-radius: 999px;
+               background: var(--off-bg); color: var(--muted); }
+.brand .soft { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+details.user { margin: 0 0 0 auto; position: relative; }
+.brand .soft + details.user { margin-left: 0; }
+details.user > summary { display: flex; align-items: center; gap: 8px; cursor: pointer;
+                         list-style: none; padding: 3px 8px 3px 3px;
+                         border-radius: 999px; font-size: 13.5px; font-weight: 600; }
+details.user > summary::-webkit-details-marker { display: none; }
+details.user > summary:hover, details.user[open] > summary { background: var(--off-bg); }
+.avatar { width: 28px; height: 28px; border-radius: 50%; display: grid;
+          place-items: center; background: var(--accent); color: var(--accent-ink);
+          font-size: 13px; font-weight: 650; }
+details.user .menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px;
+                     background: var(--panel); border: 1px solid var(--line);
+                     border-radius: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.16);
+                     padding: 6px; z-index: 10; }
+.menu .who { padding: 8px 10px 10px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.menu .who b { display: block; font-size: 14px; }
+.menu .who span { color: var(--muted); font-size: 12px; }
+.menu a, .menu button { display: block; width: 100%; text-align: left; padding: 8px 10px;
+                        border-radius: 8px; color: var(--ink); font: 14px var(--sans);
+                        background: none; border: 0; cursor: pointer; }
+.menu a:hover, .menu button:hover { background: var(--off-bg); text-decoration: none; }
+.menu form { margin: 0; }
+nav.tabs { display: flex; gap: 22px; margin-top: 10px; overflow-x: auto;
+           scrollbar-width: none; }
+nav.tabs::-webkit-scrollbar { display: none; }
+nav.tabs a { color: var(--muted); padding: 8px 0 10px; font-weight: 550;
+             font-size: 14px; white-space: nowrap;
+             border-bottom: 2px solid transparent; margin-bottom: -1px; }
+nav.tabs a:hover { color: var(--ink); text-decoration: none; }
+nav.tabs a.on { color: var(--accent); border-bottom-color: var(--accent); }
 
-main { max-width: 1240px; margin: 0 auto; padding: 22px 28px 48px; }
-h1 { font-size: 22px; font-weight: 650; margin: 4px 0 16px; }
+main { max-width: 1200px; margin: 0 auto; padding: 28px 28px 56px; }
+h1 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; margin: 4px 0 18px; }
 .toolbar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
            margin-bottom: 18px; }
 .toolbar h1 { margin: 0; }
-.seg { display: inline-flex; background: var(--panel); border-radius: 10px;
-       padding: 3px; box-shadow: var(--shadow); margin-left: auto; }
+.seg { display: inline-flex; background: var(--off-bg); border-radius: 10px;
+       padding: 3px; margin-left: auto; }
 .seg a { padding: 6px 12px; border-radius: 8px; color: var(--muted);
          font-size: 13.5px; font-weight: 550; }
 .seg a:hover { color: var(--ink); text-decoration: none; }
-.seg a.on { background: var(--accent); color: var(--accent-ink); }
+.seg a.on { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
 
 .grid { display: grid; gap: 16px;
         grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
-.card { background: var(--panel); border-radius: 12px; box-shadow: var(--shadow);
+.card { background: var(--panel); border-radius: 14px; box-shadow: var(--shadow);
         overflow: hidden; border: 1px solid var(--line); }
-.card-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px;
-             border-bottom: 1px solid var(--line); background: var(--head); }
+.card-head { display: flex; align-items: center; gap: 8px; padding: 13px 16px 11px;
+             border-bottom: 1px solid var(--line); }
 h2.entity { margin: 0; font-size: 15.5px; font-weight: 650; margin-right: auto;
             font-family: var(--mono); }
 h2.entity .kind { font: 500 11px var(--sans); text-transform: uppercase;
@@ -194,7 +209,7 @@ h2.entity .kind { font: 500 11px var(--sans); text-transform: uppercase;
 .badge.bad  { color: var(--bad);  background: var(--bad-bg); }
 
 table { border-collapse: collapse; width: 100%; }
-td, th { padding: 7px 16px; text-align: left; vertical-align: top;
+td, th { padding: 8px 16px; text-align: left; vertical-align: top;
          border-bottom: 1px solid var(--line); }
 tr:last-child td, tr:last-child th { border-bottom: 0; }
 th { font-weight: 500; color: var(--muted); width: 46%; font-size: 13.5px; }
@@ -216,8 +231,8 @@ a.button:hover { filter: brightness(1.08); text-decoration: none; }
 .hero { display: grid; gap: 16px; margin-bottom: 26px;
         grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
 .hero .card table th { width: 34%; }
-.section { font-size: 13px; font-weight: 650; text-transform: uppercase;
-           letter-spacing: .9px; color: var(--muted); margin: 26px 0 12px; }
+.section { font-size: 12px; font-weight: 650; text-transform: uppercase;
+           letter-spacing: .9px; color: var(--muted); margin: 30px 0 12px; }
 .tiles { display: grid; gap: 14px;
          grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
 a.tile { display: block; padding: 16px 18px; border-radius: 12px;
@@ -232,11 +247,12 @@ table.status td:first-child { font-weight: 600; white-space: nowrap; }
 table.status td:nth-child(2) { white-space: nowrap; }
 table.status th { width: auto; }
 @media (max-width: 640px) {
-  header.bar { padding: 14px 16px 0; }
+  header.bar { padding: 12px 16px 0; position: static; }
+  nav.tabs { gap: 16px; }
   main { padding: 18px 14px 36px; }
   .grid { grid-template-columns: 1fr; }
   .brand .soft { display: none; }
-  .brand .user { margin-left: auto; }
+  details.user .acct { display: none; }
   td, th { padding: 7px 12px; }
   .seg { margin-left: 0; }
 }
@@ -337,7 +353,7 @@ button.btn.small { padding: 5px 10px; font-size: 12.5px; }
          font-weight: 550; }
 .flash.ok { background: var(--ok-bg); color: var(--ok); }
 .flash.bad { background: var(--bad-bg); color: var(--bad); }
-.seg.sub { margin: 0 0 16px; }
+.seg.sub { margin: 0 0 16px; display: flex; width: max-content; max-width: 100%; overflow-x: auto; }
 .toolbar .counts { color: var(--muted); font-size: 13.5px; }
 .card-foot { padding: 12px 16px 14px; border-top: 1px solid var(--line);
              background: var(--head); }
@@ -354,7 +370,8 @@ details.choice > summary { cursor: pointer; padding: 12px 0; list-style: none;
 details.choice > summary::-webkit-details-marker { display: none; }
 details.choice > summary::before { content: "\25b8"; color: var(--accent); }
 details.choice[open] > summary::before { content: "\25be"; }
-details.choice > summary span { color: var(--muted); font-size: 13px; }
+details.choice > summary { gap: 2px 8px; align-items: baseline; }
+details.choice > summary span { color: var(--muted); font-size: 13px; flex-basis: 100%; padding-left: 20px; }
 details.choice > summary:hover b { color: var(--accent); }
 details.choice form { padding: 2px 0 4px 20px; }
 details.choice p.none { padding: 6px 0 14px 20px; }
@@ -414,12 +431,10 @@ std::string breaks (const std::string &s)
 // here, not fetched, as everything on these pages is.
 const char *logo_svg =
     "<svg class=\"logo\" viewBox=\"0 0 40 40\" aria-hidden=\"true\">"
-    "<rect x=\"1\" y=\"1\" width=\"38\" height=\"38\" rx=\"10\" "
-    "fill=\"#ffffff\" fill-opacity=\".12\" stroke=\"#ffffff\" "
-    "stroke-opacity=\".28\"/>"
+    "<rect width=\"40\" height=\"40\" rx=\"10\" fill=\"#2f6fde\"/>"
     "<path d=\"M14 10h6.5a10 10 0 0 1 0 20H14z\" fill=\"none\" "
     "stroke=\"#ffffff\" stroke-width=\"3.2\" stroke-linejoin=\"round\"/>"
-    "<path d=\"M8.5 20h11\" stroke=\"#7fb2ff\" stroke-width=\"3.2\" "
+    "<path d=\"M8.5 20h11\" stroke=\"#bcd6ff\" stroke-width=\"3.2\" "
     "stroke-linecap=\"round\"/></svg>";
 
 // The same mark as the browser tab icon, as a data: URL.
@@ -453,50 +468,55 @@ std::string header (const std::string &brand, const std::string &addr,
         h += "</span>";
     }
     if (who) {
-        // A post, with the session's form token: a link elsewhere cannot
+        // The account: a small avatar and the name, opening a menu of what
+        // belongs to it.  No script: a details element.  Sign out is a
+        // post with the session's form token, so a link elsewhere cannot
         // sign anyone out.
-        h += "<form class=\"user\" method=\"post\" action=\"/logout\">"
-             "<a class=\"acct\" href=\"/config/password\" title=\"Change your password\">";
+        std::string initial = who->user.empty () ? std::string ("?")
+                            : std::string (1, static_cast<char> (
+                                  std::toupper (static_cast<unsigned char> (who->user[0]))));
+        h += "<details class=\"user\"><summary><span class=\"avatar\">";
+        h += escape (initial);
+        h += "</span><span class=\"acct\">";
         h += escape (who->user);
-        h += "</a><span class=\"role\">";
+        h += "</span></summary><div class=\"menu\"><div class=\"who\"><b>";
+        h += escape (who->user);
+        h += "</b><span>";
         h += role_title (who->role);
         if (!who->allocation.empty ()) {
             h += " \xc2\xb7 ";
             h += escape (who->allocation);
         }
-        h += "</span><input type=\"hidden\" name=\"csrf\" value=\"";
+        h += "</span></div>";
+        if (who->role >= Role::zone) h += "<a href=\"/accounts\">Accounts</a>";
+        h += "<a href=\"/config/password\">Your password</a>"
+             "<form method=\"post\" action=\"/logout\"><input type=\"hidden\" "
+             "name=\"csrf\" value=\"";
         h += escape (who->csrf);
         h += "\"><input type=\"hidden\" name=\"action\" value=\"logout\">"
-             "<button>Sign out</button></form>";
+             "<button>Sign out</button></form></div></details>";
     }
     h += "</div>\n";
     if (!nav) return h + "</header>\n";
-    h += "<nav class=\"tabs\"><a href=\"/\"";
-    if (active && !*active) h += " class=\"on\"";
-    h += ">Overview</a>";
-    for (const PageDef &d : pages) {
-        h += "<a href=\"/";
-        h += d.slug;
-        h += "\"";
-        if (active && std::strcmp (active, d.slug) == 0) h += " class=\"on\"";
-        h += ">";
-        h += d.title;
+    // Few tabs: the entity pages are one "Network" tab, with their own
+    // row of choices under the title (see entity_page).
+    auto tab = [&] (const char *href, const char *label, bool on) {
+        h += "<a href=\"";
+        h += href;
+        h += on ? "\" class=\"on\">" : "\">";
+        h += label;
         h += "</a>";
-    }
-    h += "<a href=\"/files\"";
-    if (active && std::strcmp (active, "files") == 0) h += " class=\"on\"";
-    h += ">Files</a>";
-    // Accounts: for those who look after some, a tab of its own.
-    if (config_tab && who && who->role >= Role::zone) {
-        h += "<a href=\"/accounts\"";
-        if (active && std::strcmp (active, "accounts") == 0) h += " class=\"on\"";
-        h += ">Accounts</a>";
-    }
-    if (config_tab) {
-        h += "<a href=\"/config\"";
-        if (active && std::strcmp (active, "config") == 0) h += " class=\"on\"";
-        h += ">Config</a>";
-    }
+    };
+    bool network = false;
+    if (active)
+        for (const PageDef &d : pages)
+            if (std::strcmp (active, d.slug) == 0) network = true;
+    h += "<nav class=\"tabs\">";
+    tab ("/", "Overview", active && !*active);
+    tab ("/circuits", "Network", network);
+    tab ("/files", "Files", active && std::strcmp (active, "files") == 0);
+    if (config_tab)
+        tab ("/config", "Settings", active && std::strcmp (active, "config") == 0);
     h += "</nav></header>\n";
     return h;
 }
@@ -562,6 +582,15 @@ std::string site_head (const Node *n, const char *active, bool nav,
     return header (n->name (), n->nicenode ().id.str (),
                    n->software_identification (), active,
                    n->config ().web_config (), nav, who);
+}
+
+std::string files_nav (bool manage_active, bool can_manage)
+{
+    if (!can_manage) return std::string ();
+    return std::string ("<div class=\"seg sub\"><a href=\"/files\"")
+         + (manage_active ? ">" : " class=\"on\">") + "Shared</a>"
+           "<a href=\"/config/shares\""
+         + (manage_active ? " class=\"on\">" : ">") + "Manage</a></div>\n";
 }
 
 // A page that is only a message, for errors.
@@ -1334,15 +1363,6 @@ Response Server::serve (const Request &req)
 
 std::string Server::index_page (const Session *who) const
 {
-    static const char *const blurbs[] = {
-        "Names, reachability and routes",
-        "Routing circuits and their neighbours",
-        "Data links and their traffic",
-        "Areas and how to reach them",
-        "Configurator and other modules",
-        "Event sinks and filters",
-    };
-
     std::string b = "<h1>Overview</h1>\n<div class=\"hero\">\n";
     b += "<div class=\"card\"><div class=\"card-head\"><h2 class=\"entity\">"
          "<span class=\"kind\">Executor</span>";
@@ -1411,20 +1431,6 @@ std::string Server::index_page (const Session *who) const
     }
     b += "</div>\n</div>\n";
 
-    b += "<div class=\"section\">Entities</div>\n<div class=\"tiles\">\n";
-    std::size_t i = 0;
-    for (const PageDef &pd : pages) {
-        b += "<a class=\"tile\" href=\"/";
-        b += pd.slug;
-        b += "\"><b>";
-        b += pd.title;
-        b += "</b><span>";
-        b += blurbs[i++];
-        b += "</span></a>\n";
-    }
-    b += "<a class=\"tile\" href=\"/files\"><b>Files</b><span>Shared "
-         "directories and who may use them</span></a>\n";
-    b += "</div>\n";
     return page (node_ ? node_->name () + " \xc2\xb7 Overview" : "DECnet",
                  site_head (node_, "", true, who), b);
 }
@@ -1441,7 +1447,18 @@ std::string Server::entity_page (std::uint8_t kind, unsigned info,
     const std::string nav = site_head (node_, pd->slug, true, who);
     const std::string title = (node_ ? node_->name () + " \xc2\xb7 " : std::string ())
                             + pd->title;
-    std::string toolbar = "<div class=\"toolbar\"><h1>";
+    // The entities, one row: what "Network" holds.
+    std::string toolbar = "<div class=\"seg sub\">";
+    for (const PageDef &d : pages) {
+        toolbar += "<a href=\"/";
+        toolbar += d.slug;
+        toolbar += "\"";
+        if (&d == pd) toolbar += " class=\"on\"";
+        toolbar += ">";
+        toolbar += d.title;
+        toolbar += "</a>";
+    }
+    toolbar += "</div>\n<div class=\"toolbar\"><h1>";
     toolbar += pd->title;
     toolbar += "</h1><div class=\"seg\">";
     for (const InfoDef &i : infos) {
@@ -1656,7 +1673,8 @@ std::string Server::files_page (const Session *who) const
     const std::string head = site_head (node_, "files", true, who);
     const std::string title = (node_ ? node_->name () + " \xc2\xb7 " : std::string ())
                             + "Files";
-    std::string b = "<div class=\"toolbar\"><h1>File access</h1></div>\n";
+    std::string b = "<div class=\"toolbar\"><h1>Files</h1></div>\n"
+                  + files_nav (false, who != nullptr);
     if (!node_) return page (title, head, b + "<p class=\"none\">no node</p>");
 
     std::vector<FalSetup> fals;

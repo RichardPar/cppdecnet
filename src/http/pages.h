@@ -33,6 +33,9 @@ std::string page (const std::string &title, const std::string &head,
 std::string site_head (const Node *n, const char *active, bool nav = true,
                        const Session *who = nullptr);
 
+// The row under Files: what is shared, and (when signed in) managing it.
+std::string files_nav (bool manage_active, bool can_manage);
+
 // A page that is only a message.
 std::string message_page (const std::string &title, const std::string &text,
                           const std::string &head = std::string ());

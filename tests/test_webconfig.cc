@@ -460,7 +460,8 @@ DN_TEST (web, every_page_needs_a_sign_in)
     for (const char *where : { "/", "/nodes", "/files", "/config", "/nosuchthing" }) {
         std::string body = s.serve (req ("GET", where, {}, boss)).body;
         DN_ASSERT (contains (body, "action=\"/logout\""));
-        DN_ASSERT (contains (body, "title=\"Change your password\">BOSS</a>"));
+        DN_ASSERT (contains (body, "<span class=\"acct\">BOSS</span>"));
+        DN_ASSERT (contains (body, "href=\"/config/password\">Your password</a>"));
     }
     // Not on the sign-in page, where nobody is in.
     DN_ASSERT (!contains (login.body, "/logout"));
@@ -1061,7 +1062,7 @@ DN_TEST (web, the_mop_tab_sets_up_autoconfig)
         return s.serve (req ("GET", "/config/mop", {}, tok)).body;
     };
     std::string page = s.serve (req ("GET", "/config/mop", {}, boss)).body;
-    DN_ASSERT (contains (page, ">MOP</a>"));
+    DN_ASSERT (contains (page, ">Boot (MOP)</a>"));
     DN_ASSERT (contains (page, "Disabled"));
     DN_ASSERT (contains (page, "Answering on ETH-0"));
 
@@ -1173,8 +1174,8 @@ DN_TEST (web, zone_admins_and_users_change_only_their_allocation)
     DN_ASSERT (contains (zpage, "Invite a user in area 1"));
     DN_ASSERT (!contains (zpage, "Invite a user in area 2"));
     DN_ASSERT (contains (zpage, "1.100-1.200"));
-    // And an Accounts tab to get there, for it and the system account.
-    DN_ASSERT (contains (zpage, "<a href=\"/accounts\" class=\"on\">Accounts</a>"));
+    // And Accounts in the account menu to get there, for it and the system account.
+    DN_ASSERT (contains (zpage, "<a href=\"/accounts\">Accounts</a>"));
     DN_ASSERT (contains (s.serve (req ("GET", "/nodes", {}, boss)).body, "href=\"/accounts\""));
     // The system account sees every area, and the system accounts.
     std::string spage = s.serve (req ("GET", "/accounts", {}, boss)).body;

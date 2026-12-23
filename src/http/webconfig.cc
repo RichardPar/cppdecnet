@@ -56,15 +56,15 @@ struct Section {
 };
 
 constexpr Section sections[] = {
-    { "",         "Overview",  Role::user },
-    { "nodes",    "Nodes",     Role::user },
-    { "circuits", "Circuits",  Role::user },
-    { "shares",   "Shares",    Role::user },
+    { "",         "General",   Role::user },
+    { "nodes",    "Node names", Role::user },
+    { "circuits", "Connections", Role::user },
+    { "shares",   "File shares", Role::user },
 #ifdef DN_WITH_DECDHCP
     { "dhcp",     "DECDHCP",   Role::user },
 #endif
 #ifdef DN_WITH_MOPAUTO
-    { "mop",      "MOP",       Role::user },
+    { "mop",      "Boot (MOP)", Role::user },
 #endif
     // Not a tab: the name in the header and the Accounts page lead there.
     { "password", "Your password", Role::user },
@@ -938,13 +938,40 @@ Response Server::invite_page (const Request &req, const Invite &inv,
 
 // ---------------------------------------------------------------- pages
 
+#ifdef DN_WITH_DECDHCP
+#define HAVE_DHCP_POOL (dhcp_ != nullptr)
+#else
+#define HAVE_DHCP_POOL false
+#endif
+
+// The row of choices under Settings, the same on every page of it:
+// the configuration sections, then Accounts for those who look after some.
+static std::string settings_nav (Role role, const std::string &active, bool dhcp)
+{
+    std::string b = "<div class=\"seg sub\">";
+    for (const Section &x : sections) {
+        if (role < x.least || std::string (x.slug) == "password"
+            || std::string (x.slug) == "shares") continue;
+        if (std::string (x.slug) == "dhcp" && !dhcp) continue;
+        b += "<a href=\"/config";
+        if (*x.slug) { b += "/"; b += x.slug; }
+        b += "\"";
+        if (active == x.slug) b += " class=\"on\"";
+        b += ">";
+        b += x.title;
+        b += "</a>";
+    }
+    return b + "</div>";
+}
+
 Response Server::config_page (const Request &req, Session *s,
                               const std::string &note, const std::string &error)
 {
     std::string slug = req.path == "/config" ? "" : req.path.substr (8);
     const Section *sec = nullptr;
     for (const Section &x : sections) if (slug == x.slug) sec = &x;
-    const std::string head = site_head (node_, "config", true, s);
+    const bool shares = sec && std::string (sec->slug) == "shares";
+    const std::string head = site_head (node_, shares ? "files" : "config", true, s);
     if (!sec) {
         Response r;
         r.status = 404;
@@ -965,22 +992,9 @@ Response Server::config_page (const Request &req, Session *s,
     // the way out, are in the header, as on every page.
     const bool password_page = std::string (sec->slug) == "password";
     std::string b = std::string ("<div class=\"toolbar\"><h1>")
-        + (password_page ? "Your password" : "Configuration") + "</h1></div>\n"
-          "<div class=\"seg sub\">";
-    for (const Section &x : sections) {
-        if (s->role < x.least || std::string (x.slug) == "password") continue;
-#ifdef DN_WITH_DECDHCP
-        if (std::string (x.slug) == "dhcp" && !dhcp_) continue;
-#endif
-        b += "<a href=\"/config";
-        if (*x.slug) { b += "/"; b += x.slug; }
-        b += "\"";
-        if (&x == sec) b += " class=\"on\"";
-        b += ">";
-        b += x.title;
-        b += "</a>";
-    }
-    b += "</div>\n" + notice (note, error) + connect_box (s);
+        + (password_page ? "Your password" : shares ? "Files" : "Settings") + "</h1></div>\n"
+        + (shares ? files_nav (true, true) : settings_nav (s->role, sec->slug, HAVE_DHCP_POOL));
+    b += "\n" + notice (note, error) + connect_box (s);
     const std::string section = sec->slug;
     // What this account may change here, when that is not everything.
     const std::string scope = acct ? acct->allocation () : std::string ();
@@ -1218,64 +1232,62 @@ Response Server::config_page (const Request &req, Session *s,
                   + ifs + "</select></label>";
 
             b += "<section class=\"card wide\"><div class=\"card-head\"><h2 class=\"entity\">"
-                 "<span class=\"kind\">New</span>Add a connection</h2><span class=\"meta\">what "
-                 "do you want to connect?</span></div>"
+                 "<span class=\"kind\">New</span>Add a connection</h2><span class=\"meta\">pick "
+                 "one</span></div>"
 
-               + open ("Another cppdecnet node, over the internet",
-                       "You have a connection line from it", nullptr)
+               + open ("Connect to another cppdecnet node",
+                       "Over the internet, encrypted: paste the line its owner gave you", nullptr)
                + "<label><span>Paste the line</span><textarea name=\"line\" class=\"mono\" "
                  "rows=\"3\" spellcheck=\"false\" required placeholder=\"circuit HUB Multinet "
                  "hub.example.org:443:connect --tls --tls-peer SHA256:... --token ...\">"
                  "</textarea></label>" + done
-               + hint ("The line has everything in it.  The other node's owner makes it on "
-                       "their Circuits page, under Incoming connection.  <b>The other way "
-                       "round</b>, for a node to call this one, use Incoming connection above: "
-                       "it shares the web pages' port, so there is nothing to set up.")
+               + hint ("The line has everything in it.  The other node's owner makes it under "
+                       "Incoming connection on their Connections page.  To let a node call "
+                       "<i>this</i> one instead, use Incoming connection above.")
 
-               + open ("DECnet machines on my own network",
-                       "VAXes, PDP-11s and simulators on an Ethernet", "ethernet")
+               + open ("Bridge to my local network (Ethernet)",
+                       "Reach the VAXes, PDP-11s and simulators on that LAN", "ethernet")
                + iface + mop + cost + done
-               + hint ("Choose the interface the machines are on.  It has to be wired: Wi-Fi "
+               + hint ("Choose the interface the machines are on.  It must be wired: Wi-Fi "
                        "does not carry DECnet.")
 
-               + open ("An older Multinet node: this node calls it",
-                       "VMS with Multinet, or PyDECnet; not encrypted", "multinet-out")
+               + open ("Call an older node (Multinet)",
+                       "VMS Multinet or PyDECnet, not encrypted: this node dials out", "multinet-out")
                + input ("host", "Its address", "text", {}, "placeholder=\"hub.example.org\" required")
                + input ("port", "Port", "number", "700", "min=\"1\" max=\"65535\"") + cost + done
-               + hint ("The other node has to be listening for this one.")
+               + hint ("The other node must be listening for calls.")
 
-               + open ("Older Multinet nodes: they call this node",
-                       "VMS with Multinet, or PyDECnet; not encrypted", "multinet-in")
+               + open ("Take calls from older nodes (Multinet)",
+                       "VMS Multinet or PyDECnet, not encrypted: they dial in", "multinet-in")
                + input ("port", "Port to listen on", "number", "700", "min=\"1\" max=\"65535\"")
                + cost + done
-               + hint ("Any number of nodes can call the one port.  Anyone who can reach it can "
-                       "try, with no password, so cppdecnet nodes do better with Incoming "
-                       "connection.  Ports below 1024 may need extra rights; 7000 does not.")
+               + hint ("Any number of nodes can call the one port.  There is no password, so "
+                       "anyone who can reach it can connect; cppdecnet nodes should use "
+                       "Incoming connection instead.  Ports below 1024 may need extra rights.")
 
-               + open ("A LAN over the internet (VXLAN): join one",
-                       "Another computer hosts it", "vxlan-join")
+               + open ("Join a VXLAN",
+                       "Extend a local LAN across your network: another computer hosts it", "vxlan-join")
                + input ("host", "Its address", "text", {}, "placeholder=\"hub.example.org\" required")
                + input ("port", "Port", "number", "4789", "min=\"1\" max=\"65535\"")
                + input ("vni", "Network number", "number", "1", "min=\"1\" max=\"16777215\"")
                + mop + cost + done
-               + hint ("The network number (VNI) has to be the one the host uses.")
+               + hint ("The network number (VNI) must match the host's.")
 
-               + open ("A LAN over the internet (VXLAN): host one",
-                       "Other computers join this node's", "vxlan-host")
+               + open ("Host a VXLAN",
+                       "Extend a local LAN across your network: other computers join this node", "vxlan-host")
                + input ("port", "Port", "number", "4789", "min=\"1\" max=\"65535\"")
                + input ("vni", "Network number", "number", "1", "min=\"1\" max=\"16777215\"")
                + input ("allow", "Computers allowed", "text", {},
                         "placeholder=\"192.0.2.7, 192.0.2.8\"")
                + mop + cost + done
-               + hint ("VXLAN has no password and is not encrypted: name the computers "
-                       "allowed, or anyone who can reach the port is on the LAN.")
+               + hint ("VXLAN has no password and is not encrypted.  Name the computers allowed, "
+                       "or anyone who can reach the port joins the LAN.")
 
-               + open ("Something else", "Type a circuit line yourself", nullptr)
+               + open ("Advanced: type a circuit line", "DDCMP, UDP, TAP and the rest", nullptr)
                + "<label><span>Circuit line</span><textarea name=\"line\" class=\"mono\" "
                  "rows=\"2\" spellcheck=\"false\" required placeholder=\"circuit DMC-0 DDCMP "
                  "tcp:7001:192.0.2.7:7002 --cost 5\"></textarea></label>" + done
-               + hint ("For DDCMP, UDP, TAP and the rest, as a configuration file has it: the "
-                       "README lists them.")
+               + hint ("One line, as in a configuration file; the README lists the kinds.")
                + "</section>\n";
         }
     } else if (section == "shares") {
