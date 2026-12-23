@@ -35,11 +35,16 @@
 
 #include "pages.h"
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <sstream>
 
 namespace decnet::http {
 
@@ -662,7 +667,8 @@ Response Server::config (const Request &req)
         DN_WARN ("web configuration: first system account {} made from {}",
                  name, req.peer);
         const Session &s = sessions_->open (*accounts_->find (name));
-        Response r = Response::redirect ("/config");
+        Response r = Response::redirect (node_->config ().needs_setup ()
+                                         ? "/config/wizard" : "/config");
         r.headers.push_back ({ "Set-Cookie", session_cookie (s.token) });
         return r;
     }
@@ -722,6 +728,18 @@ Response Server::config (const Request &req)
     }
     if (req.path == "/config/setup") return Response::redirect ("/config");
 
+    // No address yet: the system account sets the node up first.  The
+    // other settings wait, but not the password or the accounts.
+    if (node_->config ().needs_setup () && s->role == Role::system) {
+        if (req.path == "/config/wizard")
+            return post ? wizard_post (req, s) : wizard_page (req, s);
+        if (req.path == "/config" || (req.path.rfind ("/config/", 0) == 0
+                                      && req.path != "/config/password"))
+            return Response::redirect ("/config/wizard");
+    } else if (req.path == "/config/wizard") {
+        return Response::redirect ("/config");
+    }
+
     if (post) return config_post (req, s);
 
     std::string note = std::move (s->note), error = std::move (s->error);
@@ -769,8 +787,229 @@ Response Server::setup_page (const Request &req, const std::string &error)
                  "autocomplete=\"new-password\" required")
         + "<button class=\"btn\">Make the account</button></form></div></div>\n";
     Response r;
-    r.body = page (node_->name () + " \xc2\xb7 Setup",
+    r.body = page ((node_->config ().needs_setup () ? std::string ("New node")
+                                                    : node_->name ()) + " \xc2\xb7 Setup",
                    site_head (node_, nullptr, false), b);
+    return r;
+}
+
+// -------------------------------------------------------- setup wizard
+//
+// A node installed with only an http line (as the .deb does) has no DECnet
+// address.  Once its first system account is made it is set up here: what
+// kind of node, its address and name, and its connection.  The answers go
+// in <state>/setup.conf, which decnetd reads at the restart that follows
+// whenever the main file has no routing line of its own.
+
+namespace {
+
+// A node name from this computer's host name, as a suggestion.
+std::string name_from_host ()
+{
+    char buf[256] = {};
+#ifndef _WIN32
+    if (::gethostname (buf, sizeof buf - 1) != 0) buf[0] = 0;
+#endif
+    std::string n;
+    for (const char *p = buf; *p && *p != '.' && n.size () < 6; ++p)
+        if (std::isalnum (static_cast<unsigned char> (*p)))
+            n += static_cast<char> (std::toupper (static_cast<unsigned char> (*p)));
+    bool letter = false;
+    for (char c : n) if (std::isalpha (static_cast<unsigned char> (c))) letter = true;
+    return letter ? n : std::string ("NODE");
+}
+
+// A network interface name as Linux allows it, safe in a config line.
+bool good_ifname (const std::string &n)
+{
+    if (n.empty () || n.size () > 15 || n[0] == '-' || n == "." || n == "..")
+        return false;
+    for (char c : n)
+        if (!std::isalnum (static_cast<unsigned char> (c)) && c != '-' && c != '_'
+            && c != '.')
+            return false;
+    return true;
+}
+
+}   // namespace
+
+Response Server::wizard_page (const Request &req, Session *s, const std::string &error)
+{
+    const bool post = req.method == "POST";
+    const std::string kind = post ? req.form ("kind") : std::string ();
+    auto field = [&] (const char *k, const std::string &dflt) {
+        return post ? req.form (k) : dflt;
+    };
+    auto who = [&] (const char *k) {
+        return input ("address", "DECnet address", "text", field ("address", {}),
+                      "placeholder=\"29.160\" required pattern=\"[0-9]{1,2}\\.[0-9]{1,4}\"")
+             + input ("name", "Node name (up to 6 letters and digits)", "text",
+                      field ("name", name_from_host ()), "maxlength=\"6\" required")
+             + "<input type=\"hidden\" name=\"kind\" value=\"" + k + "\">";
+    };
+    auto open = [&] (const char *k, const char *title, const char *about) {
+        return std::string ("<details class=\"choice\" name=\"kind\"")
+             + (kind == k ? " open" : "") + "><summary><b>" + title + "</b><span>"
+             + about + "</span></summary>"
+             + form_open ("/config/wizard", "setup", s, "stack") + who (k);
+    };
+    const std::string done = "<button class=\"btn\">Set up and restart</button></form>";
+    auto hint = [] (const std::string &t) {
+        return "<p class=\"none small\">" + t + "</p></details>";
+    };
+
+    std::string ifs;
+    const std::string chosen = field ("interface", {});
+    for (const std::string &i : ethernet_interfaces ())
+        ifs += "<option value=\"" + escape (i) + "\"" + (i == chosen ? " selected" : "")
+             + ">" + escape (i) + "</option>";
+    const std::string iface = ifs.empty ()
+        ? input ("interface", "Network interface", "text", chosen, "placeholder=\"eth0\" required")
+        : "<label><span>Network interface</span><select name=\"interface\" required>"
+          + ifs + "</select></label>";
+
+    std::string b = "<div class=\"narrow\"><h1>Set up this node</h1>\n" + notice ({}, error)
+        + "<div class=\"card pad\"><p>This node has no DECnet address yet, so it is not on "
+          "any network.  Choose what it is to be.  Whoever runs the network you join gives "
+          "you its address: area 1 to 63 and node 1 to 1023, as 29.160.  Everything can be "
+          "changed later under Settings.</p></div>\n"
+          "<section class=\"card wide\">"
+
+        + open ("tap", "Local server for simulators (TAP)",
+                "SIMH VAXes and PDP-11s on this computer, with a link out to a hub if you like")
+        + input ("tap", "TAP device", "text", field ("tap", "decnet0"),
+                 "maxlength=\"15\" required")
+#ifdef DN_WITH_MOPAUTO
+        + input ("range", "Addresses for the simulators (optional)", "text",
+                 field ("range", {}), "placeholder=\"29.161-29.169\"")
+#endif
+        + "<label><span>Link to a hub (optional): paste the line its owner gave you</span>"
+          "<textarea name=\"uplink\" class=\"mono\" rows=\"3\" spellcheck=\"false\" "
+          "placeholder=\"circuit HUB Multinet hub.example.org:443:connect --tls ...\">"
+        + escape (field ("uplink", {})) + "</textarea></label>" + done
+        + hint ("This node becomes a level 1 router on a TAP device of its own, which it "
+                "makes.  Attach each simulator to that device: in SIMH, <code>attach xq "
+                "decnet0</code> (SIMH needs the rights to capture packets for that).  "
+#ifdef DN_WITH_MOPAUTO
+                "With a range, a simulator that asks by MOP gets its address from it.  "
+#endif
+                "Without a hub line the simulators have a DECnet of their own; add a link "
+                "later on the Connections page.")
+
+        + open ("lan", "Endnode on this LAN",
+                "One computer on the DECnet that is already on its Ethernet")
+        + iface + done
+        + hint ("Choose the wired interface the DECnet machines are on: Wi-Fi does not "
+                "carry DECnet.  To reach anything beyond its own machines, that LAN needs "
+                "a DECnet router.")
+        + "</section></div>\n";
+    Response r;
+    if (!error.empty ()) r.status = 400;
+    r.body = page ("New node \xc2\xb7 Set up", site_head (node_, "config", true, s), b);
+    return r;
+}
+
+Response Server::wizard_post (const Request &req, Session *s)
+{
+    const Config &cfg = node_->config ();
+    const std::string kind = req.form ("kind");
+    if (kind != "tap" && kind != "lan") return wizard_page (req, s, "choose what this node is to be");
+
+    Nodeid addr;
+    std::string name;
+    try {
+        addr = Nodeid::parse (trim (req.form ("address")));
+    } catch (...) {}
+    if (!addr || addr.area () < 1 || addr.tid () < 1)
+        return wizard_page (req, s, "give the address as AREA.NODE, as 29.160: area 1 to "
+                                    "63, node 1 to 1023");
+    try {
+        name = nodename (trim (req.form ("name")));
+    } catch (...) {}
+    if (name.empty ())
+        return wizard_page (req, s, "give the name as up to 6 letters and digits, with "
+                                    "at least one letter");
+
+    std::string text = "# setup.conf -- what the setup wizard on the web pages chose.\n"
+                       "#\n"
+                       "# decnetd reads this only while " + cfg.main_path () + "\n"
+                       "# has no routing line.  Delete it and restart decnetd to set the\n"
+                       "# node up again.\n\n";
+    std::string range;
+    if (kind == "tap") {
+        const std::string tap = trim (req.form ("tap"));
+        if (!good_ifname (tap))
+            return wizard_page (req, s, "the TAP device's name is up to 15 letters, digits, "
+                                        "- _ and .");
+        text += "routing " + addr.str () + " --type l1router\n";
+        text += "node " + addr.str () + " " + name + "\nnode @neighbours\n\n";
+        text += "circuit TAP-0 Ethernet tap:" + tap + " --mop\n";
+        const std::string up = pasted_line (req.form ("uplink"));
+        if (!up.empty ()) {
+            std::vector<std::string> w;
+            try { w = split_config_line (up); } catch (...) {}
+            if (up.find ('#') != std::string::npos || w.size () < 3 || w[1] != "Multinet")
+                return wizard_page (req, s, "the hub's line starts \"circuit NAME Multinet\": "
+                                            "paste all of it, as its owner gave it");
+            text += "circuit " + up + "\n";
+        }
+#ifdef DN_WITH_MOPAUTO
+        if (std::string r = trim (req.form ("range")); !r.empty ()) {
+            Nodeid first, last;
+            if (std::string why = mop::AutoConfig::parse_range (r, first, last); !why.empty ())
+                return wizard_page (req, s, why);
+            if (first.area () != addr.area ())
+                return wizard_page (req, s, "the simulators' addresses must be in this "
+                                            "node's area, " + std::to_string (addr.area ()));
+            if (addr.area () == first.area () && addr.tid () >= first.tid ()
+                && addr.tid () <= last.tid ())
+                return wizard_page (req, s, "this node's own address is in the range");
+            range = first.str () + "-" + last.str ();
+        }
+#endif
+    } else {
+        const std::string i = trim (req.form ("interface"));
+        const auto known = ethernet_interfaces ();
+        if (!good_ifname (i) || (!known.empty ()
+                                 && std::find (known.begin (), known.end (), i) == known.end ()))
+            return wizard_page (req, s, "choose one of this computer's wired interfaces");
+        text += "routing " + addr.str () + " --type endnode\n";
+        text += "node " + addr.str () + " " + name + "\nnode @neighbours\n\n";
+        text += "circuit ETH-0 Ethernet pcap:" + i + " --mop\n";
+    }
+
+    // Will it start?  The main file and this, as decnetd will read them.
+    {
+        std::ifstream f (cfg.main_path ());
+        std::ostringstream main;
+        if (f) main << f.rdbuf ();
+        try {
+            Config::from_string (main.str () + "\n" + text, cfg.main_path ());
+        } catch (const std::exception &e) {
+            return wizard_page (req, s, std::string ("that would not start: ") + e.what ());
+        }
+    }
+
+    // The hub's line has a token in it: for decnetd's user only.
+    if (std::string why = write_file_atomic (cfg.setup_path (), text, 0600); !why.empty ())
+        return wizard_page (req, s, why);
+#ifdef DN_WITH_MOPAUTO
+    const std::string mopfile = cfg.state_dir () + "/mop-autoconfig";
+    if (!range.empty () && !std::filesystem::exists (mopfile))
+        write_file_atomic (mopfile, "settings enabled " + range + " 604800\n", 0600);
+#endif
+    DN_WARN ("web configuration: {} set this node up as {} {} ({}), in {}", s->user,
+             addr.str (), name, kind == "tap" ? "TAP server" : "LAN endnode",
+             cfg.setup_path ());
+
+    live_->restart ();
+    std::string b = "<div class=\"narrow\"><h1>Restarting</h1>"
+        "<div class=\"card pad\"><p>This node is now " + escape (addr.str () + " " + name)
+        + ".  decnetd is restarting with it, which takes a few seconds; then "
+          "<a href=\"/\">sign in again</a>.</p></div></div>";
+    Response r;
+    r.body = page (name + " \xc2\xb7 Restarting", site_head (node_, "config", false), b);
+    r.headers.push_back ({ "Refresh", "8; url=/" });
     return r;
 }
 

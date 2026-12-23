@@ -154,6 +154,10 @@ private:
                             const std::string &error = {});
     Response login_page (const Request &req, const std::string &error = {});
     Response setup_page (const Request &req, const std::string &error = {});
+    // A node with no address: what it is to be, once the first account
+    // is made.  The answers go in Config::setup_path.
+    Response wizard_page (const Request &req, Session *s, const std::string &error = {});
+    Response wizard_post (const Request &req, Session *s);
     // /invite?c=CODE: making an account from an invite, signed in or not.
     Response invite (const Request &req);
     Response invite_page (const Request &req, const Invite &inv,

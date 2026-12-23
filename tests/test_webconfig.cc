@@ -1560,3 +1560,132 @@ DN_TEST (web, the_pages_are_served_over_tls)
     DN_ASSERT (contains (got, "NODEA"));
 }
 #endif
+
+// ---------------------------------------------------------- setup wizard
+
+namespace {
+// The name a configuration gives its own address.
+std::string n2_name (const Config &c)
+{
+    for (const auto &nc : c.nodes ()) if (nc.id == c.routing ()->id) return nc.name;
+    return {};
+}
+}   // namespace
+
+DN_TEST (web, the_setup_file_counts_only_without_a_routing_line)
+{
+    TempDir d;
+    fs::path main = d.path / "main.conf";
+    std::ofstream (main) << "http --https-port 1 --state " + d.str () + "\n";
+    Config bare = Config::from_file (main.string ());
+    DN_ASSERT (bare.needs_setup ());
+    DN_ASSERT (!bare.set_up_on_web ());
+
+    std::ofstream (d.path / "setup.conf")
+        << "# chosen\nrouting 1.10 --type l1router\nnode 1.10 TAPSRV\n"
+           "circuit TAP-0 Ethernet tap:decnet0 --mop\n";
+    Config set = Config::from_file (main.string ());
+    DN_ASSERT (!set.needs_setup ());
+    DN_ASSERT (set.set_up_on_web ());
+    DN_ASSERT (set.routing ()->id == Nodeid (1, 10));
+    DN_ASSERT_EQ (set.circuits ().size (), 1u);
+
+    // A main file with an address of its own never reads it.
+    std::ofstream (main) << "routing 1.1\nnode 1.1 MINE\n"
+                            "http --https-port 1 --state " + d.str () + "\n";
+    Config own = Config::from_file (main.string ());
+    DN_ASSERT (own.routing ()->id == Nodeid (1, 1));
+    DN_ASSERT (own.circuits ().empty ());
+    DN_ASSERT (!own.set_up_on_web ());
+
+    // And it holds only what the wizard writes.
+    std::ofstream (main) << "http --https-port 1 --state " + d.str () + "\n";
+    std::ofstream (d.path / "setup.conf") << "routing 1.10\napi /tmp/x.sock\n";
+    bool threw = false;
+    try { Config::from_file (main.string ()); } catch (const std::exception &) { threw = true; }
+    DN_ASSERT (threw);
+}
+
+DN_TEST (web, a_node_with_no_address_is_set_up_by_the_wizard)
+{
+    TempDir d;
+    fs::path main = d.path / "main.conf";
+    std::ofstream (main) << "http --https-port 1 --state " + d.str () + "\n";
+    Config c = Config::from_file (main.string ());
+    Node n (c);
+    bool restarted = false;
+    n.set_restart_hook ([&] { restarted = true; });
+    Server s (&n, 0, 1);
+
+    // The first account goes on to the wizard, and so does every setting.
+    Response made = s.serve (req ("POST", "/config/setup",
+                                  "name=boss&password=correct+horse&password2=correct+horse"));
+    DN_ASSERT_EQ (header_of (made, "Location"), std::string ("/config/wizard"));
+    std::string boss = token_of (made);
+    DN_ASSERT_EQ (header_of (s.serve (req ("GET", "/config/circuits", {}, boss)), "Location"),
+                  std::string ("/config/wizard"));
+    DN_ASSERT_EQ (s.serve (req ("GET", "/config/password", {}, boss)).status, 200);
+    DN_ASSERT (contains (s.serve (req ("GET", "/", {}, boss)).body, "href=\"/config/wizard\""));
+
+    std::string page = s.serve (req ("GET", "/config/wizard", {}, boss)).body;
+    DN_ASSERT (contains (page, "Local server for simulators (TAP)"));
+    DN_ASSERT (contains (page, "Endnode on this LAN"));
+    const std::string csrf = "&csrf=" + csrf_of (page);
+    auto post = [&] (const std::string &body) {
+        return s.serve (req ("POST", "/config/wizard", "action=setup&" + body + csrf, boss));
+    };
+
+    // Answers that will not do are said so, and nothing is written.
+    DN_ASSERT (contains (post ("kind=tap&address=1.2000&name=TAPSRV&tap=decnet0").body,
+                         "give the address as AREA.NODE"));
+    DN_ASSERT (contains (post ("kind=tap&address=1.10&name=%21%21&tap=decnet0").body,
+                         "up to 6 letters and digits"));
+    DN_ASSERT (contains (post ("kind=tap&address=1.10&name=TAPSRV&tap=a+b").body,
+                         "TAP device"));
+    DN_ASSERT (contains (post ("kind=tap&address=1.10&name=TAPSRV&tap=decnet0"
+                               "&uplink=circuit+HUB+Ethernet+x").body,
+                         "circuit NAME Multinet"));
+    DN_ASSERT (contains (post ("kind=lan&address=1.10&name=TAPSRV&interface=nosuch0").body,
+                         "wired interfaces"));
+#ifdef DN_WITH_MOPAUTO
+    DN_ASSERT (contains (post ("kind=tap&address=1.10&name=TAPSRV&tap=decnet0"
+                               "&range=2.11-2.19").body, "this node&#39;s area"));
+    DN_ASSERT (contains (post ("kind=tap&address=1.10&name=TAPSRV&tap=decnet0"
+                               "&range=1.5-1.19").body, "own address is in the range"));
+#endif
+    DN_ASSERT (!fs::exists (d.path / "setup.conf"));
+    DN_ASSERT (!restarted);
+
+    // A TAP server with a hub to call, and addresses for the simulators.
+    Response done = post ("kind=tap&address=1.10&name=tapsrv&tap=decnet0&range=1.11-1.19"
+                          "&uplink=circuit+HUB+Multinet+hub.example.org%3A443%3Aconnect"
+                          "+--tls+--websocket+--token+abc");
+    DN_ASSERT_EQ (done.status, 200);
+    DN_ASSERT (contains (done.body, "This node is now 1.10 TAPSRV"));
+    DN_ASSERT (restarted);
+    std::string text = slurp (d.path / "setup.conf");
+    DN_ASSERT (contains (text, "routing 1.10 --type l1router\n"));
+    DN_ASSERT (contains (text, "node 1.10 TAPSRV\n"));
+    DN_ASSERT (contains (text, "circuit TAP-0 Ethernet tap:decnet0 --mop\n"));
+    DN_ASSERT (contains (text, "circuit HUB Multinet hub.example.org:443:connect --tls "
+                               "--websocket --token abc\n"));
+    // The token: for decnetd only.
+    DN_ASSERT_EQ (fs::status (d.path / "setup.conf").permissions () & fs::perms::all,
+                  fs::perms::owner_read | fs::perms::owner_write);
+#ifdef DN_WITH_MOPAUTO
+    DN_ASSERT (contains (slurp (d.path / "mop-autoconfig"), "settings enabled 1.11-1.19"));
+#endif
+
+    // After the restart it is that node, and the wizard has gone.
+    Config again = Config::from_file (main.string ());
+    DN_ASSERT (again.routing ()->id == Nodeid (1, 10));
+    DN_ASSERT_EQ (n2_name (again), std::string ("TAPSRV"));
+    DN_ASSERT_EQ (again.circuits ().size (), 2u);
+    Node n2 (again);
+    Server s2 (&n2, 0, 1);
+    Response in = s2.serve (req ("POST", "/login", "name=boss&password=correct+horse"));
+    std::string tok = token_of (in);
+    DN_ASSERT_EQ (header_of (s2.serve (req ("GET", "/config/wizard", {}, tok)), "Location"),
+                  std::string ("/config"));
+    DN_ASSERT (!contains (s2.serve (req ("GET", "/", {}, tok)).body, "no DECnet address yet"));
+}

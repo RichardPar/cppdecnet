@@ -84,22 +84,31 @@ On Debian 13, Ubuntu 24.04 or later, and systems based on them:
 sudo apt install ./cppdecnet-VERSION-linux-amd64.deb
 ```
 
-It asks for:
+It asks nothing. It writes `/etc/decnet/decnetd.conf` with only the web
+pages in it, starts the `decnetd` service, and prints where the pages are:
+`https://ADDRESS:8443/`, for each of this computer's addresses. There is no
+default password, so open the page at once: the first visit, from your own
+network, makes the system account with the name and password you choose.
+Whoever gets there first has the node, which is why the installer warns
+about it.
 
-- this node's DECnet address and name;
-- what it is: an endnode, a level 1 router or a level 2 router;
-- the Ethernet interface with your other DECnet machines, if any, and the
-  range of addresses it may give them;
-- the connection line from another node's web page, if you joined one.
+Then the **setup wizard** asks what the node is to be:
 
-Then it writes `/etc/decnet/decnetd.conf`, starts the `decnetd` service
-and says where the web pages are: `https://ADDRESS:8443/`. There is no
-default password. The first visit, from your own network, makes the
-system account with the name and password you choose.
+- **Local server for simulators (TAP).** A level 1 router on a TAP device
+  of its own, `decnet0`, which decnetd makes. SIMH VAXes and PDP-11s on the
+  same computer attach to it (`attach xq decnet0`; SIMH needs the rights to
+  capture packets). Optionally, a range of addresses to give them by MOP
+  AUTOCONFIG, and the line from a hub's web page to link out to it.
+- **Endnode on this LAN.** One computer on the DECnet already on its wired
+  Ethernet.
 
-`sudo dpkg-reconfigure cppdecnet` asks again, keeping the old file as a
-`.bak`. An upgrade asks nothing and leaves the configuration alone, and
-removing the package leaves it and `/var/lib/decnet` in place. If
+Each asks for the node's address and name. The answers go in
+`/var/lib/decnet/setup.conf`, and decnetd restarts on them. That file is
+read only while the main file has no `routing` line; delete it and
+restart decnetd to run the wizard again, or write the main file yourself
+(see `/usr/share/doc/cppdecnet/samples`).
+
+An upgrade leaves the configuration alone, and removing the package leaves it and `/var/lib/decnet` in place. If
 decnetd was already set up by hand or by `install-decnetd.sh`, its
 service in `/etc/systemd/system` is left as it is, running the program it
 names.
@@ -411,12 +420,20 @@ nothing more than this circuit to join a network: it gets its address
 from the server's MOP AUTOCONFIG, and it is then an ordinary node on
 that LAN, with no Multinet link.
 
-**TAP.** The device must already exist:
+**TAP.** With CAP_NET_ADMIN (the package's service has it), decnetd makes
+a device that is not there yet, keeps it (persistent, so a simulator
+attached to it survives a restart of decnetd) and brings it up. Without,
+make it first:
 
 ```sh
 sudo ip tuntap add dev tap0 mode tap user $USER
 sudo ip link set tap0 up
 ```
+
+decnetd holds the device, so a simulator on the same computer attaches to
+it by name, by pcap: in SIMH, `attach xq tap0`, not `tap:tap0`. The circuit
+sends from a made-up hardware address, since the device's own is the
+host's side of it.
 
 **pcap.** Grant the capabilities to the (release) binary rather than
 running as root:
@@ -624,6 +641,8 @@ account, so the plain HTTP port only redirects to HTTPS, which is on port
 8443 unless `--https-port` says otherwise. The first visit makes the first
 system account (see [Signing in](#web-configuration)); after that, any
 page asks you to sign in first and then takes you where you were going.
+A configuration with no `routing` line (as the `.deb` writes) is set up
+next by the setup wizard: see [Quick start](#quick-start).
 
 **Certificates.** Without `--cert` and `--key`, decnetd makes a
 self-signed certificate on first start and keeps it in the state

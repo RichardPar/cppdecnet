@@ -213,6 +213,8 @@ Config Config::from_file (const std::string &path)
     std::ostringstream buf;
     buf << f.rdbuf ();
     Config cfg = from_string (buf.str (), path);
+    // No address of its own: what the setup wizard chose, if it has.
+    if (cfg.needs_setup ()) cfg.load_setup (cfg.setup_path ());
     if (cfg.dhcp_client ()) cfg.finish_dhcp_client ();
     if (cfg.mop_client ()) cfg.finish_mop_client ();
     {
@@ -293,6 +295,31 @@ void Config::load_overlay (const std::string &path)
         throw;
     }
     in_overlay_ = false;
+    finish_tls_servers ();
+}
+
+void Config::load_setup (const std::string &path)
+{
+    std::ifstream f (path);
+    if (!f) return;                     // not set up yet
+    std::string raw;
+    unsigned lineno = 0;
+    while (std::getline (f, raw)) {
+        ++lineno;
+        std::string where = path + ":" + std::to_string (lineno);
+        try {
+            std::vector<std::string> words = split_config_line (raw);
+            if (words.empty ()) continue;
+            const std::string &cmd = words[0];
+            if (cmd != "routing" && cmd != "node" && cmd != "circuit")
+                throw std::runtime_error ("\"" + cmd + "\" is not "
+                                          "allowed in the setup file");
+            apply (parse_config_line (words, where));
+        } catch (const std::exception &e) {
+            throw std::runtime_error (where + ": " + e.what ());
+        }
+    }
+    set_up_on_web_ = static_cast<bool> (routing_);
     finish_tls_servers ();
 }
 

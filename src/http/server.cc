@@ -579,6 +579,10 @@ std::string site_head (const Node *n, const char *active, bool nav,
                        const Session *who)
 {
     if (!n) return header ("", "", "", active, false, nav, who);
+    // No address yet: nothing to name it by.
+    if (n->config ().needs_setup ())
+        return header ("New node", "", n->software_identification (), active,
+                       true, nav, who);
     return header (n->name (), n->nicenode ().id.str (),
                    n->software_identification (), active,
                    n->config ().web_config (), nav, who);
@@ -1363,7 +1367,11 @@ Response Server::serve (const Request &req)
 
 std::string Server::index_page (const Session *who) const
 {
-    std::string b = "<h1>Overview</h1>\n<div class=\"hero\">\n";
+    std::string b = "<h1>Overview</h1>\n";
+    if (node_ && node_->config ().needs_setup ())
+        b += "<div class=\"flash bad\">This node has no DECnet address yet, so it is "
+             "not on any network.  <a href=\"/config/wizard\">Set it up</a>.</div>\n";
+    b += "<div class=\"hero\">\n";
     b += "<div class=\"card\"><div class=\"card-head\"><h2 class=\"entity\">"
          "<span class=\"kind\">Executor</span>";
     b += escape (node_ ? node_->name () : std::string ("DECnet"));

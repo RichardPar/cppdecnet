@@ -1,75 +1,15 @@
-Template: cppdecnet/address
-Type: string
-Description: DECnet address of this node:
- The address this computer has on the DECnet network, as AREA.NODE: the area
- is 1 to 63 and the node 1 to 1023, for example 29.160. Whoever runs the
- network gives you one, or it is the first of the addresses shown when you
- joined on their web page.
- .
- Leave it empty to write /etc/decnet/decnetd.conf yourself.
-
-Template: cppdecnet/name
-Type: string
-Description: DECnet name of this node:
- Up to 6 letters and digits, with at least one letter.
-
-Template: cppdecnet/type
-Type: select
-Choices-C: endnode, l1router, l2router
-Choices: Endnode, Level 1 router, Level 2 router (area router)
-Default: endnode
-Description: What kind of node is this?
- An endnode is one computer on the network, and is right for most people. It
- has one connection: an Ethernet interface, or another node.
- .
- A level 1 router joins computers and LANs inside one area, such as a home
- cluster. It connects only to its own area's nodes and routers.
- .
- A level 2 router also links areas together: a backbone, or the hub of a
- country or region.
-
-Template: cppdecnet/interface
-Type: select
-Choices: none, ${interfaces}
-Default: none
-Description: Ethernet interface for DECnet:
- To talk to VAXes, PDP-11s and other DECnet machines on your own network,
- choose the interface they are on. Choose none if this node connects only
- over the internet.
-
-Template: cppdecnet/range
-Type: string
-Description: Range of addresses this node may give out:
- Machines on the Ethernet interface can get their DECnet address from this
- node (MOP AUTOCONFIG). If you were allocated a range for them, give it here,
- as 29.160-29.199. It must be in this node's area.
- .
- Leave it empty to give out none. The MOP page of the web pages changes it
- later.
-
-Template: cppdecnet/circuit
-Type: string
-Description: Connection to another node:
- If you joined another node's web page, it showed you a line that starts with
- "circuit HUB Multinet". Paste it here to connect to that node.
- .
- A router may leave it empty, and add connections on its web pages later.
-
-Template: cppdecnet/bad
-Type: error
-Description: That answer cannot be used
- ${why}
-
 Template: cppdecnet/done
 Type: note
-Description: DECnet is running: now make your web login
- This node is ${node}, and its web pages are at:
+Description: DECnet is running: set it up on its web pages now
+ Its web pages are at:
  .
- ${url}
+ ${urls}
  .
- There is no login yet, and no default password. Open that address from a
- computer on this network: the first visit asks you to choose a name and
- password, and makes the system account. Do it now, before someone else on
- your network does.
+ WARNING: the node runs with the installer's defaults. There is no account
+ yet and no default password: the FIRST person to open that page makes the
+ system account, which can change everything, and then chooses what the
+ node is to be. Open it now, before anyone else on your network does. Only
+ a browser on this computer's own networks may make that first account.
  .
- The browser will warn about the certificate, because this node made its own.
+ The pages answer on every interface, on ports ${ports}. The browser warns
+ about the certificate: the node made its own, which is expected.
