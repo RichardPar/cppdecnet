@@ -7,6 +7,7 @@
 #include "decnet/common/logging.h"
 #include "decnet/node.h"
 
+#include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <stdexcept>
@@ -277,8 +278,9 @@ std::unique_ptr<Datalink> Ethernet::create (
         return std::make_unique<BridgeEthernet> (owner, name, dev,
                                                  random_address);
     case EthernetDevice::Mode::tap:
-        return std::make_unique<TapEthernet> (owner, name, dev,
-                                              random_address);
+        // Always a made-up address: the TAP device's own is the host's
+        // side of it, not ours, and MOP answers from this one.
+        return std::make_unique<TapEthernet> (owner, name, dev, true);
     case EthernetDevice::Mode::vxlan:
         return std::make_unique<VxlanEthernet> (owner, name, dev,
                                                 random_address, allow,
@@ -822,11 +824,37 @@ bool TapEthernet::start_transport ()
     if (auto slash = dev.rfind ('/'); slash != std::string::npos)
         dev = dev.substr (slash + 1);
     std::strncpy (ifr.ifr_name, dev.c_str (), IFNAMSIZ - 1);
+    // With CAP_NET_ADMIN, TUNSETIFF makes a device that is not there yet.
+    // One made here is kept (persistent) so that a simulator attached to
+    // it by pcap keeps it over a restart of decnetd, and is brought up, as
+    // nothing else will.  A device someone else made is left as it is.
+    const bool existed = ::access (("/sys/class/net/" + dev).c_str (), F_OK) == 0;
     if (::ioctl (fd, TUNSETIFF, &ifr) < 0) {
         DN_ERROR ("cannot attach to tap device {}: {}", dev,
                   std::strerror (errno));
+        if (!existed && (errno == EPERM || errno == EACCES))
+            DN_ERROR ("making tap device {} needs CAP_NET_ADMIN; or make it "
+                      "first: ip tuntap add dev {} mode tap", dev, dev);
         ::close (fd);
         return false;
+    }
+    if (!existed) {
+        if (::ioctl (fd, TUNSETPERSIST, 1) < 0)
+            DN_WARN ("tap device {}: cannot keep it: {}", ifr.ifr_name,
+                     std::strerror (errno));
+        DN_INFO ("Ethernet {}: made tap device {}", name_, ifr.ifr_name);
+    }
+    if (int s = ::socket (AF_INET, SOCK_DGRAM, 0); s >= 0) {
+        ifreq up {};
+        std::memcpy (up.ifr_name, ifr.ifr_name, IFNAMSIZ);
+        if (::ioctl (s, SIOCGIFFLAGS, &up) == 0 && !(up.ifr_flags & IFF_UP)) {
+            up.ifr_flags |= IFF_UP;
+            if (::ioctl (s, SIOCSIFFLAGS, &up) < 0)
+                DN_WARN ("tap device {} is down and cannot be brought up: {}; "
+                         "ip link set {} up", ifr.ifr_name,
+                         std::strerror (errno), ifr.ifr_name);
+        }
+        ::close (s);
     }
     socket_ = Socket (fd);
     DN_DEBUG ("Ethernet {} attached to tap device {}", name_, ifr.ifr_name);

@@ -238,6 +238,17 @@ public:
     std::string fal_web_users_path () const
     { return state_dir_ + "/fal-web.users"; }
 
+    // What the setup wizard on the web pages chose: routing, node and
+    // circuit lines, read only when the main file has no routing line of
+    // its own.  The main file is never written, so a node installed with
+    // only an http line is set up here.
+    std::string setup_path () const { return state_dir_ + "/setup.conf"; }
+    // The main file gives this node no address, and the web pages can set
+    // it up: the wizard is offered.
+    bool needs_setup () const noexcept { return web_config () && !routing_; }
+    // The address came from setup_path.
+    bool set_up_on_web () const noexcept { return set_up_on_web_; }
+
     // Networks the first web admin account may be created from, while
     // there is none (--setup-from, CIDR).  Empty means the networks this
     // node's own interfaces are on, and the loopback.
@@ -317,6 +328,11 @@ public:
     // A file that is not there is not an error.
     void load_overlay (const std::string &path);
 
+    // Apply the setup wizard's file (setup_path) to a configuration with
+    // no routing line.  Only routing, node and circuit lines.  A file that
+    // is not there is not an error.
+    void load_setup (const std::string &path);
+
     // After everything is loaded: file-share objects that already check a
     // users file also read the web's own (fal_web_users_path).
     void finish_web ();
@@ -374,6 +390,7 @@ private:
     std::string                  state_dir_ = "/var/lib/decnet";
     std::vector<std::string>     setup_from_;
     bool                         in_overlay_ = false;
+    bool                         set_up_on_web_ = false;
     bool                         write_config_ = false;
     std::string                  main_path_;
     std::string                  areas_path_;

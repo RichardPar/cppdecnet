@@ -111,9 +111,10 @@ Description: DECnet Phase IV node
  A C++ port of PyDECnet.
 C
 
-# config asks the questions in templates; postinst writes the answers.
-cp packaging/deb/{templates,config,postinst,prerm,postrm} "$root/DEBIAN"
-chmod 755 "$root"/DEBIAN/{config,postinst,prerm,postrm}
+# postinst writes a configuration with only the web pages, whose setup
+# wizard does the rest; templates is the note that says where they are.
+cp packaging/deb/{templates,postinst,prerm,postrm} "$root/DEBIAN"
+chmod 755 "$root"/DEBIAN/{postinst,prerm,postrm}
 chmod 644 "$root/DEBIAN/templates"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$out/$name.deb" >/dev/null
 

@@ -89,9 +89,11 @@ DN_TEST (http, the_index_names_the_node)
     Response r = s.serve (get ("/"));
     DN_ASSERT_EQ (r.status, 200);
     DN_ASSERT (contains (r.body, "NODEA"));
-    // And links to every entity page.
-    DN_ASSERT (contains (r.body, "/circuits"));
+    // And to the Network tab, whose row leads to every entity page.
+    DN_ASSERT (contains (r.body, "href=\"/circuits\">Network</a>"));
+    r = s.serve (get ("/circuits"));
     DN_ASSERT (contains (r.body, "/nodes"));
+    DN_ASSERT (contains (r.body, "/areas"));
 }
 
 DN_TEST (http, an_entity_page_reports_what_nice_knows)
