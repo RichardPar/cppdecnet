@@ -27,6 +27,9 @@ public:
     // As recv and send: bytes moved, zero at the end, negative on error.
     virtual long read (char *buf, std::size_t len) = 0;
     virtual long write (const char *buf, std::size_t len) = 0;
+    // The TLS session under it, for the connection to go on without the
+    // stream; null for a plain one.
+    virtual std::unique_ptr<tls::Session> release () { return nullptr; }
 };
 
 std::unique_ptr<Stream> plain_stream (int fd);

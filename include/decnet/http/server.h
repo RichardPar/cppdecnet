@@ -47,7 +47,8 @@ struct Request {
     std::map<std::string, std::string> headers;    // names in lower case
     std::string body;
     std::string peer;           // the client, "address:port"
-    bool        secure = false; // came over HTTPS
+    bool        secure = false; // came over HTTPS, or by a Cloudflare tunnel
+    bool        tunnel = false; // by a Cloudflare tunnel (cloudflared on this host)
 
     // The value of one query parameter, empty if it is not there.
     std::string param (const std::string &name) const;
@@ -74,6 +75,7 @@ struct Response {
 };
 
 class Tls;
+class Stream;
 class WebAccounts;
 struct WebAccount;
 struct Invite;
@@ -122,6 +124,13 @@ private:
     // A caller that asked for ALPN decnet-multinet: to the Multinet server
     // sharing this port.
     void hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s);
+    // A caller asking for a WebSocket to ws::path: to the TLS server line,
+    // if it may (over HTTPS, or from a proxy on this host).
+    void hand_websocket (Socket conn, std::unique_ptr<Stream> io, const Request &req,
+                         bool from_here);
+    // The line another node calls this one with, giving token: by
+    // WebSocket to the public name when the page came by a tunnel.
+    std::string connect_line (const Request &req, const std::string &token) const;
 
     // Page builders.  Each returns the body of a page.
     // who is the account signed in, for the header; null with no sign-in.

@@ -299,7 +299,8 @@ public:
     // conn and s are then still the caller's.
     std::string adopt_tls (unsigned port, Socket &conn,
                            std::unique_ptr<tls::Session> &s,
-                           const Endpoint &peer, const std::string &token);
+                           const Endpoint &peer, const std::string &token,
+                           bool websocket = false);
 
 private:
     std::map<std::string, std::unique_ptr<Datalink>> circuits_;

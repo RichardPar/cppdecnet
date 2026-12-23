@@ -8,6 +8,7 @@
 #include "pages.h"
 
 #include "decnet/common/logging.h"
+#include "decnet/common/websocket.h"
 #include "decnet/common/work.h"
 #include "decnet/areaplan.h"
 #include "decnet/config.h"
@@ -998,6 +999,71 @@ void Server::hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s)
     s->write_all ("NO " + why + "\n", 1000);
 }
 
+void Server::hand_websocket (Socket conn, std::unique_ptr<Stream> io, const Request &req,
+                             bool from_here)
+{
+    Endpoint peer = peer_of (conn.fd ());
+    auto say = [&] (const std::string &head, const std::string &body = {}) {
+        std::string out = head + "\r\n";
+        if (!body.empty ())
+            out += "Content-Type: text/plain; charset=utf-8\r\nContent-Length: "
+                 + std::to_string (body.size ()) + "\r\nConnection: close\r\n";
+        out += "\r\n" + body;
+        std::size_t at = 0;
+        while (at < out.size ()) {
+            long n = io->write (out.data () + at, out.size () - at);
+            if (n <= 0) return false;
+            at += static_cast<std::size_t> (n);
+        }
+        return true;
+    };
+    // The token goes in the clear over plain HTTP: only from a proxy on
+    // this host, which had it by HTTPS.
+    if (!req.secure && !from_here) {
+        DN_INFO ("http: Multinet caller {} by WebSocket refused: plain HTTP "
+                 "from another host", req.peer);
+        say ("HTTP/1.1 403 Forbidden", "Multinet by WebSocket is taken over HTTPS, "
+             "or from a proxy on this host such as cloudflared\n");
+        return;
+    }
+    if (req.tunnel && !req.secure) {
+        say ("HTTP/1.1 403 Forbidden", "use wss://, not ws://\n");
+        return;
+    }
+    const std::string key = req.header ("sec-websocket-key");
+    const std::string token = req.header ("decnet-token");
+    const std::string accept = ws::accept_key (key);
+    if (key.empty () || req.header ("sec-websocket-version") != "13" || accept.empty ()) {
+        say ("HTTP/1.1 400 Bad Request", "not a WebSocket this node can take\n");
+        return;
+    }
+    if (token.empty ()) {
+        DN_INFO ("http: Multinet caller {} by WebSocket gave no token", req.peer);
+        say ("HTTP/1.1 401 Unauthorized", "a DECnet-Token header is needed\n");
+        return;
+    }
+    if (!say ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+              "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept))
+        return;
+    std::unique_ptr<tls::Session> s = io->release ();
+    io.reset ();
+    datalink::DatalinkLayer *dll = node_ ? node_->datalink () : nullptr;
+    std::string why = "no Multinet over TLS server here";
+    if (dll) {
+        conn.set_nonblocking ();
+        why = dll->adopt_tls (https_port_, conn, s, peer, token, true);
+        if (why.empty ()) {
+            DN_INFO ("http: Multinet caller {} by WebSocket{}", req.peer,
+                     req.tunnel ? ", through a Cloudflare tunnel" : "");
+            return;
+        }
+    }
+    DN_INFO ("http: Multinet caller {} by WebSocket refused: {}", req.peer, why);
+    const Bytes f = ws::frame (ws::text, "NO " + why + "\n", false);
+    if (s) s->write_all (std::string (f.begin (), f.end ()), 1000);
+    else sock_send (conn.fd (), f.data (), f.size ());
+}
+
 bool Server::admit_token (const std::string &token, datalink::Admission &out) const
 {
     if (!accounts_) return false;
@@ -1101,7 +1167,38 @@ void Server::handle (Socket conn, bool secure)
     }
     // Through a Cloudflare tunnel every visitor comes from the loopback:
     // the throttle, the home network test and the log want the visitor.
-    req->peer = client_address (req->peer, req->header ("cf-connecting-ip"));
+    const bool from_here = from_loopback (req->peer);
+    const std::string cf_ip = req->header ("cf-connecting-ip");
+    req->peer = client_address (req->peer, cf_ip);
+    if (!secure && from_here && !cf_ip.empty ()) {
+        // cloudflared, which had it from the browser by HTTPS: as good as
+        // HTTPS here, unless the visitor came to Cloudflare by plain HTTP.
+        req->tunnel = true;
+        req->secure = req->header ("cf-visitor").find ("\"http\"") == std::string::npos;
+    }
+    {
+        std::string up = req->header ("upgrade");
+        for (char &ch : up) ch = static_cast<char> (std::tolower (static_cast<unsigned char> (ch)));
+        if (req->path == ws::path && up.find ("websocket") != std::string::npos) {
+            hand_websocket (std::move (conn), std::move (io), *req, from_here);
+            return;
+        }
+    }
+    if (req->tunnel && !req->secure) {
+        // Never a password in the clear: to HTTPS at Cloudflare.
+        std::string host = req->header ("host");
+        for (char ch : host)
+            if (!std::isalnum (static_cast<unsigned char> (ch)) && ch != '.' && ch != '-'
+                && ch != ':' && ch != '[' && ch != ']') host = "localhost";
+        Bytes out = Response::redirect ("https://" + host
+                                        + (req->query.empty () ? req->path
+                                                               : req->path + "?" + req->query))
+                        .encode ();
+        io->write (reinterpret_cast<const char *> (out.data ()), out.size ());
+        io.reset ();
+        conn.shutdown ();
+        return;
+    }
     if (head_end != std::string::npos) {
         std::size_t want = 0;
         try { want = std::stoul (req->header ("content-length")); } catch (...) {}
@@ -1142,7 +1239,7 @@ void Server::handle (Socket conn, bool secure)
     } else {
         resp = serve (*req);
     }
-    if (secure)
+    if (req->secure)
         resp.headers.push_back ({ "Strict-Transport-Security", "max-age=86400" });
 
     Bytes out = resp.encode ();

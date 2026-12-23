@@ -8,6 +8,7 @@
 
 #include "decnet/common/socket.h"
 #include "decnet/common/tls.h"
+#include "decnet/common/websocket.h"
 #include "decnet/config.h"
 #include "decnet/datalink/datalink.h"
 #include "decnet/datalink/multinet.h"
@@ -131,6 +132,18 @@ std::unique_ptr<Node> make_caller (unsigned tid, std::uint16_t port,
 
 bool caller_up (Node &n) { return n.routing ()->adjacency_count () >= 1; }
 
+// The same, by WebSocket to the HTTPS port, the fingerprint still checked.
+std::unique_ptr<Node> make_ws_caller (unsigned tid, std::uint16_t port,
+                                      const std::string &fp, const std::string &token)
+{
+    std::string id = "1." + std::to_string (tid);
+    Config cfg = Config::from_string (
+        "routing " + id + " --type endnode\nnode " + id + " END\nnode 1.1 RTR\n"
+        "circuit mul-0 Multinet localhost:" + std::to_string (port)
+        + ":connect --tls --websocket --tls-peer " + fp + " --token " + token + " --t3 2\n");
+    return std::make_unique<Node> (cfg);
+}
+
 }   // namespace
 
 // ---------------------------------------------------------------- config
@@ -192,7 +205,90 @@ DN_TEST (multls, fingerprints)
     DN_ASSERT (!tls::same_fingerprint (fp, "SHA256:" + std::string (64, '0')));
 }
 
+DN_TEST (multls, the_websocket_option_is_checked)
+{
+    const std::string head = "routing 1.5 --type endnode\nnode 1.5 END\n";
+    // Through a web proxy the certificate is the proxy's: no fingerprint.
+    Config ok = Config::from_string (
+        head + "circuit c Multinet decnet.example.org::connect --tls --websocket --token t\n");
+    DN_ASSERT (ok.circuits ().front ().websocket);
+    DN_ASSERT_EQ (datalink::MultinetDevice::from (ok.circuits ().front ()).dest_port, 443);
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h::connect --websocket --token t\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h::connect --tls --websocket\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        head + "circuit c Multinet h::connect --tls --websocket --tls-peer SHA256:12 --token t\n"));
+    DN_ASSERT_THROWS (std::exception, Config::from_string (
+        "routing 1.1 --type l1router\nnode 1.1 RTR\nhttp --https-port 8443 --state /tmp/x\n"
+        "circuit mul Multinet :server --tls --websocket\n"));
+}
+
+DN_TEST (multls, websocket_messages)
+{
+    // RFC 6455's own example.
+    DN_ASSERT_EQ (ws::accept_key ("dGhlIHNhbXBsZSBub25jZQ=="),
+                  std::string ("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    DN_ASSERT_EQ (ws::new_key ().size (), std::size_t (24));
+    // Every length form, masked and not, fed a byte at a time or at once.
+    for (std::size_t n : { std::size_t (0), std::size_t (125), std::size_t (126),
+                           std::size_t (65535), ws::max_sent }) {
+        for (bool mask : { false, true }) {
+            Bytes msg (n);
+            for (std::size_t i = 0; i < n; ++i) msg[i] = static_cast<std::uint8_t> (i * 7);
+            Bytes wire;
+            ws::frame (wire, ws::binary, msg.data (), msg.size (), mask);
+            ws::frame (wire, ws::ping, msg.data (), std::min<std::size_t> (n, 100), mask);
+            ws::frame (wire, ws::binary, msg.data (), msg.size (), mask);
+            ws::Decoder d;
+            Bytes got;
+            std::size_t pings = 0;
+            const std::size_t step = n < 200 ? 1 : 4093;
+            for (std::size_t at = 0; at < wire.size (); at += step) {
+                auto f = d.feed (wire.data () + at, std::min (step, wire.size () - at), got);
+                DN_ASSERT (!f.bad && !f.closed);
+                pings += f.pings.size ();
+            }
+            DN_ASSERT_EQ (pings, std::size_t (1));
+            Bytes want = msg;
+            want.insert (want.end (), msg.begin (), msg.end ());
+            DN_ASSERT (got == want);
+        }
+    }
+    ws::Decoder d;
+    Bytes got;
+    Bytes close = ws::frame (ws::close, std::string (), false);
+    DN_ASSERT (d.feed (close.data (), close.size (), got).closed);
+    ws::Decoder e;
+    const std::uint8_t reserved[] = { 0xc2, 0x00 };    // an extension never agreed
+    DN_ASSERT (e.feed (reserved, sizeof reserved, got).bad);
+    ws::Decoder big;
+    const std::uint8_t huge[] = { 0x82, 0x7f, 0, 0, 0, 1, 0, 0, 0, 0 };
+    DN_ASSERT (big.feed (huge, sizeof huge, got).bad);
+}
+
 // ------------------------------------------------------------ connections
+
+DN_TEST (multls, a_caller_by_websocket_comes_up_and_a_wrong_token_does_not)
+{
+    TempDir d;
+    std::uint16_t port = free_port ();
+    std::string fp;
+    auto r = make_router (d, port, fp);
+    auto e = make_ws_caller (130, port, fp, bob_token);
+    auto bad = make_ws_caller (131, port, fp, "not-a-token");
+    r->start (); e->start (); bad->start ();
+    DN_ASSERT (wait_until ([&] { return adjacencies (*r).count (130) == 1; }));
+    DN_ASSERT (wait_until ([&] { return on_node (*e, [&] { return caller_up (*e); }); }));
+    const std::string name = adjacencies (*r)[130];
+    DN_ASSERT_EQ (on_node (*r, [&] {
+        const datalink::Datalink *dl = r->datalink ()->circuit (name);
+        return dl && dl->admission () ? dl->admission ()->account : std::string ();
+    }), std::string ("BOB"));
+    DN_ASSERT (!wait_until ([&] { return adjacencies (*r).count (131) == 1; },
+                            std::chrono::seconds (3)));
+    bad->stop (); e->stop (); r->stop ();
+}
 
 DN_TEST (multls, a_caller_in_its_range_comes_up_on_its_own_circuit)
 {

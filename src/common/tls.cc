@@ -309,14 +309,24 @@ std::unique_ptr<Context> Context::server (const std::string &cert,
 }
 
 std::unique_ptr<Context> Context::client (const std::string &alpn,
-                                          std::string &why)
+                                          std::string &why, bool verify)
 {
     SSL_CTX *ctx = SSL_CTX_new (TLS_client_method ());
     if (!ctx) { why = ssl_error (); return nullptr; }
     SSL_CTX_set_min_proto_version (ctx, TLS1_2_VERSION);
     SSL_CTX_set_options (ctx, SSL_OP_NO_RENEGOTIATION);
-    // The fingerprint is the check; the chain is not.
-    SSL_CTX_set_verify (ctx, SSL_VERIFY_PEER, accept_any);
+    if (verify) {
+        // As a browser would: the system's authorities, and the name.
+        if (SSL_CTX_set_default_verify_paths (ctx) != 1) {
+            why = "cannot load this system's trusted certificates: " + ssl_error ();
+            SSL_CTX_free (ctx);
+            return nullptr;
+        }
+        SSL_CTX_set_verify (ctx, SSL_VERIFY_PEER, nullptr);
+    } else {
+        // The fingerprint is the check; the chain is not.
+        SSL_CTX_set_verify (ctx, SSL_VERIFY_PEER, accept_any);
+    }
     std::string wire;
     wire += static_cast<char> (alpn.size ());
     wire += alpn;
@@ -358,6 +368,15 @@ Session::Session (const Context &ctx, int fd, bool server, const std::string &ho
 Session::~Session ()
 {
     if (ssl_) SSL_free (static_cast<SSL *> (ssl_));
+}
+
+void Session::verify_host (const std::string &host)
+{
+    if (!ssl_) return;
+    X509_VERIFY_PARAM *p = SSL_get0_param (static_cast<SSL *> (ssl_));
+    // An address is checked as one; anything else is a name.
+    if (X509_VERIFY_PARAM_set1_ip_asc (p, host.c_str ()) != 1)
+        SSL_set1_host (static_cast<SSL *> (ssl_), host.c_str ());
 }
 
 bool Session::wait (int ms)
@@ -470,6 +489,23 @@ bool Session::write_all (const std::string &s, int timeout_ms)
     return true;
 }
 
+bool Session::read_exact (void *buf, std::size_t n, int timeout_ms)
+{
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now () + std::chrono::milliseconds (timeout_ms);
+    auto *p = static_cast<char *> (buf);
+    std::size_t at = 0;
+    while (at < n) {
+        long r = read (p + at, n - at);
+        if (r > 0) { at += static_cast<std::size_t> (r); continue; }
+        if (r != would_block) return false;
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds> (
+            deadline - clock::now ()).count ();
+        if (!wait (static_cast<int> (left))) return false;
+    }
+    return true;
+}
+
 bool Session::read_line (std::string &line, int timeout_ms, std::size_t max)
 {
     using clock = std::chrono::steady_clock;
@@ -552,7 +588,7 @@ std::unique_ptr<Context> Context::server (const std::string &, const std::string
     return nullptr;
 }
 
-std::unique_ptr<Context> Context::client (const std::string &, std::string &why)
+std::unique_ptr<Context> Context::client (const std::string &, std::string &why, bool)
 {
     why = no_tls;
     return nullptr;
@@ -567,6 +603,8 @@ long Session::write (const void *, std::size_t) { return -1; }
 std::size_t Session::pending () const { return 0; }
 bool Session::write_all (const std::string &, int) { return false; }
 bool Session::read_line (std::string &, int, std::size_t) { return false; }
+bool Session::read_exact (void *, std::size_t, int) { return false; }
+void Session::verify_host (const std::string &) {}
 std::string Session::peer_fingerprint () const { return {}; }
 std::string Session::alpn () const { return {}; }
 void Session::shutdown () {}

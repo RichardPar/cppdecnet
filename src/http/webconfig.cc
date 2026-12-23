@@ -837,15 +837,24 @@ Response Server::invite (const Request &req)
         ns->note = "Welcome, " + name + ".  Your account is ready." + where;
         if (!token.empty ()) {
             ns->note += "  Its Multinet token, shown only now: " + token + ".";
-            if (tls_)
-                ns->connect_line = "circuit HUB Multinet " + host_of (req) + ":"
-                    + std::to_string (https_port_) + ":connect --tls --tls-peer "
-                    + tls_->fingerprint () + " --token " + token;
+            if (tls_) ns->connect_line = connect_line (req, token);
         }
     }
     Response r = Response::redirect ("/config");
     r.headers.push_back ({ "Set-Cookie", session_cookie (made.token) });
     return r;
+}
+
+std::string Server::connect_line (const Request &r, const std::string &token) const
+{
+    if (!tls_ || token.empty ()) return {};
+    // Cloudflare passes only HTTP and WebSockets, and has a certificate of
+    // its own for the public name.
+    if (r.tunnel)
+        return "circuit HUB Multinet " + host_of (r) + ":443:connect --tls --websocket"
+               " --token " + token;
+    return "circuit HUB Multinet " + host_of (r) + ":" + std::to_string (https_port_)
+         + ":connect --tls --tls-peer " + tls_->fingerprint () + " --token " + token;
 }
 
 std::optional<AddressRange> Server::free_block (const Region &r, unsigned count) const
@@ -1151,7 +1160,15 @@ Response Server::config_page (const Request &req, Session *s,
                     if (acct->manages (a)) option (a);
                 b += "</select></label><button class=\"btn\">Create connection line</button>"
                      "</form><p class=\"none small\">You get the line to put in the other "
-                     "node, shown once.  That node may then use any address the account has.  "
+                     "node, shown once.  "
+                   + std::string (req.tunnel
+                       ? "This page came through a Cloudflare tunnel, so the line calls "
+                         "by WebSocket to this name, which the tunnel passes on.  "
+                       : "Behind a Cloudflare tunnel to <code>http://localhost:"
+                         + std::to_string (node_->config ().http_port ())
+                         + "</code>, open this page by the tunnel's name for a line "
+                           "that calls through it.  ")
+                   + "  That node may then use any address the account has.  "
                      "An account has one token, for all its nodes: making a line replaces "
                      "it, so nodes already using the old one need the new line the next "
                      "time they connect.</p><p class=\"none small\">This node's key "
@@ -2207,11 +2224,6 @@ Response Server::config_post (const Request &req, Session *s)
     const WebAccount *me = accounts_->find (s->user);   // signed_in saw it
     std::string error, note;
     // The line another node calls this one with, giving token.
-    auto connect_line = [this] (const Request &r, const std::string &token) {
-        if (!tls_ || token.empty ()) return std::string ();
-        return "circuit HUB Multinet " + host_of (r) + ":" + std::to_string (https_port_)
-             + ":connect --tls --tls-peer " + tls_->fingerprint () + " --token " + token;
-    };
 
     if (here == "/config/password" && action == "password") {
         if (!accounts_->check (s->user, req.form ("current")))

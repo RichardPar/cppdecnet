@@ -309,6 +309,46 @@ account comes with one, too.
   with `--tls` the port defaults to 443. `--max` and `--allow` work as for any server
   line.
 
+**Through a Cloudflare tunnel.** A tunnel passes HTTP and WebSockets
+but not other TLS, so with `--websocket` a calling node carries Multinet
+inside a WebSocket instead. It is an addition: plain `--tls` callers work
+as before.
+
+```
+# the hub: cloudflared on the same machine, its tunnel pointing at the
+# plain HTTP port (service: http://localhost:8102)
+http --http-port 8102 --https-port 8443 --state /var/lib/decnet
+circuit tls Multinet :server --tls
+
+# a node calling it through the tunnel's public name
+circuit hub Multinet decnet.example.org:443:connect --tls --websocket --token 3f9a...
+```
+
+- **The hub needs no new line.** Its `--tls` server line takes WebSocket
+  callers at `/multinet` as well: by `wss://` on the HTTPS port from
+  anywhere, or by plain HTTP from this host only, which is where
+  cloudflared connects from. A WebSocket by plain HTTP from another host
+  is refused (403), since its token would cross the network unencrypted.
+- **The caller checks the certificate as a browser would.** Through
+  Cloudflare the certificate is Cloudflare's, for the public name, so
+  `--tls-peer` is left out and the name is checked against the system's
+  trusted authorities (the `ca-certificates` package). With `--tls-peer`
+  as well, the key is pinned instead, for `wss://` straight to the hub's
+  HTTPS port.
+- **The token** goes in a `DECnet-Token` header; the answer, `OK` or
+  `NO why`, is the same as over plain TLS, and so are the checks.
+- **The line to paste.** Open the hub's Circuits page by the tunnel's name
+  and **Create connection line** makes the `--websocket` line for that
+  name. By its own address it makes the direct `--tls-peer` line.
+- **Cloudflare's 100 MB limit** is on one request's body. Each Multinet
+  frame goes in a WebSocket message of its own, 64 KiB at most, so a
+  connection never comes near it, however long it runs. If Cloudflare
+  drops the connection (it does, when it restarts its own servers), the
+  caller dials again as it would after any break.
+- Both ends need this version or later: an older hub does not answer
+  `101`, and the caller logs what it did answer (`did not take the
+  WebSocket: HTTP/1.1 303 See Other`).
+
 **DDCMP.** Over TCP both ends listen and connect and the first connection
 wins, as SIMH does. Serial lines run raw 8N1 with no flow control. The
 synchronous framer is not implemented.
@@ -853,9 +893,13 @@ certificate the first time.
   `CF-Connecting-IP` header is taken to be from that address, for the
   failed-login limit, the first-account test and the log. From any other
   address the header is ignored. Point the tunnel's public hostname at
-  `https://localhost:<https port>` with **No TLS Verify** (the
-  certificate is self-signed); not at the plain HTTP port, which
-  redirects to the HTTPS port by the name the browser asked for.
+  the plain HTTP port, `http://localhost:<http port>`: Cloudflare does
+  the HTTPS, so what comes from cloudflared is served there, sign-in and
+  all, and node connections by `--websocket` come the same way (see
+  Circuits). A visitor who reached Cloudflare by plain `http://` is sent
+  to `https://` first. Anyone else on the plain port is still sent to
+  the HTTPS port, so passwords never cross your own network in the clear.
+  `https://localhost:<https port>` with **No TLS Verify** works too.
 
 ![File-share users](doc/images/web-config-shares.png)
 

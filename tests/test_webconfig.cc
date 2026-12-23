@@ -681,6 +681,35 @@ DN_TEST (web, the_token_is_shown_once_when_made)
     DN_ASSERT (!contains (page, ">Password</a>"));
 }
 
+// Through a Cloudflare tunnel the line calls the public name by WebSocket,
+// with no fingerprint: the certificate there is Cloudflare's.
+DN_TEST (web, through_a_tunnel_the_line_is_by_websocket)
+{
+    TempDir d;
+    Config c = Config::from_string (router_conf (d.str (), "circuit tls Multinet :server --tls\n"));
+    Node n (c);
+    Server s (&n, 0, 1);
+    std::string boss = setup_admin (s);
+    auto tunnel = [] (Request r) {
+        r.tunnel = true;
+        r.headers["host"] = "decnet.example.org";
+        return r;
+    };
+    const std::string path = "/config/circuits";
+    std::string page = s.serve (tunnel (req ("GET", path, {}, boss))).body;
+    DN_ASSERT (contains (page, "came through a Cloudflare tunnel"));
+    s.serve (tunnel (req ("POST", path, "action=token&csrf=" + csrf_of (page), boss)));
+    page = s.serve (tunnel (req ("GET", path, {}, boss))).body;
+    DN_ASSERT (contains (page, "circuit HUB Multinet decnet.example.org:443:connect "
+                               "--tls --websocket --token "));
+    // The line works as it is.
+    auto at = page.find ("circuit HUB Multinet ");
+    std::string line = page.substr (at, page.find ('<', at) - at);
+    DN_ASSERT (!contains (line, "--tls-peer"));
+    DN_ASSERT (Config::from_string ("routing 1.5 --type endnode\nnode 1.5 E\n" + line)
+                   .circuits ().front ().websocket);
+}
+
 // With the token, the whole line for the other node, once: pasted into
 // that node's Circuits page it is a circuit.
 DN_TEST (web, a_new_token_shows_the_line_to_paste)

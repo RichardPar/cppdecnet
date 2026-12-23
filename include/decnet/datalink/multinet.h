@@ -42,6 +42,7 @@
 #include "decnet/datalink/ptp.h"
 
 #include "decnet/common/tls.h"
+#include "decnet/common/websocket.h"
 #include "decnet/config.h"
 
 #include <atomic>
@@ -69,6 +70,7 @@ struct MultinetDevice {
     bool          tls = false;
     std::string   tls_peer;         // the answerer's key fingerprint
     std::string   token;            // what a caller gives
+    bool          websocket = false;  // --websocket: as a WebSocket, by HTTPS
 
     // Throws std::invalid_argument on a device string we cannot read.
     // default_port is the port when the device gives none.
@@ -138,6 +140,9 @@ protected:
 
     // From here on the connection is TLS.  Before the receive thread reads.
     void use_tls (std::unique_ptr<tls::Session> s);
+    // From here on what goes both ways is in WebSocket messages; the
+    // client masks what it sends.  Before the receive thread reads.
+    void use_websocket (bool client);
     // Stop the receive thread and wait for it, waking its poll.  Each
     // destructor that owns something the thread uses calls it first.
     void stop_receiving ();
@@ -163,6 +168,9 @@ private:
     bool        posted_ = false;        // a flush_posted is queued
     bool        blocked_ = false;       // the connection took no more
     std::unique_ptr<tls::Session> tls_; // with --tls, once connected
+    enum class Ws { none, client, server };
+    Ws          ws_ = Ws::none;         // with --websocket, once connected
+    ws::Decoder wsin_;                  // the receive thread's
     // A UDP socket connected to itself: a byte sent to it ends the receive
     // thread's poll.  Works with poll and WSAPoll alike.
     Socket            wake_;
@@ -182,6 +190,9 @@ protected:
 private:
     // With --tls: the handshake, the fingerprint and the token.
     bool start_tls ();
+    // With --websocket too, after the handshake: the upgrade, and the
+    // answer to the token.  False if refused.
+    bool start_websocket (tls::Session &s, const std::string &where);
     std::unique_ptr<tls::Context> ctx_;
 };
 
@@ -235,7 +246,8 @@ public:
 
     AcceptedMultinet (Element *owner, std::string name, MultinetDevice dev,
                       Socket conn, std::string peer, RetireFn retire,
-                      std::unique_ptr<tls::Session> tls = nullptr);
+                      std::unique_ptr<tls::Session> tls = nullptr,
+                      bool websocket = false);
 
     bool validate (Work &w) override;
     void dispatch (Work &w) override
@@ -308,9 +320,11 @@ public:
     // Take a connection whose TLS handshake and hello are done (token is
     // what the caller gave), from the web server's thread.  False, with
     // why, if it will not: conn and s are then still the caller's.
+    // websocket: it came as a WebSocket, already answered with 101, over
+    // TLS (s) or from a web proxy on this host (s null).
     bool adopt (Socket &conn, std::unique_ptr<tls::Session> &s,
                 const Endpoint &peer, const std::string &token,
-                std::string &why);
+                std::string &why, bool websocket = false);
 
     void dispatch (Work &) override {}
 
@@ -319,11 +333,12 @@ private:
     bool allowed (const Endpoint &peer);
     // Hand a connection to the node thread.  Any thread.
     void take (Socket conn, std::unique_ptr<tls::Session> s,
-               const Endpoint &peer, std::string token);
+               const Endpoint &peer, std::string token, bool websocket = false);
     // Node thread: make a circuit for a new connection.
     void accepted (const std::shared_ptr<Socket> &conn,
                    const std::shared_ptr<std::unique_ptr<tls::Session>> &s,
-                   const std::string &peer, const std::string &token);
+                   const std::string &peer, const std::string &token,
+                   bool websocket);
     // Node thread: the connection of circuit name has ended.
     void retire (const std::string &name);
     std::string next_name () const;
