@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <chrono>
 #include <future>
 #include <system_error>
 
@@ -861,7 +862,12 @@ Bytes Response::encode () const
                      + "\r\nCache-Control: no-store"
                        "\r\nX-Content-Type-Options: nosniff"
                        "\r\nX-Frame-Options: DENY"
-                       "\r\nReferrer-Policy: same-origin";
+                       "\r\nReferrer-Policy: same-origin"
+                       // The pages have no scripts: none may run, even one
+                       // slipped in through a name that was not escaped.
+                       "\r\nContent-Security-Policy: default-src 'none'; "
+                       "style-src 'unsafe-inline'; img-src 'self' data:; "
+                       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
     for (const auto &[k, v] : headers) head += "\r\n" + k + ": " + v;
     head += "\r\nConnection: close\r\n\r\n";
     Bytes out (head.begin (), head.end ());
@@ -921,8 +927,8 @@ Socket listen_on (unsigned &port)
     return s;
 }
 
-// A client that stops talking must not hold the server up: connections
-// are served one at a time.
+// A client that stops talking must not keep a connection's thread for
+// long: every read and write gives up after this.
 void set_timeouts (int fd)
 {
 #ifdef _WIN32
@@ -978,6 +984,9 @@ void Server::stop ()
     }
     if (thread_.joinable ()) thread_.join ();
     if (tls_thread_.joinable ()) tls_thread_.join ();
+    // The connections still being served: each is bounded by its timeouts.
+    std::unique_lock l (conns_m_);
+    conns_cv_.wait (l, [this] { return conns_ == 0; });
 }
 
 void Server::hand_to_multinet (Socket conn, std::unique_ptr<tls::Session> s)
@@ -1102,7 +1111,29 @@ void Server::run (Socket &listener, bool secure)
             if (sock_interrupted (sock_errno ())) continue;
             break;                      // listener closed, or gone
         }
-        handle (Socket (fd), secure);
+        Socket conn (fd);
+        std::string host = peer_of (fd).str ();
+        if (auto c = host.rfind (':'); c != std::string::npos) host.erase (c);
+        if (from_loopback (host + ":0")) host.clear ();
+        {
+            std::lock_guard l (conns_m_);
+            if (conns_ >= max_conns || (!host.empty () && conns_from_[host] >= per_host)) {
+                DN_DEBUG ("http: too many connections{}, one refused",
+                          conns_ >= max_conns ? std::string () : " from " + host);
+                continue;                   // conn closes here
+            }
+            ++conns_;
+            if (!host.empty ()) ++conns_from_[host];
+        }
+        std::thread ([this, c = std::move (conn), secure, host] () mutable {
+            logging::set_thread_name ((node_ ? node_->name () : std::string ("http"))
+                                      + (secure ? ".https" : ".http"));
+            try { handle (std::move (c), secure); } catch (...) {}
+            std::lock_guard l (conns_m_);
+            --conns_;
+            if (!host.empty () && --conns_from_[host] == 0) conns_from_.erase (host);
+            conns_cv_.notify_all ();
+        }).detach ();
     }
 }
 
@@ -1127,8 +1158,11 @@ void Server::handle (Socket conn, bool secure)
     std::string buf;
     char tmp[4096];
     std::size_t head_end;
+    // However slowly it comes, the whole request in this time.
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (20);
+    auto late = [&] { return std::chrono::steady_clock::now () > deadline; };
     while ((head_end = buf.find ("\r\n\r\n")) == std::string::npos
-           && buf.size () < max_head) {
+           && buf.size () < max_head && !late ()) {
         long n = io->read (tmp, sizeof tmp);
         if (n <= 0) break;
         buf.append (tmp, static_cast<std::size_t> (n));
@@ -1204,7 +1238,7 @@ void Server::handle (Socket conn, bool secure)
         try { want = std::stoul (req->header ("content-length")); } catch (...) {}
         if (want > max_body) want = 0;          // refused below by the page
         std::string body = buf.substr (head_end + 4);
-        while (body.size () < want) {
+        while (body.size () < want && !late ()) {
             long n = io->read (tmp, sizeof tmp);
             if (n <= 0) break;
             body.append (tmp, static_cast<std::size_t> (n));

@@ -825,7 +825,8 @@ DN_TEST (nsp, a_negative_acknowledgement_resends_at_once)
     for (int i = 0; i < 40; ++i) c->send_data (bytes_of ("steady"));
     DN_ASSERT (wait_until ([&] { return l.sa.messages () == 40; }));
     DN_ASSERT_EQ (c->window (), 8u);
-    Connection *far = l.sa.last ();
+    // Its address now: stopping its node frees the connection.
+    const auto far_addr = l.sa.last ()->srcaddr ();
 
     // Eight in flight that nobody will acknowledge (segments 41 to 48).
     l.a->stop ();
@@ -835,7 +836,7 @@ DN_TEST (nsp, a_negative_acknowledgement_resends_at_once)
     // "I have up to 42, the next one went missing."
     AckData nak;
     nak.dstaddr = c->srcaddr ();
-    nak.srcaddr = far->srcaddr ();
+    nak.srcaddr = far_addr;
     nak.acknum = AckNum { Seq (42), AckNum::NAK };
     Bytes f = nak.encode ();
     auto sent = std::chrono::steady_clock::now ();

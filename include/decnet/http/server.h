@@ -16,8 +16,10 @@
 #include "decnet/common/types.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -178,6 +180,14 @@ private:
     Socket            listener_, tls_listener_;
     std::thread       thread_, tls_thread_;
     std::atomic<bool> stopping_ { false };
+    // Each connection is served on a thread of its own, so one that is slow
+    // holds up nobody else: at most max_conns at once, and per_host from
+    // any one address but this host's own (where cloudflared is).
+    static constexpr unsigned max_conns = 32, per_host = 8;
+    std::mutex                      conns_m_;
+    std::condition_variable         conns_cv_;
+    unsigned                        conns_ = 0;
+    std::map<std::string, unsigned> conns_from_;
     std::unique_ptr<AreaPlan> plan_;    // null without an areas line
 
     // Web configuration: only with HTTPS.

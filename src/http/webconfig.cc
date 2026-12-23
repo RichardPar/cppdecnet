@@ -146,7 +146,8 @@ std::string connect_box (Session *s)
     std::string line = std::move (s->connect_line);
     s->connect_line.clear ();
     return "<div class=\"flash ok\"><p>The other node's circuit line, ready to copy.  "
-           "Paste it into that node's Circuits page (Add a circuit, Paste a line), or "
+           "Paste it into that node's Circuits page (Add a connection, Another cppdecnet "
+           "node), or "
            "into its configuration file as it is.  It holds the token, so keep it "
            "secret; it is not shown again.</p>"
            "<textarea class=\"mono copy\" rows=\"3\" readonly spellcheck=\"false\" "

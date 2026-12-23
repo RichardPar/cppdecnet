@@ -18,6 +18,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -33,6 +34,14 @@ using namespace decnet;
 namespace fs = std::filesystem;
 
 namespace {
+
+// A Node keeps a reference to its Config: the test's must outlive it.
+const Config &keep (Config c)
+{
+    static std::deque<Config> kept;
+    kept.push_back (std::move (c));
+    return kept.back ();
+}
 
 std::uint16_t free_port ()
 {
@@ -115,7 +124,7 @@ std::unique_ptr<Node> make_router (const TempDir &dir, std::uint16_t https_port,
         "routing 1.1 --type l1router\nnode 1.1 RTR\n"
         "http --https-port " + std::to_string (https_port) + " --state " + dir.str () + "\n"
         "circuit mul Multinet 127.0.0.1::server --tls --t3 2\n");
-    return std::make_unique<Node> (cfg);
+    return std::make_unique<Node> (keep (std::move (cfg)));
 }
 
 // An endnode 1.<tid> calling the router.
@@ -127,7 +136,7 @@ std::unique_ptr<Node> make_caller (unsigned tid, std::uint16_t port,
         "routing " + id + " --type endnode\nnode " + id + " END\nnode 1.1 RTR\n"
         "circuit mul-0 Multinet 127.0.0.1:" + std::to_string (port)
         + ":connect --tls --tls-peer " + fp + " --token " + token + " --t3 2\n");
-    return std::make_unique<Node> (cfg);
+    return std::make_unique<Node> (keep (std::move (cfg)));
 }
 
 bool caller_up (Node &n) { return n.routing ()->adjacency_count () >= 1; }
@@ -141,7 +150,7 @@ std::unique_ptr<Node> make_ws_caller (unsigned tid, std::uint16_t port,
         "routing " + id + " --type endnode\nnode " + id + " END\nnode 1.1 RTR\n"
         "circuit mul-0 Multinet localhost:" + std::to_string (port)
         + ":connect --tls --websocket --tls-peer " + fp + " --token " + token + " --t3 2\n");
-    return std::make_unique<Node> (cfg);
+    return std::make_unique<Node> (keep (std::move (cfg)));
 }
 
 }   // namespace
