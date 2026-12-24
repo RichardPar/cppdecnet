@@ -15,6 +15,7 @@
 #include "decnet/node.h"
 #include "decnet/routing/routing.h"
 #include "decnet/routing/ptp.h"
+#include "decnet/routing/l1router.h"
 
 #include <cctype>
 #include <chrono>
@@ -372,4 +373,100 @@ DN_TEST (multls, a_wrong_token_or_fingerprint_gets_nowhere)
                             std::chrono::seconds (5)));
     DN_ASSERT (on_node (*r, [&] { return r->routing ()->circuits ().empty (); }));
     bad_peer->stop (); bad_token->stop (); r->stop ();
+}
+
+// ------------------------------------------------ a user's LAN, routed
+
+namespace {
+
+routing::Adjacency *hop (Node &n, Nodeid dest)
+{
+    auto *r = dynamic_cast<routing::L1Router *> (n.routing ());
+    return r ? r->next_hop (dest) : nullptr;
+}
+
+bool hop_is (Node &n, Nodeid dest, Nodeid via)
+{
+    return on_node (n, [&] {
+        routing::Adjacency *a = hop (n, dest);
+        return a && a->nodeid () == via;
+    });
+}
+
+}   // namespace
+
+// The backbone, an area router in area 1, takes a user's level 1 router of
+// area 16 by its token, and routes to the nodes behind it that the user was
+// given; the router takes the backbone as its way out of the area.
+DN_TEST (multls, a_users_router_from_another_area_is_routed_for)
+{
+    TempDir d;
+    std::uint16_t https = free_port (), lan = free_port ();
+    {
+        std::ofstream f (d.path / "web-users");
+        f << "BOSS system $y$x\n"
+          << "ANNA user $y$x 16.1-16.10 token=0123:"
+          << tls::sha256_hex (bob_token) << "\n";
+    }
+    std::string cert, key, why;
+    why = tls::identity ("", "", d.str (), "HUB", cert, key);
+    DN_ASSERT (why.empty ());
+    std::string fp = tls::key_fingerprint (cert, why);
+    auto hub = std::make_unique<Node> (keep (Config::from_string (
+        "routing 1.1 --type l2router\nnode 1.1 HUB\n"
+        "http --https-port " + std::to_string (https) + " --state " + d.str () + "\n"
+        "circuit mul Multinet 127.0.0.1::server --tls --t3 2\n")));
+    // ANNA's router, 16.1, with two machines behind it on circuits of their
+    // own: 16.2, which is hers, and 16.50, which is not.
+    auto pi = std::make_unique<Node> (keep (Config::from_string (
+        "routing 16.1 --type l1router\nnode 16.1 MYPI\n"
+        "circuit hub Multinet 127.0.0.1:" + std::to_string (https)
+        + ":connect --tls --tls-peer " + fp + " --token " + bob_token + " --t3 2\n"
+        "circuit lan Multinet 127.0.0.1:" + std::to_string (lan) + ":server --t3 2\n")));
+    auto vax = std::make_unique<Node> (keep (Config::from_string (
+        "routing 16.2 --type endnode\nnode 16.2 VAX1\n"
+        "circuit pi Multinet 127.0.0.1:" + std::to_string (lan) + ":connect --t3 2\n")));
+    auto other = std::make_unique<Node> (keep (Config::from_string (
+        "routing 16.50 --type endnode\nnode 16.50 OTHER\n"
+        "circuit pi Multinet 127.0.0.1:" + std::to_string (lan) + ":connect --t3 2\n")));
+    hub->start (); pi->start (); vax->start (); other->start ();
+
+    const Nodeid hub_id (1, 1), pi_id (16, 1), vax_id (16, 2), other_id (16, 50);
+    // The router leaves the area by the backbone.
+    DN_ASSERT (wait_until ([&] { return hop_is (*pi, hub_id, hub_id); }));
+    // The backbone reaches the router, and the machine of ANNA's behind it.
+    DN_ASSERT (wait_until ([&] { return hop_is (*hub, pi_id, pi_id); }));
+    DN_ASSERT (wait_until ([&] { return hop_is (*hub, vax_id, pi_id); }));
+    // Not the one she was not given, though the router reaches it.
+    DN_ASSERT (wait_until ([&] { return hop_is (*pi, other_id, other_id); }));
+    DN_ASSERT (on_node (*hub, [&] { return hop (*hub, other_id) == nullptr; }));
+    // The backbone stands in as area 16's router for the rest of the network.
+    DN_ASSERT (on_node (*hub, [&] {
+        auto *l2 = dynamic_cast<routing::L2Router *> (hub->routing ());
+        return l2 && l2->area_reachable (16);
+    }));
+    other->stop (); vax->stop (); pi->stop (); hub->stop ();
+}
+
+// A backbone with --routers-only takes routers and turns endnodes away.
+DN_TEST (multls, a_routers_only_backbone_turns_endnodes_away)
+{
+    std::uint16_t port = free_port ();
+    auto hub = std::make_unique<Node> (keep (Config::from_string (
+        "routing 1.1 --type l2router --routers-only\nnode 1.1 HUB\n"
+        "circuit mul Multinet 127.0.0.1:" + std::to_string (port) + ":server --t3 2\n")));
+    auto rtr = std::make_unique<Node> (keep (Config::from_string (
+        "routing 1.2 --type l1router\nnode 1.2 RTR\n"
+        "circuit hub Multinet 127.0.0.1:" + std::to_string (port) + ":connect --t3 2\n")));
+    auto end = std::make_unique<Node> (keep (Config::from_string (
+        "routing 1.3 --type endnode\nnode 1.3 END\n"
+        "circuit hub Multinet 127.0.0.1:" + std::to_string (port) + ":connect --t3 2\n")));
+    hub->start (); rtr->start (); end->start ();
+    DN_ASSERT (wait_until ([&] { return adjacencies (*hub).count (2) == 1; }));
+    DN_ASSERT (!wait_until ([&] { return adjacencies (*hub).count (3) == 1; },
+                            std::chrono::seconds (4)));
+    end->stop (); rtr->stop (); hub->stop ();
+    // And only a router may say it.
+    DN_ASSERT_THROWS (std::runtime_error,
+                      Config::from_string ("routing 1.4 --type endnode --routers-only\n"));
 }

@@ -584,9 +584,17 @@ until they have routers of their own. Run it as an area router:
 routing 29.150 --type l2router
 ```
 
+`--routers-only` on that line makes it a backbone that only routers may
+join: endnodes are turned away on every circuit, Multinet, TLS and
+Ethernet alike, logged as `MUL-0: rejecting neighbour 29.20 from ...: an
+endnode, and only routers may connect here (--routers-only)`. Users then
+connect by a router of their own (a level 1 router for a LAN, see below),
+and their endnodes sit behind it.
+
 | Who connects | Their `routing` line | Needs |
 |---|---|---|
 | a user with a few nodes, in any area | `16.4 --type endnode`, each node on its own | their token, and cppdecnet |
+| a user's LAN, in any area | `16.1 --type l1router`, its machines behind it | their token, and cppdecnet on the router |
 | a home cluster or LAN in the backbone's own area | `29.20 --type l1router` | nothing special: ordinary DECnet |
 | a country or region with its own hub | `20.1 --type l2router` | nothing special; if by token, a zone admin's, whose area it is |
 | a cluster behind a region's hub | `20.2 --type l1router`, connected to that hub | nothing special |
@@ -603,6 +611,16 @@ routing 29.150 --type l2router
   feature: other systems turn down a router in another area. While a
   region has no area router connected to the backbone, the backbone stands in as
   one, so every other region can reach those users.
+- **Users' LANs in other areas.** A user's level 1 router comes in the
+  same way, with the user's token, for a LAN of VAXes and PDP-11s behind
+  it. The backbone routes to the nodes it reports, but only those in the
+  account's allocation: a node it reports outside them is left out, so
+  one user cannot draw another's traffic. It tells the router about its
+  own area (the other users' nodes there that it reaches) and is the
+  router's way to every other area. The machines on the LAN need nothing
+  special; only the router must be cppdecnet. Logged as `16.1 is a level
+  1 router of area 16, let in by its token: routing for the nodes of it
+  there`.
 - **When a region gets its own hub**, connect the hub straight to the
   backbone and have that region's users connect to it. The backbone
   passes the area on to the hub as soon as it is up, and a user still on

@@ -90,6 +90,10 @@ void L1Router::adj_up (const AdjacencyPtr &adj)
     unsigned tid_ = adj->nodeid ().tid ();
 
     if (adj->ntype () == L1ROUTER || adj->ntype () == L2ROUTER) {
+        // An area router of another area has no part in this area's level
+        // 1 routing (Phase IV: level 1 messages stay inside an area), but
+        // our uplink speaks for our area to us.
+        if (adj->nodeid ().area () != homearea () && !adj->uplink ()) return;
         // A router neighbour gets its own column, which its routing
         // messages will fill in.
         auto col = std::make_unique<RouteInfo> (maxnodes_);
@@ -313,6 +317,15 @@ std::uint16_t L1Router::advertised_entry (unsigned t) const
     return route_entry (l1_.minhops[t], l1_.mincost[t]);
 }
 
+bool L1Router::l1_neighbour (const Circuit *c) const
+{
+    auto *p = dynamic_cast<const PtpCircuit *> (c);
+    if (!p) return true;
+    const AdjacencyPtr &a = p->adjacency ();
+    if (!a) return true;
+    return a->nodeid ().area () == homearea () || a->uplink ();
+}
+
 void L1Router::set_srm (unsigned first, unsigned last)
 {
     for (auto &[c, u] : updates_) u->set_srm (first, last);
@@ -490,7 +503,114 @@ void L2Router::adj_up (const AdjacencyPtr &adj)
     // work for an out of area neighbour.
     L1Router::adj_up (adj);
     if (adj->ntype () == L2ROUTER) set_asrm (1, maxarea_);
-    stand_in (adj->nodeid ().area ());
+    const unsigned area = adj->nodeid ().area ();
+    if (adj->guest ()) {
+        if (adj->ntype () == L1ROUTER) {
+            GuestRouter g;
+            g.adj = adj.get ();
+            g.area = area;
+            g.hops.assign (maxnodes_ + 1, static_cast<std::uint8_t> (INFHOPS));
+            g.cost.assign (maxnodes_ + 1, static_cast<std::uint16_t> (INFCOST));
+            guest_routers_[adj.get ()] = std::move (g);
+            DN_INFO ("{} is a level 1 router of area {}, let in by its token: "
+                     "routing for the nodes of it there", adj->nodeid ().str (), area);
+            // Tell it about its area at once.
+            if (Update *u = update_for (adj->circuit ())) u->set_srm (0, maxnodes_);
+        } else {
+            const unsigned t = adj->nodeid ().tid ();
+            guest_changed (area, t, t);
+        }
+    }
+    stand_in (area);
+}
+
+const L2Router::GuestRouter *L2Router::guest_router_on (const Circuit *c) const
+{
+    auto *p = dynamic_cast<const PtpCircuit *> (c);
+    if (!p || !p->adjacency ()) return nullptr;
+    auto it = guest_routers_.find (p->adjacency ().get ());
+    return it == guest_routers_.end () ? nullptr : &it->second;
+}
+
+bool L2Router::l1_neighbour (const Circuit *c) const
+{
+    return guest_router_on (c) || L1Router::l1_neighbour (c);
+}
+
+void L2Router::guest_changed (unsigned area, unsigned first, unsigned last)
+{
+    for (const auto &[a, g] : guest_routers_)
+        if (g.area == area)
+            if (Update *u = update_for (a->circuit ())) u->set_srm (first, last);
+}
+
+std::uint16_t L2Router::advertised_entry_on (const Circuit *c, unsigned t) const
+{
+    const GuestRouter *to = guest_router_on (c);
+    if (!to) return L1Router::advertised_entry_on (c, t);
+    // To a guest router this node is its area's router, the way to every
+    // other area.
+    if (t == 0) return route_entry (0, 0);
+    if (t > maxnodes_) return route_entry (INFHOPS, INFCOST);
+    unsigned besth = INFHOPS, bestc = INFCOST;
+    // The guests of that area elsewhere: endnodes, one hop away...
+    if (AdjacencyPtr e = guest (Nodeid (to->area, t));
+        e && e->ntype () == ENDNODE && e->circuit () != c) {
+        besth = 1;
+        bestc = e->circuit_cost ();
+    }
+    // ...and what the other guest routers there reach.  Not what this one
+    // reported itself: it would hear its own routes back.
+    for (const auto &[a, g] : guest_routers_) {
+        if (&g == to || g.area != to->area) continue;
+        if (g.cost[t] < bestc) { bestc = g.cost[t]; besth = g.hops[t]; }
+    }
+    if (bestc > l1_.maxcost || besth > l1_.maxhops) return route_entry (INFHOPS, INFCOST);
+    return route_entry (besth, bestc);
+}
+
+void L2Router::guest_routing (const RoutingMessage &msg, GuestRouter &g,
+                              unsigned circuit_cost)
+{
+    auto *p = dynamic_cast<const PtpCircuit *> (g.adj->circuit ());
+    const datalink::Admission *token = p ? p->admission () : nullptr;
+    unsigned first = maxnodes_ + 1, last = 0;
+    for (const RouteUpdate &u : msg.updates (circuit_cost)) {
+        // Entry zero is its own way out, which is us.
+        if (u.id == 0 || u.id > maxnodes_) continue;
+        auto h = static_cast<std::uint8_t> (std::min (u.hops, INFHOPS));
+        auto c = static_cast<std::uint16_t> (std::min (u.cost, INFCOST));
+        // Only the nodes its owner was given.
+        if (!token || !token->covers (Nodeid (g.area, u.id))) {
+            h = static_cast<std::uint8_t> (INFHOPS);
+            c = static_cast<std::uint16_t> (INFCOST);
+        }
+        if (g.hops[u.id] != h || g.cost[u.id] != c) {
+            g.hops[u.id] = h;
+            g.cost[u.id] = c;
+            first = std::min (first, u.id);
+            last = std::max (last, u.id);
+        }
+    }
+    if (first <= last) guest_changed (g.area, first, last);
+}
+
+Adjacency *L2Router::guest_route (Nodeid dest) const
+{
+    const unsigned t = dest.tid ();
+    if (dest.area () == homearea () || t == 0 || t > maxnodes_) return nullptr;
+    Adjacency *best = nullptr;
+    unsigned bestc = INFCOST;
+    for (const auto &[a, g] : guest_routers_) {
+        if (g.area != dest.area () || g.hops[t] > l1_.maxhops
+            || g.cost[t] > l1_.maxcost) continue;
+        if (!best || g.cost[t] < bestc
+            || (g.cost[t] == bestc && a->nodeid () > best->nodeid ())) {
+            best = a;
+            bestc = g.cost[t];
+        }
+    }
+    return best;
 }
 
 void L2Router::adj_down (const AdjacencyPtr &adj)
@@ -502,7 +622,19 @@ void L2Router::adj_down (const AdjacencyPtr &adj)
         l2_.columns.erase (raw);
         compute_areas (1, maxarea_);
     }
-    stand_in (adj->nodeid ().area ());
+    const unsigned area = adj->nodeid ().area ();
+    if (adj->guest ()) {
+        if (auto it = guest_routers_.find (raw); it != guest_routers_.end ()) {
+            guest_routers_.erase (it);
+            DN_INFO ("{}: no longer routing for the nodes of area {} behind it",
+                     adj->nodeid ().str (), area);
+            guest_changed (area, 1, maxnodes_);
+        } else {
+            const unsigned t = adj->nodeid ().tid ();
+            guest_changed (area, t, t);
+        }
+    }
+    stand_in (area);
 }
 
 void L2Router::stand_in (unsigned area)
@@ -531,6 +663,10 @@ void L2Router::routing_message (const RoutingMessage &msg, Adjacency *from,
 {
     auto *l2msg = dynamic_cast<const L2Routing *> (&msg);
     if (!l2msg) {
+        if (auto it = guest_routers_.find (from); it != guest_routers_.end ()) {
+            guest_routing (msg, it->second, circuit_cost);
+            return;
+        }
         L1Router::routing_message (msg, from, circuit_cost);
         return;
     }
@@ -605,6 +741,7 @@ Adjacency *L2Router::find_oadj (Nodeid dest, bool &out_of_range) const
 {
     out_of_range = false;
     if (AdjacencyPtr g = guest (dest)) return g.get ();    // held while it is up
+    if (Adjacency *r = guest_route (dest)) return r;      // behind a guest router
     unsigned area = dest.area ();
     if (attached_ && area != homearea ()) {
         // We can reach other areas ourselves, so route by area.
@@ -674,10 +811,16 @@ void Update::stop ()
 
 void Update::set_srm (unsigned id) { set_srm (id, id); }
 
+bool Update::wanted () const
+{
+    if (!circuit_->wants_updates (level_)) return false;
+    return level_ != 1 || router_->l1_neighbour (circuit_);
+}
+
 void Update::set_srm (unsigned first, unsigned last)
 {
     // Nothing to do if there is nobody on this circuit who wants them.
-    if (!circuit_->wants_updates (level_)) return;
+    if (!wanted ()) return;
 
     last = std::min (last, static_cast<unsigned> (srm_.size ()) - 1);
     for (unsigned i = first; i <= last; ++i) srm_[i] = true;
@@ -695,7 +838,7 @@ void Update::timeout ()
 {
     holdoff_ = false;
     if (!running_) return;
-    if (!circuit_->wants_updates (level_)) {
+    if (!wanted ()) {
         // Nobody to tell yet; try again at the periodic interval.
         if (node ()) node ()->timers ().start (this, t1_);
         return;
@@ -775,7 +918,7 @@ std::vector<Bytes> Update::build (bool complete) const
             return l2 ? l2->advertised_area_entry (i)
                       : route_entry (INFHOPS, INFCOST);
         }
-        return router_->advertised_entry (i);
+        return router_->advertised_entry_on (circuit_, i);
     };
 
     for (unsigned i = lowid; i <= highid; ++i) {

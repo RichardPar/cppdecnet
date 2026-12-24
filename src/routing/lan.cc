@@ -525,6 +525,10 @@ void RoutingLanCircuit::handle (RoutingPacketBase &pkt, Macaddr src)
         const bool bootstrap = eh->id.area () != parent_->homearea ()
                             && parent_->bootstrap_peer (eh->id, ENDNODE, true);
         if (eh->id.area () != parent_->homearea () && !bootstrap) return;
+        // A backbone that only routers may join hears endnodes and ignores
+        // them.
+        if (node () && node ()->config ().routing ()
+            && node ()->config ().routing ()->routers_only) return;
         LanAdjacency &a = adjacencies_[eh->id.value ()];
         if (a.state == AdjState::up) {
             if (a.adj) a.adj->alive ();

@@ -90,6 +90,7 @@ public:
 
 private:
     void send_now ();
+    bool wanted () const;
 
     Circuit         *circuit_;
     L1Router        *router_;
@@ -164,6 +165,18 @@ public:
 
     // What this node advertises for destination tid.
     std::uint16_t advertised_entry (unsigned tid) const;
+
+    // What it advertises for tid on one circuit.  The same everywhere,
+    // except to a guest router (L2Router), which is told about its own
+    // area.
+    virtual std::uint16_t advertised_entry_on (const Circuit *c,
+                                               unsigned tid) const
+    { (void) c; return advertised_entry (tid); }
+
+    // Does the neighbour on this circuit take part in this area's level 1
+    // routing?  Not an area router of another area, unless it is our
+    // uplink; a LAN sorts out its own.
+    virtual bool l1_neighbour (const Circuit *c) const;
 
     unsigned maxhops () const noexcept { return l1_.maxhops; }
     unsigned maxcost () const noexcept { return l1_.maxcost; }
@@ -271,6 +284,15 @@ public:
     // Mark areas for advertisement on every circuit.
     void set_asrm (unsigned first, unsigned last);
 
+    // A guest router is told about its own area: the nodes of it reached
+    // through this node, and entry zero, this node as its area router.
+    std::uint16_t advertised_entry_on (const Circuit *c,
+                                       unsigned tid) const override;
+    bool l1_neighbour (const Circuit *c) const override;
+
+    // The guest router a node of another area is reached by, or null.
+    Adjacency *guest_route (Nodeid dest) const;
+
 protected:
     Adjacency *find_oadj (Nodeid dest, bool &out_of_range) const override;
     void read_node (const nice::NiceRequest &req, Nodeid id,
@@ -289,6 +311,22 @@ private:
     // area, so this one does, as it does its own, while it has one there
     // and no neighbour that is an area router of that area.
     void stand_in (unsigned area);
+
+    // A level 1 router of another area, let in by its owner's token (a
+    // user's LAN).  What it reports reaching, kept only for the nodes the
+    // token covers, so one user cannot draw another's traffic.
+    struct GuestRouter {
+        Adjacency *adj = nullptr;
+        unsigned   area = 0;
+        std::vector<std::uint8_t>  hops;
+        std::vector<std::uint16_t> cost;
+    };
+    std::map<Adjacency *, GuestRouter> guest_routers_;
+    const GuestRouter *guest_router_on (const Circuit *c) const;
+    // Node tid of an area changed for its guests: tell its guest routers.
+    void guest_changed (unsigned area, unsigned first, unsigned last);
+    void guest_routing (const RoutingMessage &msg, GuestRouter &g,
+                        unsigned circuit_cost);
 
     RouteMatrix l2_;
     bool        attached_ = false;

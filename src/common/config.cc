@@ -677,6 +677,11 @@ void Config::apply (ConfigLine line)
             r.amaxhops = to_uint (opt (line, "amaxhops", empty), "amaxhops");
         if (has (line, "amaxcost"))
             r.amaxcost = to_uint (opt (line, "amaxcost", empty), "amaxcost");
+        r.routers_only = has (line, "routers-only");
+        if (r.routers_only && r.type != NodeType::l1router
+            && r.type != NodeType::l2router)
+            throw std::runtime_error ("--routers-only is for a router: "
+                                      "--type l1router or l2router");
         routing_ = r;
         return;
     }

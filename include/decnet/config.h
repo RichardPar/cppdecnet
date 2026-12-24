@@ -88,6 +88,9 @@ struct RoutingConfig {
     unsigned amaxcost = 128;
     unsigned t1 = 600;
     unsigned bct1 = 10;
+    // --routers-only: take no endnode as a neighbour, on any circuit.  For
+    // a backbone that only routers connect to.  An extension.
+    bool     routers_only = false;
 };
 
 // node <id> <name> [--inbound-verification x] [--outbound-verification y]

@@ -172,6 +172,26 @@ std::string site_of (const Request &req)
     return h.empty () ? std::string ("localhost") : h;
 }
 
+// An invite's code from what was typed on the sign-in page: the code, or
+// the whole link it came in (…/invite?c=CODE), with stray spaces.
+std::string invite_code (std::string s)
+{
+    auto blank = [] (unsigned char ch) { return std::isspace (ch) != 0; };
+    while (!s.empty () && blank (s.back ())) s.pop_back ();
+    std::size_t b = 0;
+    while (b < s.size () && blank (s[b])) ++b;
+    s.erase (0, b);
+    if (auto q = s.find ('?'); q != std::string::npos) {
+        for (std::size_t at = q + 1; at < s.size ();) {
+            std::size_t end = s.find_first_of ("&#", at);
+            if (end == std::string::npos) end = s.size ();
+            if (s.compare (at, 2, "c=") == 0) return s.substr (at + 2, end - at - 2);
+            at = end + 1;
+        }
+    }
+    return s;
+}
+
 // The link to an invite just made, once, to copy and send.
 std::string invite_box (Session *s)
 {
@@ -763,7 +783,15 @@ Response Server::login_page (const Request &req, const std::string &error)
                  "autocomplete=\"username\" autofocus required")
         + input ("password", "Password", "password", {},
                  "autocomplete=\"current-password\" required")
-        + "<button class=\"btn\">Sign in</button></form></div></div>\n";
+        + "<button class=\"btn\">Sign in</button></form></div>\n"
+          // For someone sent an invite who has the code but not the page.
+          "<div class=\"card pad\"><h2>Have an invite?</h2>"
+          "<p class=\"none small\">Paste the invite link, or just its code, to "
+          "make your account.</p>"
+          "<form method=\"get\" action=\"/invite\" class=\"stack\">"
+        + input ("c", "Invite link or code", "text", {},
+                 "autocomplete=\"off\" spellcheck=\"false\" required")
+        + "<button class=\"btn\">Use the invite</button></form></div></div>\n";
     Response r;
     r.body = page (node_->name () + " \xc2\xb7 Sign in",
                    site_head (node_, nullptr, false), b);
@@ -1018,7 +1046,7 @@ Response Server::wizard_post (const Request &req, Session *s)
 Response Server::invite (const Request &req)
 {
     const bool post = req.method == "POST";
-    const std::string code = post ? req.form ("code") : req.param ("c");
+    const std::string code = invite_code (post ? req.form ("code") : req.param ("c"));
     const std::string head = site_head (node_, nullptr, false);
     // Codes are not guessable, but a stream of wrong ones is held back as
     // failed logins are, by address.
