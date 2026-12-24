@@ -104,6 +104,10 @@ public:
 
     const AdjacencyPtr &adjacency () const noexcept { return adj_; }
 
+    // The token check the datalink made, if the neighbour called with one.
+    const datalink::Admission *admission () const noexcept
+    { return dl_ ? dl_->admission () : nullptr; }
+
     void dispatch (Work &w) override
     {
         if (retired_) return;           // removed; this is stale work

@@ -34,9 +34,14 @@ struct AdjacencyInfo {
     // A node asking DECDHCP for an address, on a temporary one: it may
     // reach only this node, and is never routed to or advertised.
     bool          quarantine = false;
-    // An endnode in another area, let in by its token.  It is reached by
-    // its own address, and is in no routing table.
+    // An endnode or level 1 router in another area, let in by its token.
+    // It is in no routing table of this area: an endnode is reached by its
+    // own address, a router by the nodes it reports (L2Router).
     bool          guest = false;
+    // On a level 1 router: an area router of another area that this node
+    // called with its token.  It is this node's way out of the area, and
+    // the two exchange level 1 routing messages about this node's area.
+    bool          uplink = false;
 };
 
 class Adjacency : public Element, public Timer,
@@ -61,6 +66,7 @@ public:
     unsigned      priority () const noexcept { return info_.priority; }
     bool          quarantined () const noexcept { return info_.quarantine; }
     bool          guest () const noexcept { return info_.guest; }
+    bool          uplink () const noexcept { return info_.uplink; }
 
     // The cost of the circuit this adjacency is on; zero for the self
     // adjacency, which costs nothing to reach.

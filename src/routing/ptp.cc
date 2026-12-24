@@ -276,6 +276,22 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
         }
         if (init->blo) return restart ("blocking requested");
         if (!init->check ()) return restart ("node id out of range");
+        if (init->ntype == ENDNODE && node ()
+            && node ()->config ().routing ()
+            && node ()->config ().routing ()->routers_only) {
+            DN_INFO ("{}: rejecting neighbour {}{}: an endnode, and only routers "
+                     "may connect here (--routers-only)", name_,
+                     init->srcnode.str (),
+                     dl_ && !dl_->peer_description ().empty ()
+                         ? " from " + dl_->peer_description () : std::string ());
+            info_.id = init->srcnode;
+            routeevent ({ 4, 12 }, events::reason::address_out_of_range);
+            ++counters_.init_fail;
+            clear_neighbour ();
+            reject_holdoff_ = true;
+            node ()->timers ().start (this, reject_holdoff);
+            return DN_MY_STATE (PtpCircuit, ds);
+        }
 
         unsigned area = init->srcnode.area ();
         unsigned tid  = init->srcnode.tid ();
@@ -294,14 +310,25 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
         const bool asking = node () && node ()->config ().dhcp_bootstrapping ();
         // An endnode in another area whose token says it may be that node: a
         // guest.  This is how one router serves every area before they have
-        // routers of their own.  And as that endnode, take the router called.
+        // routers of their own.  An area router takes a level 1 router as a
+        // guest too, for a user's LAN: it is routed to for the nodes its
+        // owner was given.  And as that endnode or router, take the area
+        // router called.
         const datalink::Admission *token = dl_ ? dl_->admission () : nullptr;
-        const bool guest = !bootstrap && router && init->ntype == ENDNODE
+        const bool guest = !bootstrap && router
+                        && (init->ntype == ENDNODE
+                            || (init->ntype == L1ROUTER
+                                && parent_->ntype () == L2ROUTER))
                         && area != parent_->homearea ()
                         && area >= 1 && area <= parent_->maxarea ()
                         && token && token->covers (init->srcnode);
-        const bool visiting = parent_->ntype () == ENDNODE && init->ntype != ENDNODE
-                           && dl_ && dl_->calls_with_token ();
+        const bool calls = dl_ && dl_->calls_with_token ();
+        const bool uplink = calls && parent_->ntype () == L1ROUTER
+                         && init->ntype == L2ROUTER
+                         && area != parent_->homearea ();
+        const bool visiting = (parent_->ntype () == ENDNODE && init->ntype != ENDNODE
+                               && calls)
+                           || uplink;
         // Let in by a token (Multinet over TLS): the node must be one its
         // account was given.
         if (const datalink::Admission *adm = dl_ ? dl_->admission () : nullptr;
@@ -339,7 +366,7 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
                                 events::reason::address_out_of_range);
             // It would call again at once, so hold it off as above.
             DN_INFO ("{}: rejecting neighbour {}, of {}: from another area, "
-                     "only an endnode or the whole area's router may come in", name_, init->srcnode.str (),
+                     "only an endnode, a level 1 router or the whole area's router may come in", name_, init->srcnode.str (),
                      token->account);
             info_.id = init->srcnode;
             routeevent ({ 4, 12 }, events::reason::address_out_of_range);
@@ -393,6 +420,7 @@ PtpCircuit::State PtpCircuit::ri (Work &w)
         info_.id      = init->srcnode;
         info_.quarantine = bootstrap;
         info_.guest = guest;
+        info_.uplink = uplink;
         if (bootstrap)
             DN_INFO ("{}: {} is asking for an address (DECDHCP)", name_,
                      init->srcnode.str ());
