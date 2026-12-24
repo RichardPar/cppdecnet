@@ -958,6 +958,19 @@ DN_TEST (web, an_invite_makes_the_account_it_says)
     DN_ASSERT (contains (r.body, "BOSS has invited you"));
     DN_ASSERT (contains (r.body, "<b>Zone admin</b> for area <b>1</b>"));
     DN_ASSERT (contains (r.body, "value=\"ZED\""));
+    // The sign-in page takes the link or the code too, for someone who has
+    // it but not the page: the whole link pasted, as the browser sends it,
+    // or the code with spaces round it.
+    r = s->serve (req ("GET", "/login"));
+    DN_ASSERT (contains (r.body, "Have an invite?"));
+    DN_ASSERT (contains (r.body, "action=\"/invite\""));
+    get.query = "c=https%3A%2F%2Frtr.example%3A8443%2Finvite%3Fc%3D" + zcode;
+    r = s->serve (get);
+    DN_ASSERT_EQ (r.status, 200);
+    DN_ASSERT (contains (r.body, "BOSS has invited you"));
+    DN_ASSERT (contains (r.body, "name=\"code\" value=\"" + zcode + "\""));
+    get.query = "c=+" + zcode + "+";
+    DN_ASSERT_EQ (s->serve (get).status, 200);
     // Passwords that differ, or too short, leave the invite as it was.
     r = s->serve (req ("POST", "/invite", "code=" + zcode + "&name=zed&password=long+enough&password2=other"));
     DN_ASSERT (contains (r.body, "not the same"));
